@@ -29,8 +29,8 @@ use std::ptr;
 
 use crate::feather_index::mapped::MappedFile;
 use crate::mft::{
-    emit_blob, open_handle, resolve_prefix_recs, scan_volume_data, volume_device, Entry,
-    ProgressFn, VolumeData,
+    Entry, ProgressFn, VolumeData, emit_blob, folder_sizes, open_handle, resolve_prefix_recs,
+    scan_volume_data, volume_device,
 };
 
 const INDEX_MAGIC: u64 = 0x4B4C_4D49_4458_5231; // "KLMIDXR1"
@@ -42,8 +42,24 @@ const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 const FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF; // low 48 bits = MFT record
 const JOURNAL_BUF: usize = 4 * 1024 * 1024;
 const MAX_DELTA_RECORDS: usize = 4 * 1024 * 1024; // delta gigante -> rescan
+// OR de todos os USN_REASON_* definidos pelo Windows: bits 0-2, 4-6,
+// 8-24 e 31. O bit 24 (DESIRED_STORAGE_CLASS_CHANGE) e valido.
+const USN_REASON_ALL_DEFINED: u32 = 0x81FF_FF77;
 
-unsafe extern "C" {
+#[repr(C)]
+#[allow(dead_code)] // layout Win32 passado inteiro para DeviceIoControl
+struct ReadUsnJournalInput {
+    start_usn: i64,
+    reason_mask: u32,
+    return_only_on_close: u32,
+    timeout: u64,
+    bytes_to_wait_for: u64,
+    journal_id: u64,
+}
+
+// DeviceIoControl e CloseHandle sao APIs Win32 (WINAPI), portanto usam
+// a convencao system tambem em builds x86; extern "C" divergia de mft.rs.
+unsafe extern "system" {
     fn DeviceIoControl(
         h: isize,
         code: u32,
@@ -55,6 +71,8 @@ unsafe extern "C" {
         ov: *mut u8,
     ) -> i32;
     fn CloseHandle(h: isize) -> i32;
+    #[cfg(test)]
+    fn GetLastError() -> u32;
 }
 
 // Normaliza a raiz do volume antes de virar nome de arquivo: "C:\\" e "C:"
@@ -72,13 +90,7 @@ fn index_dir() -> Option<PathBuf> {
 fn index_path_in(dir: &Path, root: &str) -> PathBuf {
     let safe: String = normalize_root(root)
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     dir.join(format!("{safe}.klmft"))
 }
@@ -107,7 +119,9 @@ fn cleanup_legacy_index_files_in(dir: &Path, root: &str, canonical: &Path) {
     }
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
         if !name_str.ends_with(".klmft") || name_str == canonical_name {
             continue;
         }
@@ -119,7 +133,7 @@ fn cleanup_legacy_index_files_in(dir: &Path, root: &str, canonical: &Path) {
 
 struct JournalState {
     id: u64,
-    lowest_valid: u64,
+    first_usn: u64,
     next_usn: u64,
 }
 
@@ -145,12 +159,14 @@ fn query_usn_journal(h: isize) -> Option<JournalState> {
     }
     Some(JournalState {
         id: le_u64(&buf, 0),
-        lowest_valid: le_u64(&buf, 24),
+        // FirstUsn (offset 8) is the first actual record boundary. The
+        // LowestValidUsn field can precede it and is not a readable record.
+        first_usn: le_u64(&buf, 8),
         next_usn: le_u64(&buf, 16),
     })
 }
 
-// Le os registros do journal entre start_usn (exclusivo) e end_usn
+// Le os registros do journal a partir de start_usn ate end_usn
 // (inclusivo). Devolve (frn_rec, parent_rec) por registro — so' os
 // campos necessarios para a invalidacao. None = falha de leitura.
 fn read_journal_delta(h: isize, journal_id: u64, start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
@@ -159,21 +175,28 @@ fn read_journal_delta(h: isize, journal_id: u64, start: u64, end: u64) -> Option
     let mut buffer = vec![0u8; JOURNAL_BUF];
 
     while cursor < end {
-        // READ_USN_JOURNAL_DATA: StartUsn u64 | ReasonMask u32 |
-        // ReturnOnlyOnClose u32 | Timeout u64 | BytesToWaitFor u64 |
-        // UsnJournalID u64 = 40 bytes.
-        let mut input = [0u8; 40];
-        input[0..8].copy_from_slice(&cursor.to_le_bytes());
-        input[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // todas as reasons
-        input[32..40].copy_from_slice(&journal_id.to_le_bytes());
+        // READ_USN_JOURNAL_DATA_V0: StartUsn (i64), ReasonMask (u32),
+        // ReturnOnlyOnClose (u32), Timeout (u64), BytesToWaitFor (u64),
+        // UsnJournalID (u64) = 40 bytes.
+        let Ok(start_usn) = i64::try_from(cursor) else {
+            return None;
+        };
+        let input = ReadUsnJournalInput {
+            start_usn,
+            reason_mask: USN_REASON_ALL_DEFINED,
+            return_only_on_close: 0,
+            timeout: 0,
+            bytes_to_wait_for: 0,
+            journal_id,
+        };
 
         let mut ret: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
                 h,
                 FSCTL_READ_USN_JOURNAL,
-                input.as_ptr(),
-                input.len() as u32,
+                (&input as *const ReadUsnJournalInput).cast(),
+                std::mem::size_of::<ReadUsnJournalInput>() as u32,
                 buffer.as_mut_ptr(),
                 buffer.len() as u32,
                 &mut ret,
@@ -181,35 +204,59 @@ fn read_journal_delta(h: isize, journal_id: u64, start: u64, end: u64) -> Option
             )
         };
         if ok == 0 || ret < 8 {
+            #[cfg(test)]
+            eprintln!(
+                "FSCTL_READ_USN_JOURNAL failed: ok={ok} ret={ret} win32={}",
+                unsafe { GetLastError() }
+            );
             return None;
         }
         let buf = &buffer[..ret as usize];
         let next = le_u64(buf, 0);
-        if next == cursor {
-            break; // sem progresso — fim do journal
+        if next <= cursor {
+            // O caller pediu um delta ate `end`. Se o driver nao avancou,
+            // nao temos como provar que todo o intervalo foi lido: forcar
+            // scan completo em vez de aceitar um indice potencialmente velho.
+            return None;
         }
 
         // Registros comecam no offset 8. RecordLength@0, Major@4.
         let mut off = 8usize;
         while off + 8 <= buf.len() {
             let len = le_u32(buf, off) as usize;
-            if len < 60 || off + len > buf.len() {
-                break;
+            if len < 8
+                || off
+                    .checked_add(len)
+                    .is_none_or(|record_end| record_end > buf.len())
+            {
+                // DeviceIoControl deve devolver registros completos. Ignorar
+                // um registro truncado poderia perder justamente a mudanca
+                // que invalida um dos prefixos indexados.
+                return None;
             }
             let major = le_u16(buf, off + 4);
             let (frn, parent) = match major {
-                2 => (le_u64(buf, off + 8), le_u64(buf, off + 16)),
-                3 | 4 => (le_u64(buf, off + 8), le_u64(buf, off + 24)),
-                _ => {
-                    off += len;
-                    continue;
+                2 if len >= 60 => (le_u64(buf, off + 8), le_u64(buf, off + 16)),
+                // V3 usa identificadores de 128 bits. O índice MFT abaixo
+                // trabalha com FRNs NTFS de 64 bits; aceitar silenciosamente
+                // a metade baixa de um ID ReFS poderia colidir e deixar um
+                // prefixo desatualizado. Só aceitamos V3 quando as metades
+                // altas de ambos os IDs são zero.
+                3 if len >= 76 && le_u64(buf, off + 16) == 0 && le_u64(buf, off + 32) == 0 => {
+                    (le_u64(buf, off + 8), le_u64(buf, off + 24))
                 }
+                // V3 com IDs de 128 bits e V4 (extents) exigem parsers e
+                // indexação próprios; qualquer um força scan completo.
+                _ => return None,
             };
             out.push((frn & FRN_MASK, parent & FRN_MASK));
             if out.len() > MAX_DELTA_RECORDS {
                 return None; // delta gigante: mais barato re-escanear
             }
             off += len;
+        }
+        if off != buf.len() {
+            return None; // bytes residuais nao formam um cabecalho completo
         }
         cursor = next;
         if next >= end {
@@ -276,18 +323,21 @@ fn read_header(map: &MappedFile) -> Option<IndexHeader> {
     if le_u64(b, 0) != INDEX_MAGIC || le_u32(b, 8) != INDEX_VERSION {
         return None;
     }
-    let record_count = le_u64(b, 16) as usize;
-    let entries_count = le_u64(b, 24) as usize;
-    let pool_len = le_u64(b, 32) as usize;
+    let record_count = usize::try_from(le_u64(b, 16)).ok()?;
+    let entries_count = usize::try_from(le_u64(b, 24)).ok()?;
+    let pool_len = usize::try_from(le_u64(b, 32)).ok()?;
     let covered_usn = le_u64(b, 40);
     let journal_id = le_u64(b, 48);
     let entries_off = HEADER_SIZE;
     let pool_off = entries_off.checked_add(entries_count.checked_mul(ENTRY_SIZE)?)?;
     let expected = pool_off.checked_add(pool_len.checked_mul(2)?)?;
-    if b.len() < expected {
+    // O record_count controla arrays densos (CSR e rec->idx). Limitar pelo
+    // mesmo teto do scanner MFT evita que um header local corrompido provoque
+    // alocacoes de dezenas de GB antes de qualquer validacao das entradas.
+    if record_count == 0 || record_count > 64 * 1024 * 1024 {
         return None;
     }
-    if entries_count > u32::MAX as usize || pool_len > i32::MAX as usize {
+    if b.len() != expected || entries_count > i32::MAX as usize || pool_len > i32::MAX as usize {
         return None;
     }
     Some(IndexHeader {
@@ -325,6 +375,25 @@ fn load_index(path: &Path) -> Option<(IndexHeader, VolumeData)> {
     let mut pool = Vec::with_capacity(header.pool_len);
     for i in 0..header.pool_len {
         pool.push(le_u16(b, pool_off + i * 2));
+    }
+
+    // O arquivo persistente pode estar truncado/corrompido por desligamento,
+    // disco ou edicao externa. Validar ordenacao e offsets antes de reconstruir
+    // os indices: emit_blob assume filhos contiguos por (parent, rec).
+    let mut previous: Option<(u32, u32)> = None;
+    for e in &entries {
+        if e.rec as usize >= header.record_count
+            || e.parent as usize >= header.record_count
+            || e.name_off as usize > pool.len()
+            || e.name_len as usize > pool.len().saturating_sub(e.name_off as usize)
+        {
+            return None;
+        }
+        let key = (e.parent, e.rec);
+        if previous.is_some_and(|p| p > key) {
+            return None;
+        }
+        previous = Some(key);
     }
     let (start, rec_to_idx) = rebuild_indices(&entries, header.record_count)?;
     let record_count = header.record_count;
@@ -373,8 +442,9 @@ fn write_index(path: &Path, data: &VolumeData, journal: &JournalState) -> std::i
     }
     // Alvos Windows sao little-endian: o pool pode ir como bytes crus.
     if !data.pool.is_empty() {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.pool.as_ptr() as *const u8, data.pool.len() * 2) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.pool.as_ptr() as *const u8, data.pool.len() * 2)
+        };
         f.write_all(bytes)?;
     }
     f.flush()?;
@@ -419,6 +489,95 @@ pub(crate) fn scan_volume_indexed(
     progress: ProgressFn,
 ) -> Result<Vec<u8>, i32> {
     scan_volume_indexed_at(root, prefixes, progress, None)
+}
+
+/// Export interno do resultado agregado: retorna um i64 por prefixo (-1 se
+/// nao localizado), sem serializar centenas de MB de entradas MFT.
+pub(crate) fn scan_folder_sizes_indexed(
+    root: &str,
+    prefixes: &[Vec<u16>],
+    progress: ProgressFn,
+) -> Result<Vec<i64>, i32> {
+    scan_folder_sizes_indexed_at(root, prefixes, progress, None)
+}
+
+fn scan_folder_sizes_indexed_at(
+    root: &str,
+    prefixes: &[Vec<u16>],
+    progress: ProgressFn,
+    dir_override: Option<&Path>,
+) -> Result<Vec<i64>, i32> {
+    let device = volume_device(root);
+    let h = open_handle(&device)?;
+    let journal = query_usn_journal(h);
+    unsafe { CloseHandle(h) };
+    let Some(journal) = journal else {
+        let data = scan_volume_data(root, progress)?;
+        return Ok(folder_sizes(&data, prefixes));
+    };
+    let Some(dir) = dir_override.map(Path::to_path_buf).or_else(index_dir) else {
+        let data = scan_volume_data(root, progress)?;
+        return Ok(folder_sizes(&data, prefixes));
+    };
+    let path = index_path_in(&dir, root);
+    cleanup_legacy_index_files_in(&dir, root, &path);
+    let loaded = load_index(&path);
+    if loaded.is_none() {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 0 {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    if let Some((header, data)) = loaded {
+        if header.journal_id == journal.id {
+            let fresh = if header.covered_usn >= journal.next_usn {
+                true
+            } else if header.covered_usn < journal.first_usn {
+                false
+            } else {
+                let delta = match open_handle(&device) {
+                    Ok(h2) => {
+                        let delta = read_journal_delta(
+                            h2,
+                            journal.id,
+                            header.covered_usn,
+                            journal.next_usn,
+                        );
+                        unsafe { CloseHandle(h2) };
+                        delta
+                    }
+                    Err(_) => None,
+                };
+                match delta {
+                    Some(records) => {
+                        let roots = resolve_prefix_recs(&data, prefixes);
+                        let set: HashSet<u32> = roots
+                            .into_iter()
+                            .filter(|r| *r != crate::mft::PREFIX_NOT_FOUND)
+                            .collect();
+                        !records.into_iter().any(|(frn, parent)| {
+                            ancestors_hit_prefix(&data, frn, &set)
+                                || ancestors_hit_prefix(&data, parent, &set)
+                        })
+                    }
+                    None => false,
+                }
+            };
+            if fresh {
+                if let Some(cb) = progress {
+                    unsafe { cb(1, 0, 0) };
+                }
+                return Ok(folder_sizes(&data, prefixes));
+            }
+        }
+    }
+
+    let data = scan_volume_data(root, progress)?;
+    let sizes = folder_sizes(&data, prefixes);
+    let _ = write_index(&path, &data, &journal);
+    Ok(sizes)
 }
 
 /// `dir_override` existe para os testes: aponta os `.klmft` para um diretorio
@@ -469,7 +628,7 @@ fn scan_volume_indexed_at(
         if header.journal_id == journal.id {
             let fresh = if header.covered_usn >= journal.next_usn {
                 true // nada foi escrito desde o ultimo scan
-            } else if header.covered_usn < journal.lowest_valid {
+            } else if header.covered_usn < journal.first_usn {
                 false // journal ja cobriu o periodo — delta indisponivel
             } else {
                 // Delta disponivel: le as mudancas e verifica se tocam
@@ -479,7 +638,8 @@ fn scan_volume_indexed_at(
                     Err(_) => isize::MAX, // forca rescan abaixo
                 };
                 let delta = if h2 != isize::MAX {
-                    let d = read_journal_delta(h2, journal.id, header.covered_usn, journal.next_usn);
+                    let d =
+                        read_journal_delta(h2, journal.id, header.covered_usn, journal.next_usn);
                     unsafe {
                         CloseHandle(h2);
                     }
@@ -531,12 +691,58 @@ mod tests {
     use std::collections::HashSet;
 
     fn entry(rec: u32, parent: u32) -> Entry {
-        Entry { rec, parent, size: 0, last_write: 0, flags: 0, name_off: 0, name_len: 0, name_rank: 0 }
+        Entry {
+            rec,
+            parent,
+            size: 0,
+            last_write: 0,
+            flags: 0,
+            name_off: 0,
+            name_len: 0,
+            name_rank: 0,
+        }
     }
 
     fn data(entries: Vec<Entry>, record_count: usize) -> VolumeData {
         let (start, rec_to_idx) = rebuild_indices(&entries, record_count).unwrap();
-        VolumeData { entries, pool: Vec::new(), start, rec_to_idx, record_count }
+        VolumeData {
+            entries,
+            pool: Vec::new(),
+            start,
+            rec_to_idx,
+            record_count,
+        }
+    }
+
+    #[test]
+    fn folder_sizes_walks_tree_and_skips_reparse_directories() {
+        let mut root_file = entry(16, 5);
+        root_file.size = 10;
+        let mut child_dir = entry(17, 5);
+        child_dir.flags = 0x1;
+        let mut child_file = entry(18, 17);
+        child_file.size = 20;
+        let mut reparse_dir = entry(19, 5);
+        reparse_dir.flags = 0x1 | 0x2;
+        let mut linked_file = entry(20, 19);
+        linked_file.size = 1000;
+
+        let mut d = data(
+            vec![root_file, child_dir, child_file, reparse_dir, linked_file],
+            32,
+        );
+        d.entries
+            .sort_unstable_by(|a, b| a.parent.cmp(&b.parent).then(a.rec.cmp(&b.rec)));
+        let (start, rec_to_idx) = rebuild_indices(&d.entries, d.record_count).unwrap();
+        d.start = start;
+        d.rec_to_idx = rec_to_idx;
+
+        let roots = vec![Vec::<u16>::new()];
+        assert_eq!(folder_sizes(&d, &roots), vec![30]);
+        assert_eq!(
+            folder_sizes(&d, &["missing".encode_utf16().collect()]),
+            vec![-1]
+        );
     }
 
     #[test]
@@ -557,17 +763,134 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "consulta o journal USN real do volume C: (execute em sessão elevada com acesso ao volume bruto)"]
     fn journal_delta_reads_real_c() {
         let device = crate::mft::volume_device("C:\\");
-        let h = crate::mft::open_handle(&device).expect("open C:");
+        let h = crate::mft::open_handle(&device).unwrap_or_else(|code| {
+            panic!("open C: failed rc={code}, win32={}", unsafe {
+                crate::mft::GetLastError()
+            })
+        });
         let st = query_usn_journal(h).expect("journal query");
-        eprintln!("journal id={:x} next={:x} lowest={:x}", st.id, st.next_usn, st.lowest_valid);
-        let start = st.next_usn.saturating_sub(8192);
+        let mut query = [0u8; 56];
+        let mut query_ret = 0u32;
+        unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_QUERY_USN_JOURNAL,
+                ptr::null(),
+                0,
+                query.as_mut_ptr(),
+                query.len() as u32,
+                &mut query_ret,
+                ptr::null_mut(),
+            );
+        }
+        eprintln!(
+            "USN query ret={query_ret} id={:#x} first={:#x} next={:#x} lowest={:#x} max={:#x}",
+            le_u64(&query, 0),
+            le_u64(&query, 8),
+            le_u64(&query, 16),
+            le_u64(&query, 24),
+            le_u64(&query, 32)
+        );
+        eprintln!(
+            "journal id={:x} first={:x} next={:x}",
+            st.id, st.first_usn, st.next_usn
+        );
+        // Exercita uma janela pequena e recente, evitando exceder o limite
+        // de registros do scanner ao percorrer todo o journal historico.
+        let start = st.first_usn;
         let delta = read_journal_delta(h, st.id, start, st.next_usn);
         unsafe { CloseHandle(h) };
         let delta = delta.expect("delta read");
         eprintln!("delta records: {}", delta.len());
         assert!(!delta.is_empty() || st.next_usn == start);
+    }
+
+    #[test]
+    fn usn_reason_mask_contains_only_defined_bits() {
+        assert_eq!(USN_REASON_ALL_DEFINED, 0x81FF_FF77);
+        assert_ne!(
+            USN_REASON_ALL_DEFINED & 0x0100_0000,
+            0,
+            "bit 24 is DESIRED_STORAGE_CLASS_CHANGE"
+        );
+        assert_eq!(USN_REASON_ALL_DEFINED & 0x7, 0x7);
+        assert_eq!(USN_REASON_ALL_DEFINED & 0x70, 0x70);
+        assert_eq!(USN_REASON_ALL_DEFINED & 0x8000_0000, 0x8000_0000);
+        assert_eq!(std::mem::size_of::<ReadUsnJournalInput>(), 40);
+        assert_eq!(std::mem::offset_of!(ReadUsnJournalInput, journal_id), 32);
+    }
+
+    #[test]
+    #[ignore = "diagnostico do FSCTL_READ_USN_JOURNAL real no volume C:"]
+    fn diagnose_usn_read_parameters_c() {
+        let device = crate::mft::volume_device("C:\\");
+        let h = crate::mft::open_handle(&device).expect("open C:");
+        let st = query_usn_journal(h).expect("journal query");
+        let mut query = [0u8; 56];
+        let mut query_ret = 0u32;
+        unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_QUERY_USN_JOURNAL,
+                ptr::null(),
+                0,
+                query.as_mut_ptr(),
+                query.len() as u32,
+                &mut query_ret,
+                ptr::null_mut(),
+            );
+        }
+        eprintln!(
+            "USN query ret={query_ret} id={:#x} first={:#x} next={:#x} lowest={:#x} max={:#x}",
+            le_u64(&query, 0),
+            le_u64(&query, 8),
+            le_u64(&query, 16),
+            le_u64(&query, 24),
+            le_u64(&query, 32)
+        );
+        let starts = [st.first_usn, st.next_usn.saturating_sub(8192), 0];
+        let masks = [
+            USN_REASON_ALL_DEFINED,
+            0xFFFF_FFFF,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x0000_FFFF,
+        ];
+        let mut buffer = vec![0u8; 4096];
+        for start in starts {
+            for mask in masks {
+                let input = ReadUsnJournalInput {
+                    start_usn: start as i64,
+                    reason_mask: mask,
+                    return_only_on_close: 0,
+                    timeout: 0,
+                    bytes_to_wait_for: 0,
+                    journal_id: st.id,
+                };
+                let mut ret = 0u32;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        h,
+                        FSCTL_READ_USN_JOURNAL,
+                        (&input as *const ReadUsnJournalInput).cast(),
+                        40,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        &mut ret,
+                        ptr::null_mut(),
+                    )
+                };
+                let next = if ret >= 8 { le_u64(&buffer, 0) } else { 0 };
+                eprintln!(
+                    "USN probe start={start:#x} mask={mask:#010x} ok={ok} ret={ret} next={next:#x} err={}",
+                    unsafe { GetLastError() }
+                );
+            }
+        }
+        unsafe { CloseHandle(h) };
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -620,6 +943,34 @@ mod tests {
             left.sort();
         }
         assert_eq!(left, vec!["C_.klmft".to_string(), "D_.klmft".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_corrupt_index_header_before_dense_allocation() {
+        let dir = temp_dir("bad-header");
+        let path = dir.join("C_.klmft");
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..8].copy_from_slice(&INDEX_MAGIC.to_le_bytes());
+        header[8..12].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        header[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, header).expect("write corrupt header");
+
+        assert!(load_index(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_in_persistent_index() {
+        let dir = temp_dir("trailing-bytes");
+        let path = dir.join("C_.klmft");
+        let mut bytes = vec![0u8; HEADER_SIZE + 1];
+        bytes[0..8].copy_from_slice(&INDEX_MAGIC.to_le_bytes());
+        bytes[8..12].copy_from_slice(&INDEX_VERSION.to_le_bytes());
+        bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&path, bytes).expect("write malformed index");
+
+        assert!(load_index(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

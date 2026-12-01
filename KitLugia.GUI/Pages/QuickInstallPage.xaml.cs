@@ -15,6 +15,8 @@ namespace KitLugia.GUI.Pages
     {
         private string? _isoPath;
         private string? _extractPath;
+        private bool _installInProgress;
+        private bool _cleanupRequested;
 
         public QuickInstallPage()
         {
@@ -48,8 +50,26 @@ namespace KitLugia.GUI.Pages
             this.Loaded -= QuickInstallPage_Loaded;
             this.Unloaded -= QuickInstallPage_Unloaded;
             this.DataContext = null;
-            if (_extractPath != null && Directory.Exists(_extractPath))
-                try { Directory.Delete(_extractPath, true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            if (_installInProgress)
+            {
+                // O diretório contém install.wim/esd usado pelo DISM. Apagá-lo durante
+                // a instalação (ao navegar para outra página) interrompe /Apply-Image.
+                // Adia a limpeza até o fluxo terminar.
+                _cleanupRequested = true;
+            }
+            else
+            {
+                CleanupExtractedFiles();
+            }
+        }
+
+        private void CleanupExtractedFiles()
+        {
+            string? path = _extractPath;
+            _extractPath = null;
+            if (path != null && Directory.Exists(path))
+                try { Directory.Delete(path, true); }
+                catch (Exception ex) { Logger.LogWarning("QuickInstallPage.Cleanup", ex.Message); }
         }
 
         private async Task<(int ExitCode, string Output, string Error)> Run(string file, string args, int timeoutMs = 300000)
@@ -272,6 +292,7 @@ namespace KitLugia.GUI.Pages
                 if (MessageBox.Show(msg, "Confirmar", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
                     return;
 
+                _installInProgress = true;
                 SetBusy(true);
                 Log("══════ INICIANDO ══════");
 
@@ -471,7 +492,9 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
+                _installInProgress = false;
                 SetBusy(false);
+                if (_cleanupRequested) CleanupExtractedFiles();
             }
         }
     }

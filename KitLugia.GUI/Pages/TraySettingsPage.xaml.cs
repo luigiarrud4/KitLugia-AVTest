@@ -488,8 +488,7 @@ namespace KitLugia.GUI.Pages
             var tray = GetTrayService();
             if (tray != null)
             {
-                tray.AutoCleanThresholdPercent = val;
-                tray.SaveSettings();
+                tray.SetAutoCleanThresholdPercent(val);
             }
         }
 
@@ -538,39 +537,18 @@ namespace KitLugia.GUI.Pages
             public double FreeGB;
         }
 
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct MEMORYSTATUSEX
-        {
-            public uint dwLength;
-            public uint dwMemoryLoad;
-            public ulong ullTotalPhys;
-            public ulong ullAvailPhys;
-            public ulong ullTotalPageFile;
-            public ulong ullAvailPageFile;
-            public ulong ullTotalVirtual;
-            public ulong ullAvailVirtual;
-            public ulong ullAvailExtendedVirtual;
-        }
-
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
-
         private MemoryInfo GetMemoryStats()
         {
-            var m = new MEMORYSTATUSEX();
-            m.dwLength = (uint)System.Runtime.InteropServices.Marshal.SizeOf(m);
-            GlobalMemoryStatusEx(ref m);
-
+            var stats = MemoryOptimizer.GetMemoryStats();
             return new MemoryInfo
             {
-                Percent = (int)m.dwMemoryLoad,
-                TotalGB = m.ullTotalPhys / (1024.0 * 1024.0 * 1024.0),
-                FreeGB = m.ullAvailPhys / (1024.0 * 1024.0 * 1024.0),
-                UsedGB = (m.ullTotalPhys - m.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0)
+                Percent = stats.Percent,
+                TotalGB = stats.TotalGB,
+                UsedGB = stats.UsedGB,
+                FreeGB = stats.FreeGB
             };
         }
 
-        // ═══════════════════════════════════════════════════════════════
         // LIMITADOR DE RAM POR PROCESSO
         // ═══════════════════════════════════════════════════════════════
 

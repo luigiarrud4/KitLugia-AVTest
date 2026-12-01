@@ -1,4 +1,4 @@
-using KitLugia.Core;
+﻿using KitLugia.Core;
 using KitLugia.GUI.Helpers;
 using System;
 using System.Collections.Generic;
@@ -43,16 +43,16 @@ namespace KitLugia.GUI.Pages
 
                 if (found)
                 {
-                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#223322");
+                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#223322")!;
                     TxtWinpeStatus.Text = "WinPE pronto";
-                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#88FF88");
+                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#88FF88")!;
                     BtnRemoveWinpe.Visibility = Visibility.Visible;
                 }
                 else
                 {
-                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#222233");
+                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#222233")!;
                     TxtWinpeStatus.Text = "WinPE nao preparado";
-                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#8888FF");
+                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#8888FF")!;
                     BtnRemoveWinpe.Visibility = Visibility.Collapsed;
                 }
 
@@ -82,7 +82,7 @@ namespace KitLugia.GUI.Pages
                         foreach (var part in disk.Partitions)
                         {
                             if (part.IsUnallocated) continue;
-                            string letter = part.DriveLetter?.Trim().TrimEnd(':');
+                            string? letter = part.DriveLetter?.Trim().TrimEnd(':');
                             if (string.IsNullOrEmpty(letter) || letter.Length != 1 || letter[0] < 'A' || letter[0] > 'Z') continue;
                             list.Add((letter.ToUpperInvariant(), part.FreeSpace, part.Size, disk.Index, part.Index));
                         }

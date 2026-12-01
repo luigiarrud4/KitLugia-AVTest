@@ -49,6 +49,10 @@ namespace KitLugia.GUI.Helpers
         private const uint SEM_NOGPFAULTERRORBOX = 0x0002;
         private static bool _errorModeSet;
 
+        // Ícone genérico cacheado: evita 1000+ bitmaps iguais quando AppsPage resolve
+        // ícones de programas sem DisplayIcon/InstallLocation/UninstallString válidos.
+        private static BitmapSource? _genericIcon;
+
         /// <summary>Suprime hard-error boxes do Windows neste processo (chamar 1× no startup).</summary>
         public static void SuppressHardErrorDialogs()
         {
@@ -698,6 +702,9 @@ namespace KitLugia.GUI.Helpers
 
         public static BitmapSource? GetGenericIcon()
         {
+            if (_genericIcon != null)
+                return _genericIcon;
+
             try
             {
                 string system32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
@@ -712,7 +719,11 @@ namespace KitLugia.GUI.Helpers
                         {
                             var bmp = IconToBitmapSource(icon);
                             DestroyIcon(shfi.hIcon);
-                            if (bmp != null) return bmp;
+                            if (bmp != null)
+                            {
+                                _genericIcon = bmp;
+                                return bmp;
+                            }
                         }
                     }
                 }

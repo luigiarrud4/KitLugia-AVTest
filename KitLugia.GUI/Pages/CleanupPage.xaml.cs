@@ -21,6 +21,7 @@ namespace KitLugia.GUI.Pages
     {
         private bool _isCleaning = false;
         private bool _isCleanupOperation;
+        private bool _isCleanedUp;
         private List<KitLugia.Core.RegistryCleaner.RegistryIssue>? _registryIssues;
         private List<RegistryIssueViewModel> _registryIssueViewModels = new();
 
@@ -34,6 +35,8 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_isCleanedUp) return;
+            _isCleanedUp = true;
             if (InstallMonitor.IsRunning)
             {
                 InstallMonitor.OnChange -= OnMonitorChange;
@@ -902,6 +905,7 @@ namespace KitLugia.GUI.Pages
             }
             else
             {
+                _isCleanedUp = false;
                 InstallMonitor.OnChange += OnMonitorChange;
                 InstallMonitor.Start();
                 MonitorStatusDot.Background = new SolidColorBrush(Color.FromRgb(76, 175, 80));
@@ -917,11 +921,17 @@ namespace KitLugia.GUI.Pages
 
         private void OnMonitorChange(InstallMonitorChange change)
         {
-            if (Application.Current?.Dispatcher == null || Application.Current.Dispatcher.HasShutdownFinished) return;
-            Application.Current.Dispatcher.Invoke(() =>
+            var dispatcher = Application.Current?.Dispatcher;
+            if (_isCleanedUp || dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+            // FileSystemWatcher chama este evento em thread de sistema. Invoke
+            // sincrono podia bloquear o callback esperando a UI enquanto a UI
+            // desmontava o watcher no Cleanup/Stop.
+            try { dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_isCleanedUp) return;
                 RefreshMonitorList();
-            });
+            })); }
+            catch (InvalidOperationException) { }
         }
 
         private void RefreshMonitorList()

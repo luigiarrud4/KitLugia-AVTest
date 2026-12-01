@@ -62,6 +62,7 @@ namespace KitLugia.GUI.Pages
         private string _portableSort = "Default";
 
         private bool _isAppOperation;
+        private int _lifecycleGeneration;
 
         // Junk (leftovers persistence)
         private List<LeftoverJunkItem>? _junkItems;
@@ -154,6 +155,20 @@ namespace KitLugia.GUI.Pages
         {
             try
             {
+                _lifecycleGeneration++;
+                // Desbloquear continuations que aguardam overlays; caso contrário,
+                // navegar com um diálogo aberto mantinha a página viva indefinidamente.
+                _confirmTcs?.TrySetResult(false);
+                _confirmTcs = null;
+                _portableScopeTcs?.TrySetResult(null);
+                _portableScopeTcs = null;
+                _scanningPrograms.Clear();
+                _pendingReviews.Clear();
+                _reviewFileItems.Clear();
+                _reviewRegItems.Clear();
+                _reviewAutoMotivos.Clear();
+                _reviewResult = null;
+                _portableScopeItems.Clear();
                 // Parar a animação da barrinha do ponto de restauração
                 StopRestoreProgressAnimation();
 
@@ -177,6 +192,9 @@ namespace KitLugia.GUI.Pages
                         // Cleanup Programs UI
                         ProgramsList.ItemsSource = null;
                         ProgramsList.Items.Clear();
+                        if (ConfirmOverlay != null) ConfirmOverlay.Visibility = Visibility.Collapsed;
+                        if (PortableScopeOverlay != null) PortableScopeOverlay.Visibility = Visibility.Collapsed;
+                        PortableScopeDrivePanels?.Children.Clear();
                     }
                     catch (Exception ex)
                     {
@@ -205,7 +223,6 @@ namespace KitLugia.GUI.Pages
                 // Dispor resources
                 _bloatwareCts?.Dispose();
                 _programsCts?.Dispose();
-                _portableCts?.Dispose();
                 _bloatwareCts = null;
                 _programsCts = null;
                 _portableCts = null;
@@ -385,7 +402,7 @@ namespace KitLugia.GUI.Pages
 
         private Task<bool> ShowConfirmAsync(string message, string title)
         {
-            _confirmTcs = new TaskCompletionSource<bool>();
+            _confirmTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             ConfirmTitle.Text = title;
             ConfirmMessage.Text = message;
             ConfirmOverlay.Visibility = Visibility.Visible;
@@ -857,8 +874,7 @@ namespace KitLugia.GUI.Pages
                         }
                     }
 
-                    if (BloatwareLoadingPanel != null) BloatwareLoadingPanel.Progress = "";
-                    BloatwareLoadingPanel.Visibility = Visibility.Collapsed;
+                    BloatwareLoadingPanel?.Visibility = Visibility.Collapsed;
                     string message = $"Remoção concluída:\n\n✅ {successCount} app(s) removidos";
                     if (failCount > 0) message += $"\n⚠️ {failCount} falharam";
                     message += "\n\nOs resíduos podem ser limpos na aba \"Resíduos\".";
@@ -1567,6 +1583,12 @@ namespace KitLugia.GUI.Pages
                 motivosAuto.Add("A limpeza automática falhou — tudo foi enviado para revisão: " + ex.Message);
             }
 
+            // Captura o resultado da limpeza automática para o painel de revisão.
+            // Antes estes campos ficavam sempre 0/vazio (CS0649) e a mensagem
+            // "N item(ns) 100% confirmados já foram limpos sozinhos" nunca aparecia.
+            _reviewAutoRemovidos = autoRemovidos;
+            _reviewAutoMotivos = motivosAuto;
+
             // Se a desinstalação FALHOU, abre a janela nova listando SOMENTE o que o
             // kit tem 100% de certeza que é deste programa (pastas/arquivos dentro da
             // pasta de instalação ou pasta AppData com o nome exato; registro com a
@@ -1837,7 +1859,7 @@ namespace KitLugia.GUI.Pages
 
         private Task<(bool IncludeProfile, string[] Roots)?> ShowPortableScopeAsync()
         {
-            _portableScopeTcs = new TaskCompletionSource<(bool, string[])?>();
+            _portableScopeTcs = new TaskCompletionSource<(bool, string[])?>(TaskCreationOptions.RunContinuationsAsynchronously);
             PortableScopeDrivePanels.Children.Clear();
             _portableScopeItems.Clear();
             _portableScopeSysIndex = -1;
@@ -1899,9 +1921,11 @@ namespace KitLugia.GUI.Pages
 
         private async void LoadPortableApps()
         {
+            int generation = _lifecycleGeneration;
             // Escopo do scan: overlay dentro da pagina (mesmo padrao do
             // ConfirmOverlay). Cancelar no overlay aborta sem tocar na lista.
             var scope = await ShowPortableScopeAsync();
+            if (generation != _lifecycleGeneration || !IsLoaded) return;
             if (scope == null)
             {
                 if (PortableLoadingPanel != null) PortableLoadingPanel.Visibility = Visibility.Collapsed;
@@ -1912,12 +1936,14 @@ namespace KitLugia.GUI.Pages
             if (PortableList != null) PortableList.ItemsSource = null;
             if (PortableLoadingPanel != null) PortableLoadingPanel.Progress = "Lendo índice MFT dos volumes (1ª vez ~15s)...";
 
+            CancellationTokenSource? loadCts = null;
             try
             {
-                _portableCts?.Cancel();
-                _portableCts = new CancellationTokenSource();
-
-                var token = _portableCts.Token;
+                var previousCts = _portableCts;
+                loadCts = new CancellationTokenSource();
+                _portableCts = loadCts;
+                previousCts?.Cancel();
+                var token = loadCts.Token;
         var apps = await Task.Run(() => PortableAppScanner.Scan((done, total) =>
         {
             // InvokeAsync (NAO Invoke): este callback vem de varias threads do pool
@@ -1925,7 +1951,7 @@ namespace KitLugia.GUI.Pages
             // presa esperando a fila do Dispatcher. InvokeAsync so enfileira.
             Dispatcher.InvokeAsync(() =>
             {
-                if (PortableLoadingPanel != null)
+                if (generation == _lifecycleGeneration && IsLoaded && PortableLoadingPanel != null)
                     PortableLoadingPanel.Progress = $"Varrendo pastas... {done}/{total}";
             });
         }, token, status: msg =>
@@ -1934,10 +1960,13 @@ namespace KitLugia.GUI.Pages
             // Vem do Core já com throttle; InvokeAsync so enfileira.
             Dispatcher.InvokeAsync(() =>
             {
-                if (PortableLoadingPanel != null)
+                if (generation == _lifecycleGeneration && IsLoaded && PortableLoadingPanel != null)
                     PortableLoadingPanel.Progress = msg;
             });
         }, scope.Value.IncludeProfile, scope.Value.Roots), token);
+
+                token.ThrowIfCancellationRequested();
+                if (generation != _lifecycleGeneration || !IsLoaded) return;
 
                 PortableCollection = new ObservableCollection<PortableDetectedViewModel>(
                     apps.Select(a => new PortableDetectedViewModel(a)));
@@ -1949,7 +1978,12 @@ namespace KitLugia.GUI.Pages
 
                 // Load icons for portable apps asynchronously
                 if (PortableCollection.Count > 0)
-                    _ = Task.Run(() => LoadPortableIconsAsync(token));
+                {
+                    // Snapshot na UI e executar a extração em worker: o método usa
+                    // I/O de arquivos e leitura de ícones antes do primeiro await.
+                    var collectionSnapshot = PortableCollection.ToList();
+                    await Task.Run(() => LoadPortableIconsAsync(collectionSnapshot, token, generation), token);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1958,20 +1992,30 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogError("LoadPortableApps", ex.Message);
-                MessageBox.Show($"Erro ao detectar apps portáteis: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (generation == _lifecycleGeneration && IsLoaded)
+                    MessageBox.Show($"Erro ao detectar apps portáteis: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally
             {
-                if (PortableLoadingPanel != null) PortableLoadingPanel.Visibility = Visibility.Collapsed;
+                if (loadCts != null)
+                {
+                    if (ReferenceEquals(_portableCts, loadCts)) _portableCts = null;
+                    loadCts.Dispose();
+                }
+                if (generation == _lifecycleGeneration && IsLoaded && PortableLoadingPanel != null)
+                    PortableLoadingPanel.Visibility = Visibility.Collapsed;
             }
         }
 
-        private async Task LoadPortableIconsAsync(CancellationToken token)
+        private async Task LoadPortableIconsAsync(
+            IReadOnlyList<PortableDetectedViewModel> collection,
+            CancellationToken token,
+            int generation)
         {
-            if (PortableCollection == null) return;
+            if (generation != _lifecycleGeneration || token.IsCancellationRequested) return;
 
-            int totalIcons = PortableCollection.Count;
-            var items = PortableCollection
+            int totalIcons = collection.Count;
+            var items = collection
                 .Where(p => p.Icon == null && !string.IsNullOrEmpty(p.MainExecutable))
                 .ToList();
 
@@ -1979,11 +2023,11 @@ namespace KitLugia.GUI.Pages
 
             await Dispatcher.InvokeAsync(() =>
             {
-                if (PortableIconProgressText != null)
+                if (generation == _lifecycleGeneration && IsLoaded && PortableIconProgressText != null)
                     PortableIconProgressText.Text = $"Ícones: 0/{items.Count}";
             });
 
-            var semaphore = new System.Threading.SemaphoreSlim(5, 5);
+            using var semaphore = new System.Threading.SemaphoreSlim(5, 5);
             var tasks = items.Select(async app =>
             {
                 await semaphore.WaitAsync(token);
@@ -2010,10 +2054,11 @@ namespace KitLugia.GUI.Pages
                     {
                         await Dispatcher.InvokeAsync(() =>
                         {
+                            if (generation != _lifecycleGeneration || !IsLoaded) return;
                             app.Icon = icon;
-                            if (PortableIconProgressText != null && PortableCollection != null)
+                            if (PortableIconProgressText != null)
                             {
-                                int loaded = PortableCollection.Count(p => p.Icon != null);
+                                int loaded = collection.Count(p => p.Icon != null);
                                 PortableIconProgressText.Text = $"Ícones: {loaded}/{items.Count}";
                             }
                         }, System.Windows.Threading.DispatcherPriority.Background);
@@ -2023,9 +2068,11 @@ namespace KitLugia.GUI.Pages
             });
 
             await Task.WhenAll(tasks);
+            token.ThrowIfCancellationRequested();
 
             await Dispatcher.InvokeAsync(() =>
             {
+                if (generation != _lifecycleGeneration || !IsLoaded) return;
                 if (PortableList != null) PortableList.Items.Refresh();
                 if (PortableIconProgressText != null)
                     PortableIconProgressText.Text = "Ícones carregados!";

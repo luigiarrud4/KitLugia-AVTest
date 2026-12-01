@@ -49,6 +49,8 @@ namespace KitLugia.GUI.Pages.WindowsSettings
         private System.Windows.Threading.DispatcherTimer? _progressHideTimer;
         private double _lastPct = -1;
 
+        private int _lifecycleGeneration;
+        private bool _loadedOnce;
         private readonly Dictionary<string, ImageSource> _iconCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _iconLock = new();
         private Dictionary<string, UninstallInfo>? _uninstallCache;
@@ -72,12 +74,26 @@ namespace KitLugia.GUI.Pages.WindowsSettings
         public StoreRemakePage()
         {
             InitializeComponent();
-            Loaded += async (_, __) => await OnLoadedAsync();
+            Loaded += StoreRemakePage_Loaded;
             Unloaded += StoreRemakePage_Unloaded;
-            LvPackages.SelectionChanged += (_, __) => UpdateMainToolbarState();
+            LvPackages.SelectionChanged += StoreRemakePage_SelectionChanged;
         }
 
+        private void StoreRemakePage_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (_loadedOnce) return;
+            _lifecycleGeneration++;
+            int generation = _lifecycleGeneration;
+            _loadedOnce = true;
+            _ = OnLoadedAsync(generation);
+        }
+
+        private void StoreRemakePage_SelectionChanged(object sender, SelectionChangedEventArgs e)
+            => UpdateMainToolbarState();
+
         private void StoreRemakePage_Unloaded(object sender, RoutedEventArgs e) => Cleanup();
+
+
 
         /// <summary>
         /// Encerra os timers da pagina. Publico para seguir o padrao do projeto
@@ -86,13 +102,24 @@ namespace KitLugia.GUI.Pages.WindowsSettings
         /// </summary>
         public void Cleanup()
         {
-            try { _searchAnimTimer?.Stop(); _searchAnimTimer = null; } catch { }
-            try { _progressHideTimer?.Stop(); _progressHideTimer = null; } catch { }
+            _lifecycleGeneration++;
+            _loadedOnce = false;
+            try { _searchAnimTimer?.Stop(); if (_searchAnimTimer != null) _searchAnimTimer.Tick -= SearchAnimTimer_Tick; _searchAnimTimer = null; } catch { }
+            try { _progressHideTimer?.Stop(); if (_progressHideTimer != null) _progressHideTimer.Tick -= ProgressHideTimer_Tick; _progressHideTimer = null; } catch { }
+            lock (_iconLock) _iconCache.Clear();
+            _installed.Clear();
+            _results.Clear();
+            _uninstallCache = null;
+            _uninstallCacheTime = DateTime.MinValue;
+            LvPackages.SelectionChanged -= StoreRemakePage_SelectionChanged;
+            Loaded -= StoreRemakePage_Loaded;
+            Unloaded -= StoreRemakePage_Unloaded;
             this.DataContext = null;
         }
 
-        private async Task OnLoadedAsync()
+        private async Task OnLoadedAsync(int generation)
         {
+            if (generation != _lifecycleGeneration) return;
             Log("Detectando winget / choco...");
             _wingetPath = StoreEngine.FindWingetPath();
             _chocoPath = StoreEngine.FindChoco();
@@ -487,7 +514,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                 var dot = (i.Id ?? "").IndexOf('.');
                 if (dot > 0)
                 {
-                    var tail = NormKey(i.Id.Substring(dot + 1));
+                    var tail = NormKey((i.Id ?? "").Substring(dot + 1));
                     if (tail.Length >= 3) _installedKeyIndex.Add(tail);
                 }
             }
@@ -768,7 +795,10 @@ namespace KitLugia.GUI.Pages.WindowsSettings
             Log($"{verb} {app.Id} ({app.Source}) force={forceStop}...");
             try
             {
-                if (forceStop) ForceStopForApp(app);
+                // A varredura percorre todos os processos e pode consultar MainModule
+                // (I/O/ACL por processo). Executá-la no handler WPF congelava a página
+                // antes mesmo de o gerenciador de pacotes iniciar.
+                if (forceStop) await Task.Run(() => ForceStopForApp(app));
 
                 string exe, args;
                 if (app.Source.Equals("choco", StringComparison.OrdinalIgnoreCase))
@@ -1022,6 +1052,24 @@ namespace KitLugia.GUI.Pages.WindowsSettings
             try { Dispatcher.BeginInvoke(new Action(() => { TxtInlineDetail.Text = detail.Length > 100 ? detail.Substring(0, 100) + "…" : detail; }), System.Windows.Threading.DispatcherPriority.Background); } catch { }
         }
 
+        private double _searchOffset;
+        private void ProgressHideTimer_Tick(object? sender, EventArgs e)
+        {
+            _progressHideTimer?.Stop();
+            InlineProgressPanel.Visibility = Visibility.Collapsed;
+            _lastPct = -1;
+        }
+
+        private void SearchAnimTimer_Tick(object? sender, EventArgs e)
+        {
+            try
+            {
+                _searchOffset += 4;
+                if (_searchOffset > 90) _searchOffset = -50;
+                ((TranslateTransform)PbSearchFill.RenderTransform).X = _searchOffset;
+            }
+            catch { }
+        }
         private void HideProgressAfterDelay()
         {
             try
@@ -1029,7 +1077,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                 if (_progressHideTimer == null)
                 {
                     _progressHideTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
-                    _progressHideTimer.Tick += (s, e) => { _progressHideTimer.Stop(); InlineProgressPanel.Visibility = Visibility.Collapsed; _lastPct = -1; };
+                    _progressHideTimer.Tick += ProgressHideTimer_Tick;
                 }
                 _progressHideTimer.Stop();
                 _progressHideTimer.Start();
@@ -1568,17 +1616,8 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                 if (_searchAnimTimer == null)
                 {
                     _searchAnimTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-                    double offset = 0;
-                    _searchAnimTimer.Tick += (s, e) =>
-                    {
-                        try
-                        {
-                            offset += 4;
-                            if (offset > 90) offset = -50;
-                            ((TranslateTransform)PbSearchFill.RenderTransform).X = offset;
-                        }
-                        catch { }
-                    };
+                    _searchOffset = 0;
+                    _searchAnimTimer.Tick += SearchAnimTimer_Tick;
                 }
                 _searchAnimTimer.Start();
             }

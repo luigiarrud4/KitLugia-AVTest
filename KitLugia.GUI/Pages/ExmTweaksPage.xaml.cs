@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -19,6 +20,8 @@ namespace KitLugia.GUI.Pages
     {
         private bool _isLoading = true;
         private bool _loadedOnce;
+        private bool _cleanedUp;
+        private CancellationTokenSource? _statusLoadCts;
 
         private static int _sfcProgress;
         private static string _sfcStatus = "";
@@ -45,7 +48,7 @@ namespace KitLugia.GUI.Pages
         // pesado no ctor — a pagina pode ser criada fora de uma operacao do dispatcher).
         private void ExmTweaksPage_Loaded(object sender, RoutedEventArgs e)
         {
-            if (_loadedOnce) return;
+            if (_loadedOnce || _cleanedUp) return;
             _loadedOnce = true;
             _ = LoadCurrentStatus();
         }
@@ -57,12 +60,14 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
-            _sfcCts?.Cancel();
-            _sfcCts?.Dispose();
-            _sfcCts = null;
-            _dismCts?.Cancel();
-            _dismCts?.Dispose();
-            _dismCts = null;
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+            _statusLoadCts?.Cancel();
+            _statusLoadCts = null;
+            // DISM/SFC são operações de reparo do Windows e precisam sobreviver à
+            // navegação: cancelar apenas WaitForExitAsync não encerra o processo filho.
+            // Mantemos os tokens das operações ativos; callbacks visuais abaixo verificam
+            // IsLoaded e não tentam atualizar uma página já descarregada.
             this.Loaded -= ExmTweaksPage_Loaded;
             this.Unloaded -= ExmTweaksPage_Unloaded;
             this.DataContext = null;
@@ -70,122 +75,141 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadCurrentStatus()
         {
-            await Task.Run(() =>
+            var cts = new CancellationTokenSource();
+            _statusLoadCts = cts;
+            var token = cts.Token;
+            _isLoading = true;
+
+            // Os controles são apenas capturados na UI; todas as consultas de Registro
+            // e BCDEdit acontecem no worker. O código antigo fazia Task.Run seguido de
+            // Dispatcher.Invoke envolvendo TODAS as leituras, bloqueando a interface.
+            var toggles = new (System.Windows.Controls.CheckBox CheckBox, TextBlock Status, Func<bool> Read)[]
             {
-                Dispatcher.Invoke(() =>
+                (ChkTcpInitialRto, StatusTcpInitialRto, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto") == 2000),
+                (ChkTcpNonBestEffort, StatusTcpNonBestEffort, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "NonBestEffortLimit") == 0),
+                (ChkTcpDefaultTtl, StatusTcpDefaultTtl, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "DefaultTTL") == 64),
+                (ChkTcp1323, StatusTcp1323, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP1323Opts") == 1),
+                (ChkTcpMaxDupAcks, StatusTcpMaxDupAcks, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "MaxDupAcks") == 2),
+                (ChkDisableWsd, StatusDisableWsd, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableWsd") == 0),
+                (ChkDisableMdns, StatusDisableMdns, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\mDNS", "Start", 3) == 4),
+                (ChkDisableLltd, StatusDisableLltd, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\lltdsvc", "Start", 3) == 4),
+                (ChkDisableBandwidthThrottle, StatusDisableBandwidthThrottle, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "DisableBandwidthThrottle") == 1),
+                (ChkIncreaseUserVa, StatusIncreaseUserVa, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SessionViewSize") == 0x20),
+                (ChkDisableDynamicTick, StatusDisableDynamicTick, () => ReadBcdedit("disabledynamictick") == "Yes"),
+                (ChkTpmBootEntropy, StatusTpmBootEntropy, () => ReadBcdedit("tpmbootentropy") == "No"),
+                (ChkUsePhysicalDest, StatusUsePhysicalDest, () => ReadBcdedit("usephysicaldestination") == "No"),
+                (ChkUseLegacyApic, StatusUseLegacyApic, () => ReadBcdedit("uselegacyapic") == "No"),
+                (ChkDisableLicenseManager, StatusDisableLicenseManager, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\LicenseManager", "Start", 3) == 4),
+                (ChkDisableWlidsvc, StatusDisableWlidsvc, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\wlidsvc", "Start", 3) == 4),
+                (ChkDisableShpamsvc, StatusDisableShpamsvc, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\shpamsvc", "Start", 3) == 4),
+                (ChkDisableTablet, StatusDisableTablet, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\TabletInputService", "Start", 3) == 4),
+                (ChkDisableLockScreen, StatusDisableLockScreen, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Personalization", "NoLockScreen") == 1),
+                (ChkDisableToast, StatusDisableToast, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableNotificationCenter") == 1),
+                (ChkDisableClipboard, StatusDisableClipboard, () => ReadRegCuDword(@"SOFTWARE\Microsoft\Clipboard", "EnableClipboardHistory", 1) == 0),
+                (ChkDisableAutoInstall, StatusDisableAutoInstall, () => ReadRegDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate", "AutoDownload") == 2),
+                (ChkDisableBiometrics, StatusDisableBiometrics, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\WbioSrvc", "Start", 3) == 4),
+                (ChkDisableSensors, StatusDisableSensors, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\SensorService", "Start", 3) == 4),
+                (ChkDisableVisualAnimations, StatusDisableVisualAnimations, () => ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting") == 2),
+                (ChkKillMenu, StatusKillMenu, () => ReadRegCuDword(@"Control Panel\Desktop", "AutoEndTasks") == 1),
+                (ChkHideTaskView, StatusHideTaskView, () => ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton") == 0),
+                (ChkDisableMica, StatusDisableMica, () => ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\Dwm", "MicaEnabled") == 0),
+                (ChkDisableSnapAssist, StatusDisableSnapAssist, () => ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssist", 1) == 0),
+                (ChkMouseAccel, StatusMouseAccel, () => ReadRegCuDword(@"Control Panel\Mouse", "MouseSpeed") == 0),
+                (ChkKeyboard, StatusKeyboard, () => ReadRegCuDword(@"Control Panel\Keyboard", "KeyboardSpeed") == 31),
+                (ChkCursorSuppression, StatusCursorSuppression, () => ReadRegCuCursorMask() == false),
+                (ChkDisableMinidumps, StatusDisableMinidumps, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled") == 0),
+                (ChkDisableAutoRebootCrash, StatusDisableAutoRebootCrash, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot") == 0),
+                (ChkZeroStartupDelay, StatusZeroStartupDelay, () => ReadRegDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec") == 0),
+                (ChkDisableBootAnimation, StatusDisableBootAnimation, () => ReadRegDword(@"SOFTWARE\Microsoft\DWM", "EnableMachineBootAnimation") == 0),
+                (ChkDisablePrefetch, StatusDisablePrefetch, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnablePrefetcher", 3) == 0),
+                (ChkLargeSystemCache, StatusLargeSystemCache, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 0) == 1),
+                (ChkDisablePagingExecutive, StatusDisablePagingExecutive, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 0) == 1),
+                (ChkDisableExceptionChain, StatusDisableExceptionChain, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DisableExceptionChainValidation", 0) == 1),
+                (ChkDisableCfg, StatusDisableCfg, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "EnableCfg", 1) == 0),
+                (ChkDistributeTimers, StatusDistributeTimers, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DistributeTimers", 0) == 1),
+                (ChkBlockCortana, StatusBlockCortana, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana", 1) == 0),
+                (ChkDisableActivityFeed, StatusDisableActivityFeed, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed", 1) == 0),
+                (ChkDisableWindowsFeeds, StatusDisableWindowsFeeds, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 1) == 0),
+                (ChkBlockAdvertisingId, StatusBlockAdvertisingId, () => ReadRegDword(@"Software\Policies\Microsoft\Windows\AdvertisingInfo", "DisabledByGroupPolicy", 0) == 1),
+                (ChkDisableConsumerFeatures, StatusDisableConsumerFeatures, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures", 0) == 1),
+                (ChkDisableErrorReporting, StatusDisableErrorReporting, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting", "Disabled", 0) == 1),
+                (ChkNetworkThrottlingIndex, StatusNetworkThrottlingIndex, () => ReadRegDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", 10) == -1),
+                (ChkDisableSpooler, StatusDisableSpooler, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Spooler", "Start", 3) == 4),
+                (ChkDisableBluetooth, StatusDisableBluetooth, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\BTAGService", "Start", 3) == 4 && ReadRegDword(@"SYSTEM\CurrentControlSet\Services\bthserv", "Start", 3) == 4),
+                (ChkDisableMapsBroker, StatusDisableMapsBroker, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\MapsBroker", "Start", 3) == 4),
+                (ChkDisableSysMain, StatusDisableSysMain, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\SysMain", "Start", 3) == 4),
+                (ChkKeyboardDataQueue, StatusKeyboardDataQueue, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 0) == 100),
+                (ChkMouseDataQueue, StatusMouseDataQueue, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 0) == 100)
+            };
+
+            try
+            {
+                var values = await Task.Run(() =>
                 {
-                    _isLoading = true;
-
-                    SetToggle(ChkTcpInitialRto, StatusTcpInitialRto, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto") == 2000);
-                    SetToggle(ChkTcpNonBestEffort, StatusTcpNonBestEffort, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "NonBestEffortLimit") == 0);
-                    SetToggle(ChkTcpDefaultTtl, StatusTcpDefaultTtl, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "DefaultTTL") == 64);
-                    SetToggle(ChkTcp1323, StatusTcp1323, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP1323Opts") == 1);
-                    SetToggle(ChkTcpMaxDupAcks, StatusTcpMaxDupAcks, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "MaxDupAcks") == 2);
-                    SetToggle(ChkDisableWsd, StatusDisableWsd, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableWsd") == 0);
-                    SetToggle(ChkDisableMdns, StatusDisableMdns, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\mDNS", "Start", 3) == 4);
-                    SetToggle(ChkDisableLltd, StatusDisableLltd, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\lltdsvc", "Start", 3) == 4);
-
-                    SetToggle(ChkDisableBandwidthThrottle, StatusDisableBandwidthThrottle, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "DisableBandwidthThrottle") == 1);
-                    SetToggle(ChkIncreaseUserVa, StatusIncreaseUserVa, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SessionViewSize") == 0x20);
-                    SetToggle(ChkDisableDynamicTick, StatusDisableDynamicTick, ReadBcdedit("disabledynamictick") == "Yes");
-                    SetToggle(ChkTpmBootEntropy, StatusTpmBootEntropy, ReadBcdedit("tpmbootentropy") == "No");
-                    SetToggle(ChkUsePhysicalDest, StatusUsePhysicalDest, ReadBcdedit("usephysicaldestination") == "No");
-                    SetToggle(ChkUseLegacyApic, StatusUseLegacyApic, ReadBcdedit("uselegacyapic") == "No");
-
-                    SetToggle(ChkDisableLicenseManager, StatusDisableLicenseManager, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\LicenseManager", "Start", 3) == 4);
-                    SetToggle(ChkDisableWlidsvc, StatusDisableWlidsvc, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\wlidsvc", "Start", 3) == 4);
-                    SetToggle(ChkDisableShpamsvc, StatusDisableShpamsvc, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\shpamsvc", "Start", 3) == 4);
-                    SetToggle(ChkDisableTablet, StatusDisableTablet, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\TabletInputService", "Start", 3) == 4);
-
-                    SetToggle(ChkDisableLockScreen, StatusDisableLockScreen, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Personalization", "NoLockScreen") == 1);
-                    SetToggle(ChkDisableToast, StatusDisableToast, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableNotificationCenter") == 1);
-                    SetToggle(ChkDisableClipboard, StatusDisableClipboard, ReadRegCuDword(@"SOFTWARE\Microsoft\Clipboard", "EnableClipboardHistory", 1) == 0);
-                    SetToggle(ChkDisableAutoInstall, StatusDisableAutoInstall, ReadRegDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate", "AutoDownload") == 2);
-                    SetToggle(ChkDisableBiometrics, StatusDisableBiometrics, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\WbioSrvc", "Start", 3) == 4);
-                    SetToggle(ChkDisableSensors, StatusDisableSensors, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\SensorService", "Start", 3) == 4);
-                    SetToggle(ChkDisableVisualAnimations, StatusDisableVisualAnimations, ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting") == 2);
-                    SetToggle(ChkKillMenu, StatusKillMenu, ReadRegCuDword(@"Control Panel\Desktop", "AutoEndTasks") == 1);
-                    SetToggle(ChkHideTaskView, StatusHideTaskView, ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton") == 0);
-                    SetToggle(ChkDisableMica, StatusDisableMica, ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\Dwm", "MicaEnabled") == 0);
-                    SetToggle(ChkDisableSnapAssist, StatusDisableSnapAssist, ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssist", 1) == 0);
-
-                    SetToggle(ChkMouseAccel, StatusMouseAccel, ReadRegCuDword(@"Control Panel\Mouse", "MouseSpeed") == 0);
-                    SetToggle(ChkKeyboard, StatusKeyboard, ReadRegCuDword(@"Control Panel\Keyboard", "KeyboardSpeed") == 31);
-                    SetToggle(ChkCursorSuppression, StatusCursorSuppression, ReadRegCuCursorMask() == false);
-
-                    SetToggle(ChkDisableMinidumps, StatusDisableMinidumps, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled") == 0);
-                    SetToggle(ChkDisableAutoRebootCrash, StatusDisableAutoRebootCrash, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot") == 0);
-                    SetToggle(ChkZeroStartupDelay, StatusZeroStartupDelay, ReadRegDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec") == 0);
-                    SetToggle(ChkDisableBootAnimation, StatusDisableBootAnimation, ReadRegDword(@"SOFTWARE\Microsoft\DWM", "EnableMachineBootAnimation") == 0);
-
-                    UpdateLabel(StatusCleanWuCache, false);
-                    UpdateLabel(StatusCleanRecent, false);
-                    UpdateLabel(StatusCleanIeCache, false);
-                    UpdateLabel(StatusCleanDumpsLogs, false);
-                    UpdateLabel(StatusFlushNetworkCache, false);
-
-                    SetToggle(ChkDisablePrefetch, StatusDisablePrefetch, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnablePrefetcher", 3) == 0);
-                    SetToggle(ChkLargeSystemCache, StatusLargeSystemCache, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 0) == 1);
-                    SetToggle(ChkDisablePagingExecutive, StatusDisablePagingExecutive, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 0) == 1);
-                    SetToggle(ChkDisableExceptionChain, StatusDisableExceptionChain, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DisableExceptionChainValidation", 0) == 1);
-                    SetToggle(ChkDisableCfg, StatusDisableCfg, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "EnableCfg", 1) == 0);
-                    SetToggle(ChkDistributeTimers, StatusDistributeTimers, ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DistributeTimers", 0) == 1);
-
-                    SetToggle(ChkBlockCortana, StatusBlockCortana, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana", 1) == 0);
-                    SetToggle(ChkDisableActivityFeed, StatusDisableActivityFeed, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed", 1) == 0);
-                    SetToggle(ChkDisableWindowsFeeds, StatusDisableWindowsFeeds, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 1) == 0);
-                    SetToggle(ChkBlockAdvertisingId, StatusBlockAdvertisingId, ReadRegDword(@"Software\Policies\Microsoft\Windows\AdvertisingInfo", "DisabledByGroupPolicy", 0) == 1);
-                    SetToggle(ChkDisableConsumerFeatures, StatusDisableConsumerFeatures, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures", 0) == 1);
-                    SetToggle(ChkDisableErrorReporting, StatusDisableErrorReporting, ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting", "Disabled", 0) == 1);
-
-                    SetToggle(ChkNetworkThrottlingIndex, StatusNetworkThrottlingIndex, ReadRegDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", 10) == -1);
-
-                    SetToggle(ChkDisableSpooler, StatusDisableSpooler, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Spooler", "Start", 3) == 4);
-                    SetToggle(ChkDisableBluetooth, StatusDisableBluetooth, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\BTAGService", "Start", 3) == 4 && ReadRegDword(@"SYSTEM\CurrentControlSet\Services\bthserv", "Start", 3) == 4);
-                    SetToggle(ChkDisableMapsBroker, StatusDisableMapsBroker, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\MapsBroker", "Start", 3) == 4);
-                    SetToggle(ChkDisableSysMain, StatusDisableSysMain, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\SysMain", "Start", 3) == 4);
-
-                    SetToggle(ChkKeyboardDataQueue, StatusKeyboardDataQueue, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 0) == 100);
-                    SetToggle(ChkMouseDataQueue, StatusMouseDataQueue, ReadRegDword(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 0) == 100);
-
-                    if (_sfcRunning)
+                    var result = new bool[toggles.Length];
+                    for (int i = 0; i < toggles.Length; i++)
                     {
-                        ProgressSfc.Visibility = System.Windows.Visibility.Visible;
-                        ProgressSfc.IsIndeterminate = _sfcProgress == 0;
-                        if (_sfcProgress > 0)
-                            ProgressSfc.Value = _sfcProgress;
-                        BtnSfcScan.IsEnabled = false;
-                        BtnSfcScan.Content = _sfcProgress > 0 ? $"{_sfcProgress}%" : "Executando...";
-                        UpdateTransientLabel(StatusSfcScan, true, "Escaneando...");
+                        token.ThrowIfCancellationRequested();
+                        result[i] = toggles[i].Read();
                     }
-                    else if (!string.IsNullOrEmpty(_sfcStatus))
-                    {
-                        ProgressSfc.Visibility = System.Windows.Visibility.Collapsed;
-                        bool ok = _sfcStatus is "OK" or "Reparado";
-                        UpdateTransientLabel(StatusSfcScan, ok, ok ? _sfcStatus : "Falhou", "Parado");
-                        BtnSfcScan.IsEnabled = true;
-                        BtnSfcScan.Content = _sfcStatus;
-                    }
-                    if (_dismRunning)
-                    {
-                        ProgressDism.Visibility = System.Windows.Visibility.Visible;
-                        ProgressDism.Value = _dismProgress;
-                        BtnDism.IsEnabled = false;
-                        BtnDism.Content = $"{_dismProgress}%";
-                        UpdateTransientLabel(StatusDism, true, "Executando...");
-                    }
-                    else if (!string.IsNullOrEmpty(_dismStatus))
-                    {
-                        ProgressDism.Visibility = System.Windows.Visibility.Collapsed;
-                        bool ok = _dismStatus == "Concluído";
-                        UpdateTransientLabel(StatusDism, ok, ok ? "Concluído" : "Falhou", "Parado");
-                        BtnDism.IsEnabled = true;
-                        BtnDism.Content = _dismStatus;
-                    }
+                    return result;
+                }, token);
 
+                if (token.IsCancellationRequested || !_loadedOnce || !IsLoaded) return;
+                for (int i = 0; i < toggles.Length; i++)
+                    SetToggle(toggles[i].CheckBox, toggles[i].Status, values[i]);
+
+                UpdateLabel(StatusCleanWuCache, false);
+                UpdateLabel(StatusCleanRecent, false);
+                UpdateLabel(StatusCleanIeCache, false);
+                UpdateLabel(StatusCleanDumpsLogs, false);
+                UpdateLabel(StatusFlushNetworkCache, false);
+
+                if (_sfcRunning)
+                {
+                    ProgressSfc.Visibility = Visibility.Visible;
+                    ProgressSfc.IsIndeterminate = _sfcProgress == 0;
+                    if (_sfcProgress > 0) ProgressSfc.Value = _sfcProgress;
+                    BtnSfcScan.IsEnabled = false;
+                    BtnSfcScan.Content = _sfcProgress > 0 ? $"{_sfcProgress}%" : "Executando...";
+                    UpdateTransientLabel(StatusSfcScan, true, "Escaneando...");
+                }
+                else if (!string.IsNullOrEmpty(_sfcStatus))
+                {
+                    ProgressSfc.Visibility = Visibility.Collapsed;
+                    bool ok = _sfcStatus is "OK" or "Reparado";
+                    UpdateTransientLabel(StatusSfcScan, ok, ok ? _sfcStatus : "Falhou", "Parado");
+                    BtnSfcScan.IsEnabled = true;
+                    BtnSfcScan.Content = _sfcStatus;
+                }
+                if (_dismRunning)
+                {
+                    ProgressDism.Visibility = Visibility.Visible;
+                    ProgressDism.Value = _dismProgress;
+                    BtnDism.IsEnabled = false;
+                    BtnDism.Content = $"{_dismProgress}%";
+                    UpdateTransientLabel(StatusDism, true, "Executando...");
+                }
+                else if (!string.IsNullOrEmpty(_dismStatus))
+                {
+                    ProgressDism.Visibility = Visibility.Collapsed;
+                    bool ok = _dismStatus == "Concluído";
+                    UpdateTransientLabel(StatusDism, ok, ok ? "Concluído" : "Falhou", "Parado");
+                    BtnDism.IsEnabled = true;
+                    BtnDism.Content = _dismStatus;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Logger.LogError("ExmTweaksPage.LoadCurrentStatus", ex.ToString()); }
+            finally
+            {
+                if (ReferenceEquals(_statusLoadCts, cts))
+                {
+                    _statusLoadCts = null;
                     _isLoading = false;
-                });
-            });
+                }
+                cts.Dispose();
+            }
         }
 
         private void UpdateLabel(TextBlock label, bool isActive, string textActive = "Ativo", string textInactive = "Padrão")
@@ -250,8 +274,16 @@ namespace KitLugia.GUI.Pages
                 };
                 using var p = Process.Start(psi);
                 if (p == null) return "";
-                var output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(5000);
+                // Ler stdout antes de aguardar evita bloquear caso o pipe encha, mas
+                // ReadToEnd() síncrono podia esperar indefinidamente antes do timeout.
+                var outputTask = p.StandardOutput.ReadToEndAsync();
+                if (!p.WaitForExit(5000))
+                {
+                    try { p.Kill(entireProcessTree: true); } catch { }
+                    try { p.WaitForExit(1000); } catch { }
+                    return "";
+                }
+                var output = outputTask.GetAwaiter().GetResult();
                 foreach (var line in output.Split('\n'))
                 {
                     var trimmed = line.Trim();
@@ -893,7 +925,7 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnSfcScan_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || _sfcRunning || _dismRunning) return;
+            if (_cleanedUp || _isLoading || _sfcRunning || _dismRunning) return;
             var btn = (System.Windows.Controls.Button)sender;
             _sfcRunning = true;
             _sfcProgress = 0;
@@ -942,6 +974,13 @@ namespace KitLugia.GUI.Pages
             bool sfcOk = sfcExitCode == 0 || sfcExitCode == 1;
             bool allOk = dismOk && sfcOk;
 
+            if (!IsLoaded || _cleanedUp)
+            {
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, allOk, allOk
+                    ? "Reparo concluído em background após navegação."
+                    : "Reparo terminou em background com falha; consulte os logs do Windows.");
+                return;
+            }
             ProgressSfc.IsIndeterminate = false;
             ProgressSfc.Visibility = System.Windows.Visibility.Collapsed;
 
@@ -1016,7 +1055,11 @@ namespace KitLugia.GUI.Pages
                             {
                                 _sfcProgress = prog;
                                 _sfcStatus = $"{prog}%";
-                                Dispatcher.Invoke(() => UpdateSfcProgress(btn, prog));
+                                Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (IsLoaded && !token.IsCancellationRequested)
+                                        UpdateSfcProgress(btn, prog);
+                                }));
                             }
                             // ⬇️ NOVO: Reportar progresso ao tracker
                             Services.BackgroundTaskTracker.Instance.UpdateTaskProgress(taskId, $"{prog}%");
@@ -1055,7 +1098,7 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnDism_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || _dismRunning || _sfcRunning) return;
+            if (_cleanedUp || _isLoading || _dismRunning || _sfcRunning) return;
             var btn = (System.Windows.Controls.Button)sender;
             _dismRunning = true;
             _dismProgress = 0;
@@ -1077,10 +1120,11 @@ namespace KitLugia.GUI.Pages
             _dismCts?.Dispose();
             _dismCts = null;
 
-            ProgressDism.Visibility = System.Windows.Visibility.Collapsed;
-
             string display = !string.IsNullOrEmpty(_dismLastOutput) ? _dismLastOutput : (dismOk ? "Concluído" : "Falhou");
             Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, dismOk, display);
+
+            if (!IsLoaded || _cleanedUp) return;
+            ProgressDism.Visibility = System.Windows.Visibility.Collapsed;
 
             UpdateTransientLabel(StatusDism, dismOk, display, "Parado");
             btn.IsEnabled = true;
@@ -1127,7 +1171,11 @@ namespace KitLugia.GUI.Pages
                                 lastProgress = prog;
                                 _dismProgress = prog;
                                 _dismStatus = $"{prog}%";
-                                Dispatcher.Invoke(() => UpdateDismProgress(btn, prog));
+                                Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    if (IsLoaded && !token.IsCancellationRequested)
+                                        UpdateDismProgress(btn, prog);
+                                }));
                                 // ⬇️ NOVO: Reportar progresso ao tracker
                                 Services.BackgroundTaskTracker.Instance.UpdateTaskProgress(taskId, $"{prog}%");
                             }

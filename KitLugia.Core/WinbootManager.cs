@@ -1488,7 +1488,7 @@ namespace KitLugia.Core
                 try
                 {
                     // 1. RÁPIDO: 7zip listing (sem montar ISO, ~1-2s)
-                    string sevenZipPath = FindSevenZipPath();
+                    string? sevenZipPath = FindSevenZipPath();
                     if (!string.IsNullOrEmpty(sevenZipPath))
                     {
                         Log("Tentando detecção via 7zip (rápido)...");

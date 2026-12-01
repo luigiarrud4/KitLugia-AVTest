@@ -76,7 +76,10 @@ namespace KitLugia.GUI.Pages
                 : Task.FromResult(MessageBox.Show(msg, title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes);
 
         private void Progress(double pct, string status) =>
-            Dispatcher.Invoke(() => TxtStatusSub.Text = $"[{pct:0}%] {status}");
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (IsLoaded) TxtStatusSub.Text = $"[{pct:0}%] {status}";
+            }));
 
         // ------------------------------------------------------------- discos
 

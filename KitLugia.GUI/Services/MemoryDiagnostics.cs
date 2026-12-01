@@ -87,6 +87,9 @@ namespace KitLugia.GUI.Services
             var currentMB = current / (1024.0 * 1024.0);
             var peakMB = PeakMemoryBytes / (1024.0 * 1024.0);
             var uptime = Uptime;
+            // GetCurrentProcess retorna um wrapper descartável. Reutilizar uma única
+            // instância evita deixar handles de Process abertos a cada relatório.
+            using var process = Process.GetCurrentProcess();
             
             return $"""
                 === Memory Diagnostics Report ===
@@ -95,8 +98,8 @@ namespace KitLugia.GUI.Services
                 Uptime: {uptime:h\:mm\:ss}
                 Navigations: {_navigationCount}
                 Process ID: {Environment.ProcessId}
-                Threads: {System.Diagnostics.Process.GetCurrentProcess().Threads.Count}
-                Handles: {System.Diagnostics.Process.GetCurrentProcess().HandleCount}
+                Threads: {process.Threads.Count}
+                Handles: {process.HandleCount}
                 =================================
                 """;
         }

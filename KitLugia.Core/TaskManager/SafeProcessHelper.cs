@@ -169,8 +169,9 @@ namespace KitLugia.Core.TaskManager
         public static Dictionary<int, ProcessInfoRaw>? TryEnumerateFast()
         {
             if (!IsNativeAvailable()) return null;
-            // Buffer dinâmico: se atingir 2048, tenta 4096/8192 (servidor/Docker pode ter >2k)
-            int[] sizes = { 2048, 4096, 8192 };
+            // Buffer dinâmico: o Rust retorna -2 quando a lista não cabe; nesse
+            // caso aumentamos a capacidade sem aceitar silenciosamente uma lista truncada.
+            int[] sizes = { 2048, 4096, 8192, 16384 };
             int sz = Marshal.SizeOf<ProcessInfoRaw>();
             foreach (var max in sizes)
             {
@@ -178,10 +179,10 @@ namespace KitLugia.Core.TaskManager
                 try
                 {
                     int count = enumerate_processes_fast(buf, max);
+                    if (count == -2) continue; // buffer insuficiente: tentar a próxima capacidade
                     if (count < 0) return null;
                     if (count == 0) return new Dictionary<int, ProcessInfoRaw>();
-                    // Se encheu o buffer, pode ter truncado — tenta maior
-                    if (count >= max && max != sizes[sizes.Length - 1]) continue;
+                    if (count > max) return null; // ABI inconsistente: não ler além do buffer
                     int safe = Math.Min(count, max);
                     var dict = new Dictionary<int, ProcessInfoRaw>(safe);
                     for (int i = 0; i < safe; i++)

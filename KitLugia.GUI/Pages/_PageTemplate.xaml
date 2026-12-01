@@ -58,7 +58,7 @@
 
                         <TextBlock x:Name="StatusLabel" Text="Verificando..." Grid.Column="2" VerticalAlignment="Center" Margin="0,0,20,0" Foreground="Gray" FontWeight="SemiBold"/>
 
-                        <CheckBox x:Name="ChkToggle" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkToggle_Click"/>
+                        <CheckBox x:Name="ChkToggle" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}"/>
                     </Grid>
 
                     <Separator Background="{DynamicResource CardBorder}"/>

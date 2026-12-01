@@ -388,7 +388,7 @@ namespace KitLugia.GUI.Pages
                 // 1. Extrair conteúdo da ISO (monta a ISO + cópia nativa, reusa pasta persistente se já estiver completa)
                 SetBusyStatus("Montando ISO e copiando conteúdo...", 8, "Copiando conteúdo da ISO");
                 AddLog("Montando ISO e copiando conteúdo (estilo Titus, nativo)...");
-                string existingInstall = Directory.EnumerateFiles(isoContents, "install.wim", SearchOption.AllDirectories).FirstOrDefault()
+                string? existingInstall = Directory.EnumerateFiles(isoContents, "install.wim", SearchOption.AllDirectories).FirstOrDefault()
                                          ?? Directory.EnumerateFiles(isoContents, "install.esd", SearchOption.AllDirectories).FirstOrDefault();
                 if (existingInstall != null && Directory.GetFiles(isoContents, "*", SearchOption.AllDirectories).Length > 50)
                 {
@@ -410,7 +410,7 @@ namespace KitLugia.GUI.Pages
                 if (CheckCancelled()) return;
 
                 // 2. Localizar install.wim / install.esd
-                string wimPath = Directory.EnumerateFiles(isoContents, "install.wim", SearchOption.AllDirectories).FirstOrDefault()
+                string? wimPath = Directory.EnumerateFiles(isoContents, "install.wim", SearchOption.AllDirectories).FirstOrDefault()
                                  ?? Directory.EnumerateFiles(isoContents, "install.esd", SearchOption.AllDirectories).FirstOrDefault();
                 if (wimPath == null)
                 {
@@ -899,9 +899,11 @@ exit
                     };
 
                     using var process = Process.Start(psi)!;
-                    string output = await process.StandardOutput.ReadToEndAsync();
-                    string error = await process.StandardError.ReadToEndAsync();
+                    Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
+                    Task<string> errorTask = process.StandardError.ReadToEndAsync();
                     await process.WaitForExitAsync();
+                    string output = await outputTask;
+                    string error = await errorTask;
 
                     int count = Directory.Exists(destDir) ? Directory.GetFiles(destDir, "*", SearchOption.AllDirectories).Length : 0;
                     if (process.ExitCode == 0) return (true, $"Drivers exportados com pnputil ({count} arquivos).");
@@ -938,9 +940,11 @@ exit
                                 CreateNoWindow = true
                             };
                             using var proc = Process.Start(psi)!;
-                            string output = await proc.StandardOutput.ReadToEndAsync();
-                            string error = await proc.StandardError.ReadToEndAsync();
+                            Task<string> outputTask = proc.StandardOutput.ReadToEndAsync();
+                            Task<string> errorTask = proc.StandardError.ReadToEndAsync();
                             await proc.WaitForExitAsync();
+                            string output = await outputTask;
+                            string error = await errorTask;
                             // robocopy: exit 0-7 = sucesso (1 = arquivos copiados)
                             if (proc.ExitCode <= 7)
                                 return (true, $"ISO montada em {src} e conteúdo copiado (robocopy, código {proc.ExitCode}).");
@@ -982,9 +986,11 @@ exit
                 };
 
                 using var process = Process.Start(psi)!;
-                string output = await process.StandardOutput.ReadToEndAsync();
-                string error = await process.StandardError.ReadToEndAsync();
+                Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
+                Task<string> errorTask = process.StandardError.ReadToEndAsync();
                 await process.WaitForExitAsync();
+                string output = await outputTask;
+                string error = await errorTask;
 
                 return (process.ExitCode, output + (string.IsNullOrEmpty(error) ? "" : $"\n[ERROR]: {error}"));
             });

@@ -334,7 +334,7 @@ public static class ContextMenuQuickAdd
         try
         {
             // VS Code se disponível (mais rápido e melhor), senão notepad
-            string vsCode = FindVsCode();
+            string? vsCode = FindVsCode();
             string cmd = !string.IsNullOrEmpty(vsCode)
                 ? $"\"{vsCode}\" --new-window \"%1\""
                 : "notepad.exe \"%1\"";
@@ -354,7 +354,7 @@ public static class ContextMenuQuickAdd
     {
         try
         {
-            string vsCode = FindVsCode();
+            string? vsCode = FindVsCode();
             if (string.IsNullOrEmpty(vsCode))
             {
                 Logger.Log("[CONTEXT MENU] VS Code não encontrado");

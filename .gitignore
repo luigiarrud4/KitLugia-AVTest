@@ -406,3 +406,12 @@ tests/WindowShot/shots/
 
 # dados internos do workspace (nao devem ir para o GitHub via git add -A)
 .workbuddy-ai/
+
+# Artefatos temporarios de builds e probes locais
+.build-vram/
+tests/*/bin/
+tests/*/obj/
+tests/VramProbe/buildlog/
+tests/VramProbe/verify*/
+parity_new.txt
+rust_parity_current.txt

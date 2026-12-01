@@ -26,6 +26,8 @@ namespace KitLugia.GUI.Pages
         public void Cleanup()
         {
             _uiTimer?.Stop();
+            if (_uiTimer != null)
+                _uiTimer.Tick -= UiTimer_Tick;
             _uiTimer = null;
             if (_detector != null)
             {

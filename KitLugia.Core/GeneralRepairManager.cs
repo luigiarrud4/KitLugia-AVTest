@@ -104,8 +104,19 @@ namespace KitLugia.Core
                 Name = "Desativar 'Recomendados' (Win11)",
                 Category = "Explorer/UI",
                 Icon = "🚫",
-                Description = "Remove a área de arquivos recomendados do Menu Iniciar (Requer Admin).",
-                Execute = () => SystemUtils.RunExternalProcess("reg", "add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer\" /v HideRecommendedSection /t REG_DWORD /d 1 /f", true)
+                Description = "Remove a área de arquivos recomendados do Menu Iniciar (Requer Admin). Documentado pela Microsoft para Windows 11 22H2+ em Pro/Enterprise/Education; no Home o valor aceita mas não é garantido.",
+                Execute = () =>
+                {
+                    SystemUtils.RunExternalProcess("reg", "add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer\" /v HideRecommendedSection /t REG_DWORD /d 1 /f", true);
+                    // A política é documentada só para Pro/Enterprise/Education/IoT. No Home ela
+                    // pode ser ignorada — melhor avisar no log do que fingir que funcionou.
+                    if (EdicaoHome())
+                        Logger.Log("[REPAROS] HideRecommendedSection gravado, mas esta é a edição Home: a Microsoft não documenta suporte e o Menu Iniciar pode continuar igual.");
+                },
+                VerifyTweak = true, // tweak: "não aplicado" não é defeito
+                Verify = () => LerDword(Microsoft.Win32.Registry.LocalMachine,
+                    @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "HideRecommendedSection") == 1
+                    ? null : "HideRecommendedSection não está em 1 — os Recomendados continuam no Iniciar."
             });
 
             repairs.Add(new RepairAction
@@ -114,7 +125,11 @@ namespace KitLugia.Core
                 Category = "Explorer/UI",
                 Icon = "⬅️",
                 Description = "Move o menu iniciar do centro para a esquerda (Estilo Windows 10).",
-                Execute = () => SystemUtils.RunExternalProcess("reg", "add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v TaskbarAl /t REG_DWORD /d 0 /f", true)
+                Execute = () => SystemUtils.RunExternalProcess("reg", "add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v TaskbarAl /t REG_DWORD /d 0 /f", true),
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.CurrentUser,
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl") == 0
+                    ? null : "TaskbarAl não está em 0 — a barra de tarefas continua centralizada."
             });
 
             repairs.Add(new RepairAction
@@ -152,7 +167,11 @@ namespace KitLugia.Core
                 Execute = () => {
                     SystemUtils.RunExternalProcess("reg", "add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\" /v ShowSecondsInSystemClock /t REG_DWORD /d 1 /f", true);
                     using var _ = Process.Start("explorer.exe");
-                }
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.CurrentUser,
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowSecondsInSystemClock") == 1
+                    ? null : "ShowSecondsInSystemClock não está em 1 (segundos não aparecem no relógio)."
             });
 
             repairs.Add(new RepairAction
@@ -182,7 +201,6 @@ namespace KitLugia.Core
                             SystemUtils.RunExternalProcess("cmd", $"/c rd /s /q \"{d.Name}$Recycle.bin\"", true);
                 }
             });
-
 
             // =================================================================
             // 2. INTERNET E REDE
@@ -257,7 +275,6 @@ namespace KitLugia.Core
                 Execute = () => SystemUtils.RunExternalProcess("netsh", "advfirewall firewall set rule group=\"Network Discovery\" new enable=Yes", true)
             });
 
-
             // =================================================================
             // 3. SISTEMA, SERVIÇOS E FERRAMENTAS
             // =================================================================
@@ -281,6 +298,9 @@ namespace KitLugia.Core
                         SystemUtils.RunExternalProcess("regsvr32", $"/s %systemroot%\\system32\\{dll}", true);
                     foreach (var svc in new[] { "cryptsvc", "bits", "msiserver", "wuauserv", "UsoSvc" })
                         SystemUtils.RunExternalProcess("net", $"start {svc}", true);
+                    // Limpa a marca de reinício obrigatório que trava a tela de Update.
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\" /v RebootRequired /f", true);
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\" /v RebootRequiredForcedApps /f", true);
                     Logger.Log("[SUCESSO] Windows Update resetado (pastas renomeadas para .old). Rode 'Verificar atualizações' de novo — a primeira checagem pode demorar.");
                 }
             });
@@ -290,10 +310,47 @@ namespace KitLugia.Core
                 Name = "Limpeza de Disco (SAGE)",
                 Category = "Sistema",
                 Icon = "🧹",
-                Description = "Executa a limpeza de disco avançada do Windows (cleanmgr).",
+                Description = "Executa a limpeza de disco avançada do Windows (cleanmgr) sem pedir nada. Antes marca categorias seguras de lixo (temporários, cache de miniaturas, relatórios de erro, atualizações antigas) e roda o perfil salvo — sem tocar na Lixeira nem nos seus arquivos.",
                 Execute = () => {
-                    Logger.Log("Iniciando Limpeza de Disco Avançada...");
+                    Logger.Log("Configurando e iniciando Limpeza de Disco Avançada...");
+
+                    // O /sagerun:1 só limpa o que estiver marcado como StateFlags0001 = 2 em
+                    // cada categoria de VolumeCaches. Sem isso o comando roda e não apaga nada.
+                    // Lista conservadora: nada de Lixeira, Downloads ou arquivos pessoais.
+                    var categorias = new[]
+                    {
+                        "Active Setup Temp Folders",
+                        "BranchCache",
+                        "Downloaded Program Files",
+                        "Internet Cache Files",
+                        "Old ChkDsk Files",
+                        "Setup Log Files",
+                        "Temporary Files",
+                        "Thumbnail Cache",
+                        "Delivery Optimization Files",
+                        "Windows Error Reporting Files",
+                        "D3D Shader Cache",
+                        "Update Cleanup"
+                    };
+
+                    int marcadas = 0;
+                    try
+                    {
+                        using var raiz = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches", writable: true);
+                        foreach (var categoria in categorias)
+                        {
+                            using var sub = raiz?.OpenSubKey(categoria, writable: true);
+                            if (sub == null) continue;   // categoria não existe nesta versão do Windows
+                            sub.SetValue("StateFlags0001", 2, Microsoft.Win32.RegistryValueKind.DWord);
+                            marcadas++;
+                        }
+                    }
+                    catch (Exception ex) { Logger.Log($"[REPAROS] Não consegui marcar as categorias: {ex.Message}"); }
+
+                    Logger.Log($"{marcadas} categoria(s) marcada(s) para limpeza. Rodando cleanmgr...");
                     SystemUtils.RunExternalProcess("cleanmgr.exe", "/sagerun:1", true);
+                    Logger.Log("[SUCESSO] Limpeza de Disco concluída.");
                 }
             });
 
@@ -302,10 +359,15 @@ namespace KitLugia.Core
                 Name = "Reparar Windows Store (Apps)",
                 Category = "Sistema",
                 Icon = "🛒",
-                Description = "Reseta o cache da loja e reinstala apps padrão (WSReset).",
+                Description = "Reseta o cache da loja (WSReset) e re-registra todos os pacotes Appx padrão.",
                 Execute = () => {
                     SystemUtils.RunExternalProcess("wsreset.exe", "", true);
-                    SystemUtils.RunExternalProcess("powershell", "-ExecutionPolicy Bypass -Command \"Get-AppXPackage -AllUsers | Foreach {Add-AppxPackage -DisableDevelopmentMode -Register \"$($_.InstallLocation)\\AppXManifest.xml\"}\"", true);
+                    // Aspas aninhadas: não usar \" dentro de -Command \"...\" — o PowerShell corta a string
+                    // no primeiro \"$(\" e o Add-AppxPackage nunca é chamado. Join-Path + aspas simples.
+                    var script = "Get-AppxPackage -AllUsers | ForEach-Object { Add-AppxPackage -DisableDevelopmentMode " +
+                                 "-Register (Join-Path $_.InstallLocation 'AppxManifest.xml') -ErrorAction SilentlyContinue }";
+                    SystemUtils.RunExternalProcess("powershell", $"-NoProfile -ExecutionPolicy Bypass -Command \"{script}\"", true);
+                    Logger.Log("[SUCESSO] Loja resetada e pacotes re-registrados.");
                 }
             });
 
@@ -390,6 +452,13 @@ namespace KitLugia.Core
                     string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
                     string path = Path.Combine(desktop, "GodMode.{ED7BA470-8E54-465E-825C-99712043E01C}");
                     if (!Directory.Exists(path)) Directory.CreateDirectory(path);
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    var pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+                        "GodMode.{ED7BA470-8E54-465E-825C-99712043E01C}");
+                    return Directory.Exists(pasta) ? null : "A pasta GodMode não existe na Área de Trabalho.";
                 }
             });
 
@@ -399,7 +468,10 @@ namespace KitLugia.Core
                 Category = "Sistema",
                 Icon = "🔓",
                 Description = "Remove bloqueio de administrador/vírus (Regedit Disable).",
-                Execute = () => SystemUtils.RunExternalProcess("reg", "delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableRegistryTools /f", true)
+                Execute = () => SystemUtils.RunExternalProcess("reg", "delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableRegistryTools /f", true),
+                Verify = () => LerDword(Microsoft.Win32.Registry.CurrentUser,
+                    @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableRegistryTools") is int i && i != 0
+                    ? "DisableRegistryTools ainda presente no HKCU — o regedit continua bloqueado." : null
             });
 
             repairs.Add(new RepairAction
@@ -420,6 +492,12 @@ namespace KitLugia.Core
                 Category = "Sistema",
                 Icon = "🔧",
                 Description = "Repara programas que não abrem ou abrem no app errado: restaura assoc (.exe=exefile), ftype (exefile=\"%1\" %*) e a chave exefile do registro completa.",
+                Verify = () =>
+                {
+                    using var k = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey("exefile\\shell\\open\\command");
+                    var v = k?.GetValue(null) as string;
+                    return string.IsNullOrWhiteSpace(v) ? ".exe ainda sem comando de abertura (HKCR\\exefile)." : null;
+                },
                 Execute = () => {
                     SystemUtils.RunExternalProcess("cmd", "/c assoc .exe=exefile", true);
                     SystemUtils.RunExternalProcess("cmd", "/c ftype exefile=\"%1\" %*", true);
@@ -436,8 +514,41 @@ namespace KitLugia.Core
                 Name = "Reparar Windows Defender",
                 Category = "Sistema",
                 Icon = "🛡️",
-                Description = "Reseta configurações e definições do Antivírus nativo.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c \"%ProgramFiles%\\Windows Defender\\MpCmdRun.exe\" -RestoreDefaults", true)
+                Description = "Reativa a proteção em tempo real, remove políticas que desligam o Defender e atualiza as assinaturas. Usa o MpCmdRun da pasta Platform (a de Program Files não existe mais no Win10/11 atual).",
+                Execute = () =>
+                {
+                    Logger.Log("Removendo políticas que desativam o Defender...");
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" /f", true);
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender Security Center\" /f", true);
+
+                    Logger.Log("Reativando proteção em tempo real via Set-MpPreference...");
+                    SystemUtils.RunExternalProcess("powershell",
+                        "-NoProfile -ExecutionPolicy Bypass -Command \"Set-MpPreference -DisableRealtimeMonitoring $false -DisableIOAVProtection $false -DisableBehaviorMonitoring $false -DisableScriptScanning $false -ErrorAction SilentlyContinue; Start-Service WinDefend, WdNisSvc -ErrorAction SilentlyContinue\"", true);
+
+                    // MpCmdRun mora em ProgramData\Microsoft\Windows Defender\Platform\<versão>\
+                    // (o doc da MS fala que a pasta não está no PATH). Só atualiza as assinaturas; -RestoreDefaults não existe.
+                    var mp = LocalizarMpCmdRun();
+                    if (mp != null)
+                    {
+                        Logger.Log($"Atualizando assinaturas com {mp}...");
+                        SystemUtils.RunExternalProcess(mp, "-SignatureUpdate", true);
+                    }
+                    else
+                    {
+                        Logger.Log("[AVISO] MpCmdRun.exe não encontrado (Platform/Program Files). Assinaturas não atualizadas.");
+                    }
+                    Logger.Log("[SUCESSO] Defender reativado. Se o Windows Security ainda mostrar 'gerenciado', reinicie o PC.");
+                },
+                Verify = () =>
+                {
+                    using var pol = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows Defender");
+                    if (pol != null)
+                    {
+                        var off = pol.GetValue("DisableAntiSpyware") ?? pol.GetValue("DisableAntiVirus");
+                        if (off is int i && i == 1) return "Política 'DisableAntiSpyware' ainda está em 1 (HKLM).";
+                    }
+                    return null;
+                }
             });
 
             repairs.Add(new RepairAction
@@ -445,17 +556,14 @@ namespace KitLugia.Core
                 Name = "Reparar CD/DVD Drive",
                 Category = "Sistema",
                 Icon = "💿",
-                Description = "Remove filtros Upper/Lower do registro que ocultam o leitor.",
-                Execute = () => SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e965-e325-11ce-bfc1-08002be10318}\" /v UpperFilters /f", true)
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Destravar Clipboard/Ctrl+V",
-                Category = "Sistema",
-                Icon = "📋",
-                Description = "Limpa e reinicia o serviço da área de transferência.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c echo off | clip", true)
+                Description = "Remove os filtros UpperFilters/LowerFilters do registro que ocultam o leitor de CD/DVD.",
+                Execute = () =>
+                {
+                    // O LowerFilters também esconde a unidade: remover só o Upper não resolve na maioria dos casos.
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e965-e325-11ce-bfc1-08002be10318}\" /v UpperFilters /f", true);
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e965-e325-11ce-bfc1-08002be10318}\" /v LowerFilters /f", true);
+                    Logger.Log("[SUCESSO] Filtros removidos. Reinicie o PC para a unidade voltar.");
+                }
             });
 
             repairs.Add(new RepairAction
@@ -473,16 +581,6 @@ namespace KitLugia.Core
 
             repairs.Add(new RepairAction
             {
-                Name = "Resetar Microsoft Store",
-                Category = "Apps/Loja",
-                Icon = "🏪",
-                IsSlow = true,
-                Description = "Executa WSReset.exe para limpar cache da loja e destravar downloads.",
-                Execute = () => SystemUtils.RunExternalProcess("wsreset.exe", "", false, false)
-            });
-
-            repairs.Add(new RepairAction
-            {
                 Name = "Reinstalar Todos Apps Padrão",
                 Category = "Apps/Loja",
                 Icon = "📦",
@@ -490,7 +588,10 @@ namespace KitLugia.Core
                 Description = "Usa PowerShell para reinstalar Calculadora, Fotos, Email e outros.",
                 Execute = () => {
                     Logger.Log("Iniciando reinstalação de Apps Padrão via PowerShell em janela externa...");
-                    SystemUtils.RunExternalProcess("powershell", "-ExecutionPolicy Bypass -NoExit -Command \"Get-AppXPackage -AllUsers | Foreach {Add-AppxPackage -DisableDevelopmentMode -Register \"$($_.InstallLocation)\\AppXManifest.xml\"}\"", false, false);
+                    // Mesmo cuidado de aspas: Join-Path + aspas simples em vez de \"...\" aninhado.
+                    var script = "Get-AppXPackage -AllUsers | ForEach-Object { Add-AppxPackage -DisableDevelopmentMode " +
+                                 "-Register (Join-Path $_.InstallLocation 'AppxManifest.xml') -ErrorAction SilentlyContinue }";
+                    SystemUtils.RunExternalProcess("powershell", $"-NoProfile -ExecutionPolicy Bypass -NoExit -Command \"{script}\"", false, false);
                 }
             });
 
@@ -508,16 +609,14 @@ namespace KitLugia.Core
                     Logger.Log("Re-registrando SearchHost + StartMenuExperienceHost...");
                     SystemUtils.RunExternalProcess("powershell", "-NoProfile -Command \"Get-AppxPackage Microsoft.Windows.Search,Microsoft.Windows.StartMenuExperienceHost | Foreach {Add-AppxPackage -DisableDevelopmentMode -Register ($_.InstallLocation + '\\AppXManifest.xml')}\"", true);
                     Logger.Log("[SUCESSO] Índice será reconstruído em segundo plano (pode levar alguns minutos em discos grandes).");
+                },
+                Verify = () =>
+                {
+                    using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows Search");
+                    if (k?.GetValue("SetupCompletedSuccessfully") is int v && v == 0)
+                        return "Índice ainda marcado para reconstrução (reconstruindo ou travado).";
+                    return ProblemaServico("WSearch");
                 }
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Resetar Central de Notificação",
-                Category = "Apps/Loja",
-                Icon = "🔔",
-                Description = "Re-registra o ShellExperienceHost. Corrige notificações travadas.",
-                Execute = () => SystemUtils.RunExternalProcess("powershell", "Get-AppxPackage Microsoft.Windows.ShellExperienceHost | Foreach {Add-AppxPackage -DisableDevelopmentMode -Register \"$($_.InstallLocation)\\AppXManifest.xml\"}", true)
             });
 
             // =================================================================
@@ -564,61 +663,15 @@ namespace KitLugia.Core
             // 6. DIAGNÓSTICO (MSDT NATIVO)
             // =================================================================
 
+            // Solução nativa consolidada: as 6 antigas "Solução de X" rodavam exatamente o mesmo
+            // comando (start ms-settings:troubleshoot) — viram um cartão só. As palavras-chave
+            // ficam na descrição porque a busca da página também procura na descrição.
             repairs.Add(new RepairAction
             {
-                Name = "Solução de Áudio",
+                Name = "Solucionador de Problemas do Windows",
                 Category = "Soluções Win",
-                Icon = "🎙️",
-                IsSlow = true,
-                Description = "Abre os solucionadores de problemas modernos de Reprodução de Áudio (o antigo msdt.exe foi removido pela Microsoft no Windows 11 24H2+). Escolha 'Áudio' na lista e execute.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c start ms-settings:troubleshoot", false, false)
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Solução de Rede/Wifi",
-                Category = "Soluções Win",
-                Icon = "📡",
-                IsSlow = true,
-                Description = "Abre os solucionadores modernos (Conexões com a Internet + Adaptadores de Rede) — o antigo msdt.exe foi removido no 24H2+. Para reset profundo, use também 'Reset Completo Winsock/IP'.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c start ms-settings:troubleshoot", false, false)
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Solução de Impressora",
-                Category = "Soluções Win",
-                Icon = "🖨️",
-                Description = "Abre os solucionadores modernos de Impressora — o antigo msdt.exe foi removido no 24H2+. Para spooler travado, use também 'Resetar Spooler de Impressão'.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c start ms-settings:troubleshoot", false, false)
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Solução de Teclado",
-                Category = "Soluções Win",
-                Icon = "⌨️",
-                Description = "Abre os solucionadores modernos de Teclado — o antigo msdt.exe foi removido no 24H2+.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c start ms-settings:troubleshoot", false, false)
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Solução Compatibilidade",
-                Category = "Soluções Win",
-                Icon = "🧩",
-                IsSlow = true,
-                Description = "Abre os solucionadores modernos de Compatibilidade de Programas — o antigo msdt.exe foi removido no 24H2+.",
-                Execute = () => SystemUtils.RunExternalProcess("cmd", "/c start ms-settings:troubleshoot", false, false)
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Solução de Energia",
-                Category = "Soluções Win",
-                Icon = "🔋",
-                IsSlow = true,
-                Description = "Abre os solucionadores modernos de Energia — o antigo msdt.exe foi removido no 24H2+. Para perfil corrompido, use também 'Resetar Energia (Power)'.",
+                Icon = "🩺",
+                Description = "Abre a lista de solucionadores nativos (o antigo msdt.exe foi removido no Win11 24H2+): áudio, som, rede, wifi, internet, impressora, teclado, energia/bateria, compatibilidade de programas e Windows Update. Escolha o problema na lista e execute.",
                 Execute = () => SystemUtils.RunExternalProcess("cmd", "/c start ms-settings:troubleshoot", false, false)
             });
 
@@ -667,20 +720,6 @@ namespace KitLugia.Core
 
             repairs.Add(new RepairAction
             {
-                Name = "Resetar WMI",
-                Category = "Avançado",
-                Icon = "⚙️",
-                IsDangerous = true,
-                Description = "Reconstrói o repositório de gerenciamento do Windows.",
-                Execute = () => {
-                    Logger.Log("Resetando repositório WMI...");
-                    SystemUtils.RunExternalProcess("net", "stop winmgmt /y", true);
-                    SystemUtils.RunExternalProcess("winmgmt", "/resetrepository", true);
-                }
-            });
-
-            repairs.Add(new RepairAction
-            {
                 Name = "Resetar Políticas de grupo (GPO) COMPLETO",
                 Category = "Avançado",
                 Icon = "📜",
@@ -710,6 +749,10 @@ namespace KitLugia.Core
                     SystemUtils.RunExternalProcess("gpupdate", "/force", true);
                     Logger.Log("[SUCESSO] Políticas resetadas por completo (registro + GPO + segurança local + gpupdate). REINICIE O PC PARA APLICAR.");
                 }
+                // Sem Verify de propósito: HKLM\\SOFTWARE\\Policies\\Microsoft e
+                // GroupPolicy\\Machine\\Registry.pol existem num Windows saudável (Defender, Edge,
+                // Biometrics...), então "chave presente" não significa problema — geraria
+                // falso positivo. O resultado real só aparece depois do reinício.
             });
 
             repairs.Add(new RepairAction
@@ -723,15 +766,6 @@ namespace KitLugia.Core
                     Logger.Log("Agendando CHKDSK...");
                     SystemUtils.RunExternalProcess("cmd.exe", "/c echo S | chkdsk c: /f /r & pause", false, false);
                 }
-            });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Menu de Boot Legacy",
-                Category = "Avançado",
-                Icon = "🏁",
-                Description = "Habilita a tecla F8 no boot para entrar em Modo de Segurança.",
-                Execute = () => SystemUtils.RunExternalProcess("bcdedit", "/set {default} bootmenupolicy legacy", true)
             });
 
             repairs.Add(new RepairAction
@@ -868,21 +902,6 @@ namespace KitLugia.Core
                 }
             });
 
-            repairs.Add(new RepairAction
-            {
-                Name = "Reparar Gerenciador de Tarefas Múltiplo",
-                Category = "Sistema",
-                Icon = "📊",
-                IsDangerous = false,
-                Description = "Corrige bug do Task Manager que abria múltiplas instâncias, degradando performance em PCs de baixo hardware.",
-                Execute = () => {
-                    Logger.Log("Reparando Task Manager...");
-                    SystemUtils.RunExternalProcess("taskkill", "/f /im taskmgr.exe", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c start taskmgr.exe", true);
-                    Logger.Log("[SUCESSO] Task Manager reiniciado. Monitore o comportamento.");
-                }
-            });
-
             // =================================================================
             // DESEMPENHO E OTIMIZAÇÃO DO SISTEMA
             // =================================================================
@@ -928,13 +947,16 @@ namespace KitLugia.Core
                 Category = "Desempenho",
                 Icon = "💿",
                 IsDangerous = false,
-                Description = "Desativa o registro de data de último acesso e a geração de nomes 8.3 no NTFS. Reduz escritas desnecessárias no disco e melhora a performance de I/O, especialmente em HDDs com muitos arquivos.",
+                Description = "Desativa o registro de data de último acesso e a geração de nomes 8.3 no NTFS, usando as opções oficiais do fsutil. Reduz escritas desnecessárias no disco, especialmente em HDDs com muitos arquivos.",
                 Execute = () => {
                     Logger.Log("Otimizando parâmetros NTFS...");
-                    // Desativa atualização de data de acesso (reduz I/O de escrita)
-                    SystemUtils.RunExternalProcess("reg", @"add ""HKLM\SYSTEM\CurrentControlSet\Control\FileSystem"" /v NtfsDisableLastAccessUpdate /t REG_DWORD /d 1 /f", true);
-                    // Desativa geração de nomes curtos 8.3 (overhead por criação de arquivo)
-                    SystemUtils.RunExternalProcess("reg", @"add ""HKLM\SYSTEM\CurrentControlSet\Control\FileSystem"" /v NtfsDisable8dot3NameCreation /t REG_DWORD /d 1 /f", true);
+                    // Desde o Windows 10 1803 esse ajuste tem 4 estados (User/System Managed x
+                    // ligado/desligado) e é gravado num DWORD com bit alto. Escrever no registro
+                    // na mão pode ser sobrescrito no boot; o fsutil é o caminho suportado:
+                    // 1 = User Managed, atualização de último acesso DESLIGADA.
+                    SystemUtils.RunExternalProcess("fsutil", "behavior set disablelastaccess 1", true);
+                    // Mesma ideia para nomes curtos 8.3 (overhead em cada arquivo criado).
+                    SystemUtils.RunExternalProcess("fsutil", "behavior set disable8dot3 1", true);
                     Logger.Log("[SUCESSO] NTFS otimizado. Reinicie o PC para que as mudanças tenham efeito.");
                 }
             });
@@ -1055,28 +1077,6 @@ namespace KitLugia.Core
                     Logger.Log("[SUCESSO] Desempenho de jogos restaurado. Teste FPS nos jogos.");
                 }
             });
-
-            repairs.Add(new RepairAction
-            {
-                Name = "Reparar Windows Update Quebrado",
-                Category = "Sistema",
-                Icon = "🔄",
-                IsDangerous = true,
-                Description = "Corrige problemas com serviço Windows Update que não funciona ou fica travado.",
-                Execute = () => {
-                    Logger.Log("Reparando Windows Update...");
-                    SystemUtils.RunExternalProcess("cmd", "/c net stop wuauserv && net start wuauserv", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c net stop bits && net start bits", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c rd /s /q \"%SystemRoot%\\SoftwareDistribution\\*\" && md \"%SystemRoot%\\SoftwareDistribution\\Backup\\\"", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c ren \"%SystemRoot%\\SoftwareDistribution\\Download\\*\" \"%SystemRoot%\\SoftwareDistribution\\Download\\Old\\\" 2>nul", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired\" /f", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequiredForcedApps\" /f", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c net start wuauserv && net start bits", true);
-                    Logger.Log("[SUCESSO] Windows Update reparado. Verifique atualizações.");
-                }
-            });
-
-
 
             // =================================================================
             // 8. DIAGNÓSTICO DE HARDWARE
@@ -1209,29 +1209,6 @@ namespace KitLugia.Core
                 }
             });
 
-            repairs.Add(new RepairAction
-            {
-                Name = "Resetar Spooler de Impressão",
-                Category = "Sistema",
-                Icon = "🖨️",
-                Description = "Reseta o serviço de spooler para corrigir erros de impressão e filas travadas.",
-                Execute = () => {
-                    Logger.Log("Resetando spooler de impressão...");
-                    SystemUtils.RunExternalProcess("cmd", "/c net stop spooler", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c del /f /s /q %SystemRoot%\\System32\\spool\\PRINTERS\\* 2>nul", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c net start spooler", true);
-                    Logger.Log("[SUCESSO] Spooler de impressão resetado. Tente imprimir novamente.");
-                }
-            });
-
-
-
-
-
-
-
-
-
             // =================================================================
             // 18. BLUETOOTH E DISPOSITIVOS
             // =================================================================
@@ -1249,10 +1226,6 @@ namespace KitLugia.Core
                     Logger.Log("[SUCESSO] Bluetooth reiniciado.");
                 }
             });
-
-
-
-
 
             // =================================================================
             // 19. PATH / SISTEMA (Reparar PATH Dinamico)
@@ -1330,7 +1303,6 @@ namespace KitLugia.Core
                     Logger.Log($"[SUCESSO] Recuperacao de PATH concluida. Executaveis encontrados: {count}. Reinicie o terminal para ver as mudancas.");
                 }
             });
-
 
             // =================================================================
             // NOVOS REPAROS — Menu Iniciar, shells, fontes, pastas do usuário,
@@ -1506,7 +1478,12 @@ namespace KitLugia.Core
                     k?.DeleteValue("DisableTaskMgr", false);
                     SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableTaskMgr /f", true); // admin best-effort
                     Logger.Log("[SUCESSO] Gerenciador de Tarefas reativado.");
-                }
+                },
+                Verify = () => (LerDword(Microsoft.Win32.Registry.CurrentUser,
+                                        @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableTaskMgr") is int a && a != 0)
+                                    || (LerDword(Microsoft.Win32.Registry.LocalMachine,
+                                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "DisableTaskMgr") is int b && b != 0)
+                    ? "DisableTaskMgr ainda existe (política de bloqueio ativa)." : null
             });
 
             repairs.Add(new RepairAction
@@ -1526,7 +1503,12 @@ namespace KitLugia.Core
                     SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableCMD /f", true);
                     SystemUtils.RunExternalProcess("reg", "delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v DisableRegistryTools /f", true);
                     Logger.Log("[SUCESSO] CMD/Regedit/Painel desbloqueados. Rode um antivírus para garantir.");
-                }
+                },
+                Verify = () => (LerDword(Microsoft.Win32.Registry.CurrentUser,
+                                        @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableCMD") is int c && c != 0)
+                                    || (LerDword(Microsoft.Win32.Registry.CurrentUser,
+                                        @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableRegistryTools") is int r && r != 0)
+                    ? "Ainda há política de bloqueio (DisableCMD / DisableRegistryTools) no HKCU." : null
             });
 
             repairs.Add(new RepairAction
@@ -1625,7 +1607,8 @@ namespace KitLugia.Core
                     SystemUtils.RunExternalProcess("net", "start Audiosrv", true);
                     SystemUtils.RunExternalProcess("powershell", "-NoProfile -Command \"Get-PnpDevice -Class AudioEndpoint,Media -Status Error,Unknown -ErrorAction SilentlyContinue | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue\"", true);
                     Logger.Log("[SUCESSO] Serviços de áudio restaurados e dispositivos desativados reativados. Se persistir, reinstale o driver (Realtek/etc). ");
-                }
+                },
+                Verify = () => ProblemaServico("Audiosrv") ?? ProblemaServico("AudioEndpointBuilder")
             });
 
             repairs.Add(new RepairAction
@@ -1637,7 +1620,6 @@ namespace KitLugia.Core
                 Execute = () => {
                     Logger.Log("Re-escaneando dispositivos...");
                     SystemUtils.RunExternalProcess("pnputil", "/scan-devices", true);
-                    SystemUtils.RunExternalProcess("cmd", "/c lodctr /R", true);
                     Logger.Log("[SUCESSO] Escaneado. Reabra o Gerenciador de Dispositivos.");
                 }
             });
@@ -1715,10 +1697,12 @@ namespace KitLugia.Core
                     Logger.Log("Reiniciando clipboard...");
                     SystemUtils.RunExternalProcess("cmd", "/c echo off | clip", true);
                     SystemUtils.RunExternalProcess("net", "stop ClipSvc", true);
+                    SystemUtils.RunExternalProcess("sc", "stop cbdhsvc", true);
+                    System.Threading.Thread.Sleep(500);
                     SystemUtils.RunExternalProcess("net", "start ClipSvc", true);
                     SystemUtils.RunExternalProcess("taskkill", "/f /im rdpclip.exe", true);
                     SystemUtils.RunExternalProcess("cmd.exe", "/c start rdpclip.exe", true, false);
-                    Logger.Log("[SUCESSO] Clipboard resetado (clip + ClipSvc + rdpclip). Teste Ctrl+C/V.");
+                    Logger.Log("[SUCESSO] Clipboard resetado (clip + ClipSvc + cbdhsvc + rdpclip). Teste Ctrl+C/V.");
                 }
             });
 
@@ -1799,7 +1783,413 @@ namespace KitLugia.Core
                 }
             });
 
+            // =================================================================
+            // 14. NOVOS REPAROS (revisão v2.0.67)
+            //    Cada um tem Verify quando dá para checar sem admin/sem rede.
+            // =================================================================
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Repositório WMI",
+                Category = "Avançado",
+                Icon = "🧩",
+                IsSlow = true,
+                Description = "Conserta consultas WMI quebradas ('Invalid class', Get-CimInstance falhando, apps que travam ao abrir). Roda verifyrepository e, se o repositório estiver corrompido, salvagerepository. Sintaxe conforme doc oficial da Microsoft.",
+                Execute = () =>
+                {
+                    Logger.Log("Parando WmiPrvSE/Winmgmt antes de mexer no repositório...");
+                    SystemUtils.RunExternalProcess("net", "stop winmgmt /y", true);
+                    var (codigo, saida) = SystemUtils.RunExternalProcessWithCode("winmgmt", "/verifyrepository", true);
+                    Logger.Log($"[WMI] verifyrepository -> {codigo}: {saida.Trim()}");
+                    if (codigo != 0 || saida.Contains("inconsistent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Logger.Log("Repositório inconsistente: rodando /salvagerepository (pode demorar)...");
+                        SystemUtils.RunExternalProcess("winmgmt", "/salvagerepository", true);
+
+                        // Último recurso (agora que "Resetar WMI" foi fundido aqui):
+                        // /resetrepository devolve o repositório ao estado de instalação.
+                        var (codigo2, saida2) = SystemUtils.RunExternalProcessWithCode("winmgmt", "/verifyrepository", true);
+                        if (codigo2 != 0 || saida2.Contains("inconsistent", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Logger.Log("Salvage não resolveu: rodando /resetrepository (repositório volta ao estado de instalação)...");
+                            SystemUtils.RunExternalProcess("winmgmt", "/resetrepository", true);
+                        }
+                    }
+                    SystemUtils.RunExternalProcess("net", "start winmgmt", true);
+                    Logger.Log("[SUCESSO] Repositório WMI verificado/salvo e serviço reiniciado.");
+                },
+                Verify = () =>
+                {
+                    var (codigo, saida) = SystemUtils.RunExternalProcessWithCode("winmgmt", "/verifyrepository", true);
+                    if (codigo != 0 || saida.Contains("inconsistent", StringComparison.OrdinalIgnoreCase))
+                        return "Repositório WMI inconsistente — rode o reparo e reinicie o PC.";
+                    return null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Limpar Fila de Impressão Travada",
+                Category = "Sistema",
+                Icon = "🖨️",
+                Description = "Impressão presa em 'excluindo', fila que não anda ou spooler que morre. Para o Spooler, apaga os arquivos de spool pendentes e sobe o serviço de novo.",
+                Execute = () =>
+                {
+                    Logger.Log("Parando Spooler e limpando a fila...");
+                    SystemUtils.RunExternalProcess("net", "stop spooler /y", true);
+                    System.Threading.Thread.Sleep(700);
+                    SystemUtils.RunExternalProcess("cmd", "/c del /f /q \"%SystemRoot%\\System32\\spool\\PRINTERS\\*.*\" 2>nul", true);
+                    SystemUtils.RunExternalProcess("net", "start spooler", true);
+                    Logger.Log("[SUCESSO] Fila de impressão limpa.");
+                },
+                // Spooler: só é problema se estiver configurado como automático e parado,
+                // ou se restou documento preso na fila. Spooler parado/Manual sem impressora
+                // instalada é o padrão do Windows — não é defeito.
+                Verify = () => ProblemaServico("Spooler") ?? TrabalhosPresosNaFila()
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Windows Hello / PIN",
+                Category = "Sistema",
+                Icon = "🔑",
+                IsDangerous = true,
+                Description = "PIN que não aceita, Hello pedindo para redefinir toda hora ou login sem pin. Apaga o container Hello do usuário (certutil -DeleteHelloContainer) — o Windows pede para criar um PIN novo no próximo login.",
+                Execute = () =>
+                {
+                    Logger.Log("Removendo container do Windows Hello (usuário atual)...");
+                    var (codigo, saida) = SystemUtils.RunExternalProcessWithCode("certutil", "-DeleteHelloContainer", true);
+                    Logger.Log($"[HELLO] certutil -> {codigo}: {saida.Trim()}");
+                    Logger.Log("[SUCESSO] Container removido. Ao bloquear o PC, o Windows oferece novo PIN.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Luz Noturna (Night Light)",
+                Category = "Explorer/UI",
+                Icon = "🌙",
+                Description = "Luz noturna que não liga, que volta ao normal sozinha ou que fica alaranjada. Apaga o estado da CloudStore e reinicia a Configurações.",
+                Execute = () =>
+                {
+                    Logger.Log("Limpando estado da Luz Noturna...");
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate\" /f", true);
+                    SystemUtils.RunExternalProcess("reg", "delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.settings\\windows.data.bluelightreduction.settings\" /f", true);
+                    SystemUtils.RunExternalProcess("taskkill", "/f /im SystemSettings.exe", true);
+                    Logger.Log("[SUCESSO] Estado removido. Abra Configurações > Sistema > Tela e reative a Luz noturna.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Renovar IP/DHCP (Rede Sem Internet)",
+                Category = "Internet",
+                Icon = "🌐",
+                Description = "Rede com 'sem acesso à internet', IP 169.254.x.x ou DNS vazio. Libera/renova o IP, limpa a tabela ARP e reinicia o serviço DHCP.",
+                Execute = () =>
+                {
+                    Logger.Log("Liberando/renovando IP...");
+                    SystemUtils.RunExternalProcess("ipconfig", "/release", true);
+                    SystemUtils.RunExternalProcess("ipconfig", "/renew", true);
+                    SystemUtils.RunExternalProcess("arp", "-d *", true);
+                    SystemUtils.RunExternalProcess("ipconfig", "/flushdns", true);
+                    Logger.Log("[SUCESSO] IP renovado. Se continuar 169.254.x.x, o problema é o roteador/cabo.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Ativação do Windows (slmgr /rearm)",
+                Category = "Avançado",
+                Icon = "🗝️",
+                IsSlow = true,
+                Description = "Windows mostrando 'Ativar o Windows' depois de trocar hardware ou de um reset. Roda slmgr /rearm para limpar o estado de ativação. Requer reinício; em cópia não-genuína não resolve.",
+                Execute = () =>
+                {
+                    Logger.Log("Rearmando o estado de ativação (slmgr /rearm)...");
+                    var (codigo, saida) = SystemUtils.RunExternalProcessWithCode("cscript", "//nologo %SystemRoot%\\System32\\slmgr.vbs /rearm", true);
+                    Logger.Log($"[ATIVAÇÃO] slmgr /rearm -> {codigo}: {saida.Trim()}");
+                    Logger.Log("[SUCESSO] Rearm concluído. Reinicie o PC e verifique a ativação.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reconstruir Registro de Fontes",
+                Category = "Sistema",
+                Icon = "🔤",
+                Description = "Fontes instaladas que não aparecem nos apps, fonte padrão quebrada ou Letras em branco. Registra de novo todos os .ttf/.otf de Fonts na chave HKLM\\...\\Fonts e reinicia o cache de fontes.",
+                Execute = () =>
+                {
+                    Logger.Log("Re-registrando fontes instaladas...");
+                    int total = 0, jaOk = 0;
+                    using (var chave = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"))
+                    {
+                        var pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+                        if (chave == null || !Directory.Exists(pasta)) return;
+
+                        // A chave Fonts mapeia "Arial (TrueType)" -> "arial.ttf". O que importa é se o
+                        // ARQUIVO já está referenciado por algum valor. Antes eu procurava um valor
+                        // chamado "arial", que nunca existe — e acabava duplicando toda fonte saudável.
+                        var registrados = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var nomeValor in chave.GetValueNames())
+                        {
+                            if (chave.GetValue(nomeValor) is string destino && destino.Length > 0)
+                                registrados.Add(Path.GetFileName(destino.Replace('/', '\\')));
+                        }
+
+                        foreach (var arquivo in Directory.EnumerateFiles(pasta, "*.*").Where(f =>
+                                     f.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) ||
+                                     f.EndsWith(".otf", StringComparison.OrdinalIgnoreCase) ||
+                                     f.EndsWith(".ttc", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            var arquivoNome = Path.GetFileName(arquivo);
+                            if (!registrados.Add(arquivoNome))
+                            {
+                                jaOk++;
+                                continue;
+                            }
+
+                            var nome = Path.GetFileNameWithoutExtension(arquivo);
+                            chave.SetValue($"{nome} (TrueType)", arquivoNome, Microsoft.Win32.RegistryValueKind.String);
+                            total++;
+                        }
+                    }
+                    SystemUtils.RunExternalProcess("cmd", "/c sc stop FontCache & sc start FontCache", true);
+                    Logger.Log(total > 0
+                        ? $"[SUCESSO] {total} fonte(s) registrada(s) de novo + cache reiniciado. Reinicie para efeito total."
+                        : $"[SUCESSO] Nada a fazer: {jaOk} fonte(s) já estavam registradas corretamente. Cache reiniciado.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Shell Após Tela Preta no Login",
+                Category = "Explorer/UI",
+                Icon = "🖤",
+                Description = "Depois de entrar, aparece tela preta com cursor (Explorer não sobe). Restaura Shell=explorer.exe no registro e inicia a área de trabalho.",
+                Execute = () =>
+                {
+                    Logger.Log("Restaurando valor Shell do Winlogon...");
+                    SystemUtils.RunExternalProcess("reg", "add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /t REG_SZ /d explorer.exe /f", true);
+                    SystemUtils.RunExternalProcess("reg", "add \"HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v Shell /t REG_SZ /d explorer.exe /f", true);
+                    SystemUtils.RunExternalProcess("cmd.exe", "/c start explorer.exe", true, false);
+                    Logger.Log("[SUCESSO] Shell=explorer.exe restaurado e Explorer iniciado.");
+                },
+                Verify = () =>
+                {
+                    using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon");
+                    var shell = k?.GetValue("Shell") as string;
+                    if (!string.IsNullOrWhiteSpace(shell) && !shell.Contains("explorer", StringComparison.OrdinalIgnoreCase))
+                        return $"Winlogon\\Shell aponta para '{shell}' em vez de explorer.exe.";
+                    return null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Liberar Microfone (Privacidade Bloqueada)",
+                Category = "Sistema",
+                Icon = "🎤",
+                Description = "Microfone 'não detectado' ou apps sem permissão depois de um tweak de privacidade. Restaura o acesso ao microfone para apps e para a área de trabalho (HKCU), sem mexer no resto da privacidade.",
+                Execute = () =>
+                {
+                    Logger.Log("Liberando acesso ao microfone...");
+                    SystemUtils.RunExternalProcess("reg", "add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\" /v Value /t REG_SZ /d Allow /f", true);
+                    SystemUtils.RunExternalProcess("reg", "add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged\" /v Value /t REG_SZ /d Allow /f", true);
+                    Logger.Log("[SUCESSO] Microfone liberado para apps e para programas desktop.");
+                },
+                Verify = () =>
+                {
+                    using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone");
+                    var v = k?.GetValue("Value") as string;
+                    return string.Equals(v, "Deny", StringComparison.OrdinalIgnoreCase)
+                        ? "Acesso global ao microfone está negado (Deny) no registro do usuário."
+                        : null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Task Scheduler (Tarefas Não Rodam)",
+                Category = "Sistema",
+                Icon = "⏱️",
+                Description = "Tarefas agendadas (backup, atualização, limpeza) pararam de rodar ou o serviço está desabilitado. Reativa o serviço Schedule e separa apenas as tarefas com XML corrompido (com backup) — as suas tarefas e as do Windows são preservadas.",
+                Execute = () =>
+                {
+                    Logger.Log("Reativando Task Scheduler...");
+                    SystemUtils.RunExternalProcess("cmd", "/c sc config Schedule start= auto", true);
+                    SystemUtils.RunExternalProcess("net", "start schedule", true);
+
+                    // Antes esta ação apagava TODOS os arquivos de System32\Tasks. Isso é destrutivo:
+                    // ali vivem as rotinas de manutenção do Windows e as tarefas do usuário, e a
+                    // própria Microsoft só recomenda remover as tarefas corrompidas, uma a uma.
+                    // Agora só as que não abrem como XML válido saem da pasta, e vão para backup.
+                    var pastaTasks = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\Tasks");
+                    var backup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                                               @"KitLugia\TasksCorrompidas", DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
+                    int corrompidas = 0, intactas = 0, ilegiveis = 0;
+
+                    try
+                    {
+                        // Não seguir junctions/symlinks dentro de System32\\Tasks: uma
+                        // entrada reparse poderia redirecionar a varredura para fora da
+                        // árvore protegida ou criar ciclos. Preservar o caminho relativo
+                        // no backup evita colisões entre tarefas com o mesmo nome.
+                        var options = new EnumerationOptions
+                        {
+                            IgnoreInaccessible = true,
+                            RecurseSubdirectories = true,
+                            AttributesToSkip = FileAttributes.ReparsePoint
+                        };
+                        string tasksRoot = Path.GetFullPath(pastaTasks).TrimEnd('\\');
+                        foreach (var arq in Directory.EnumerateFiles(tasksRoot, "*", options))
+                        {
+                            string fullTaskPath = Path.GetFullPath(arq);
+                            try
+                            {
+                                if (!fullTaskPath.StartsWith(tasksRoot + "\\", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    ilegiveis++;
+                                    continue;
+                                }
+                                System.Xml.Linq.XDocument.Load(arq);
+                                intactas++;
+                            }
+                            catch (System.Xml.XmlException)
+                            {
+                                try
+                                {
+                                    string relative = Path.GetRelativePath(tasksRoot, fullTaskPath);
+                                    string backupPath = Path.GetFullPath(Path.Combine(backup, relative));
+                                    if (!backupPath.StartsWith(Path.GetFullPath(backup).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                                        throw new IOException("Caminho de backup inválido.");
+                                    Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
+                                    File.Move(fullTaskPath, backupPath);
+                                    corrompidas++;
+                                    Logger.Log($"[REPAROS] Tarefa corrompida movida para backup: {arq}");
+                                }
+                                catch (Exception ex) { Logger.Log($"[REPAROS] Não consegui mover {arq}: {ex.Message}"); }
+                            }
+                            catch (Exception) { ilegiveis++; /* em uso/bloqueada agora: não é corrupção */ }
+                        }
+                    }
+                    catch (Exception ex) { Logger.Log($"[REPAROS] Falha ao varrer as tarefas: {ex.Message}"); }
+
+                    if (corrompidas > 0)
+                        Logger.Log($"[SUCESSO] Schedule reativado. {corrompidas} tarefa(s) corrompida(s) movida(s) para {backup} ({intactas} intacta(s)).");
+                    else
+                        Logger.Log($"[SUCESSO] Schedule reativado. {intactas} tarefa(s) verificada(s), nenhuma corrompida" +
+                                   (ilegiveis > 0 ? $" ({ilegiveis} não puderam ser lidas agora)." : "."));
+                },
+                Verify = () => ProblemaServico("Schedule")
+            });
+
             return repairs;
+        }
+
+        // ---------------------------------------------------------------------
+        // Helpers internos dos reparos
+        // ---------------------------------------------------------------------
+
+        /// <summary>
+        /// Acha o MpCmdRun.exe: primeiro a versão do Platform (Win10/11 atual),
+        /// depois o caminho legado de Program Files. Devolve null se não existir.
+        /// </summary>
+        private static string? LocalizarMpCmdRun()
+        {
+            try
+            {
+                var plataforma = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "Microsoft", "Windows Defender", "Platform");
+
+                if (Directory.Exists(plataforma))
+                {
+                    // Maior versão primeiro (a pasta é 4.18.xxxxx.y-0).
+                    foreach (var dir in Directory.GetDirectories(plataforma).OrderByDescending(d => d))
+                    {
+                        var exe = Path.Combine(dir, "MpCmdRun.exe");
+                        if (File.Exists(exe)) return exe;
+                    }
+                }
+
+                var legado = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    "Windows Defender", "MpCmdRun.exe");
+                if (File.Exists(legado)) return legado;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[AVISO] Falha ao localizar MpCmdRun: {ex.Message}");
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Devolve null quando o serviço está como deveria, ou o problema em texto.
+        /// Serviço <b>Manual</b> ou <b>Disabled</b> parado NÃO é problema (ex.: Spooler numa
+        /// máquina sem impressora — antes isso virava falso positivo no selo ⚠).
+        /// </summary>
+        private static string? ProblemaServico(string nome)
+        {
+            try
+            {
+                using var sc = new System.ServiceProcess.ServiceController(nome);
+                var inicio = sc.StartType;
+                var status = sc.Status;
+
+                if (inicio == System.ServiceProcess.ServiceStartMode.Automatic &&
+                    status != System.ServiceProcess.ServiceControllerStatus.Running)
+                    return $"Serviço {nome} é automático mas está {status}.";
+
+                return null;
+            }
+            catch (InvalidOperationException) { return null; } // serviço não existe nesta máquina
+            catch { return null; }
+        }
+
+        /// <summary>Documentos presos na pasta de spool (fila que não imprime/&quot;excluindo&quot;).</summary>
+        private static string? TrabalhosPresosNaFila()
+        {
+            try
+            {
+                var pasta = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "System32", "spool", "PRINTERS");
+
+                if (!Directory.Exists(pasta)) return null;
+
+                int presos = Directory.GetFiles(pasta)
+                    .Count(f => !f.EndsWith(".ini", StringComparison.OrdinalIgnoreCase));
+
+                return presos == 0 ? null : $"{presos} documento(s) presos na pasta de spool.";
+            }
+            catch { return null; }
+        }
+
+        /// <summary>Lê um DWORD e devolve como int?; null quando a chave/valor não existe.</summary>
+        private static int? LerDword(Microsoft.Win32.RegistryKey raiz, string caminho, string valor)
+        {
+            try
+            {
+                using var k = raiz.OpenSubKey(caminho);
+                return k?.GetValue(valor) is int i ? i : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>True quando a edição é Home (Core), onde várias políticas não são documentadas.</summary>
+        private static bool EdicaoHome()
+        {
+            try
+            {
+                using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+                var id = k?.GetValue("EditionID") as string ?? string.Empty;
+                return id.StartsWith("Core", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
         }
     }
 }

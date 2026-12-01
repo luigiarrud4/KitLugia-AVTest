@@ -248,7 +248,7 @@ namespace KitLugia.Core
             byte[] inBuf, uint inSize,
             byte[] outBuf, uint outSize, out uint bytesReturned, IntPtr overlapped);
 
-        private static NvmeHealth ReadNvmeHealthLog(uint diskIndex)
+        private static NvmeHealth? ReadNvmeHealthLog(uint diskIndex)
         {
             const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
             const uint OPEN_EXISTING = 3;
@@ -334,7 +334,7 @@ namespace KitLugia.Core
                         System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
                     return (null, null);
                 }
-                string outp;
+                string? outp;
                 try { outp = stdoutTask.GetAwaiter().GetResult(); }
                 catch { return (null, null); }
                 outp = outp?.Trim();
@@ -355,7 +355,7 @@ namespace KitLugia.Core
         /// MSStorageDriver_FailurePredictData + FailurePredictThresholds.
         /// Match por modelo normalizado dentro do InstanceName.
         /// </summary>
-        private static List<SmartAttr> ReadSmartAttributes(string model)
+        private static List<SmartAttr>? ReadSmartAttributes(string model)
         {
             if (string.IsNullOrWhiteSpace(model)) return null;
             string normModel = Normalize(model);

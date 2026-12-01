@@ -67,7 +67,10 @@ namespace KitLugia.GUI.Pages
             try
             {
                 void Progress(double pct, string status) =>
-                    Dispatcher.Invoke(() => TxtStatusSub.Text = $"[{pct:0}%] {status}");
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (IsLoaded) TxtStatusSub.Text = $"[{pct:0}%] {status}";
+                    }));
 
                 _diag = await BcdRepairManager.DiagnoseAsync(null, Progress);
 
@@ -209,7 +212,10 @@ namespace KitLugia.GUI.Pages
             try
             {
                 void Progress(double pct, string status) =>
-                    Dispatcher.Invoke(() => TxtStatusSub.Text = $"[{pct:0}%] {status}");
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (IsLoaded) TxtStatusSub.Text = $"[{pct:0}%] {status}";
+                    }));
 
                 var (success, message) = await BcdRepairManager.RebuildAsync(
                     _diag.WindowsLetter!, _diag.EspLetter!, _diag.IsUefi,
@@ -261,7 +267,10 @@ namespace KitLugia.GUI.Pages
             {
                 var (success, message) = await BcdRepairManager.RestoreBootFilesAsync(
                     _diag.WindowsLetter!, _diag.EspLetter!,
-                    (pct, status) => Dispatcher.Invoke(() => TxtStatusSub.Text = $"[{pct:0}%] {status}"));
+                    (pct, status) => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (IsLoaded) TxtStatusSub.Text = $"[{pct:0}%] {status}";
+                    })));
 
                 Report(message);
                 TxtStatusTitle.Text = success ? "ARQUIVOS RESTAURADOS" : "FALHA AO RESTAURAR";

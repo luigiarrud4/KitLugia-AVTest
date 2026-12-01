@@ -1162,7 +1162,11 @@ namespace KitLugia.Core
             var result = new List<GpuInfo>();
             foreach (var (name, pnpId) in EnumerateRealVideoControllers())
             {
-                string? regPath = FindGpuRegistryPathByPnpId(pnpId);
+                // PnP é a fonte primária. Se o slot do driver não expõe essa identidade
+                // (alguns drivers/OEMs), usa a descrição exata; isso também reencontra
+                // a chave criada pela opção CREATE da TweaksPage após o refresh.
+                string? regPath = FindGpuRegistryPathByPnpId(pnpId)
+                    ?? FindGpuRegistryPathByDescription(name);
                 result.Add(new GpuInfo(name, regPath, pnpId));
             }
             return result;
@@ -1291,10 +1295,14 @@ namespace KitLugia.Core
             return null;
         }
 
-        public static void ApplyGpuVramTweak(string regPath, int sizeInMb)
+        public static bool ApplyGpuVramTweak(string regPath, int sizeInMb)
         {
             try
             {
+                if (string.IsNullOrWhiteSpace(regPath) || !regPath.StartsWith(
+                    @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\",
+                    StringComparison.OrdinalIgnoreCase))
+                    return false;
                 // Extrai o caminho sem o HKEY_LOCAL_MACHINE para o CreateSubKey
                 string subPath = regPath.Replace(@"HKEY_LOCAL_MACHINE\", "");
 
@@ -1305,6 +1313,7 @@ namespace KitLugia.Core
                         key?.DeleteValue("DedicatedSegmentSize", false);
                     }
                     Logger.Log($"VRAM Tweak removido em {regPath}");
+                    return Registry.GetValue(regPath, "DedicatedSegmentSize", null) == null;
                 }
                 else
                 {
@@ -1324,10 +1333,14 @@ namespace KitLugia.Core
                         }
                     }
                 }
+
+                object? written = Registry.GetValue(regPath, "DedicatedSegmentSize", null);
+                return written != null && Convert.ToInt32(written) == sizeInMb;
             }
             catch (Exception ex)
             {
                 Logger.Log($"ERRO ao aplicar tweak de VRAM: {ex.Message}");
+                return false;
             }
         }
 
@@ -1353,6 +1366,7 @@ namespace KitLugia.Core
             try { regPath = FindGpuRegistryPathByPnpId(primaryGpu["PNPDeviceID"]?.ToString()); }
             catch { /* fallback abaixo */ }
             regPath ??= FindGpuRegistryPath(primaryGpu);
+            regPath ??= FindGpuRegistryPathByDescription(primaryGpu["Name"]?.ToString() ?? "");
             if (string.IsNullOrEmpty(regPath)) return;
 
             double totalRamGB = SystemUtils.GetTotalSystemRamGB();
@@ -8145,12 +8159,15 @@ namespace KitLugia.Core
         {
             try
             {
-                using var primaryGpu = GetPrimaryGpu();
-                if (primaryGpu == null) return false;
-                string? regPath = FindGpuRegistryPath(primaryGpu);
-                if (string.IsNullOrEmpty(regPath)) return false;
-                var val = Registry.GetValue(regPath, "DedicatedSegmentSize", 0);
-                return val != null && Convert.ToInt32(val) > 0;
+                // Usa a mesma lista/cadeia de resolução da TweaksPage: PnP primeiro,
+                // DriverDesc exato como fallback para chaves sintéticas criadas pelo Kit.
+                foreach (var gpu in GetAllGpuInfo())
+                {
+                    if (string.IsNullOrEmpty(gpu.RegPath)) continue;
+                    var val = Registry.GetValue(gpu.RegPath, "DedicatedSegmentSize", null);
+                    if (val != null && Convert.ToInt32(val) > 0) return true;
+                }
+                return false;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }

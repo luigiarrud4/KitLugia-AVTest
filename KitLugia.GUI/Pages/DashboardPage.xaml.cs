@@ -34,6 +34,7 @@ namespace KitLugia.GUI.Pages
             "system_specs.json");
         private static SystemSpecsCache? _sessionSpecs;
         private static readonly object _specsLock = new();
+        private bool _pageCleanedUp;
 
         public DashboardPage()
         {
@@ -44,15 +45,17 @@ namespace KitLugia.GUI.Pages
 
         private void DashboardPage_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_pageCleanedUp) return;
             _ = LoadSystemInfo();
-            LoadCreatorTweaks();
+            _ = LoadCreatorTweaksAsync();
         }
 
 
         public void Cleanup()
         {
+            if (_pageCleanedUp) return;
+            _pageCleanedUp = true;
             _latencyScanCts?.Cancel();
-            _latencyScanCts?.Dispose();
             _latencyScanCts = null;
 
             this.Loaded -= DashboardPage_Loaded;
@@ -86,6 +89,7 @@ namespace KitLugia.GUI.Pages
         {
             try
             {
+                if (_pageCleanedUp) return;
                 TxtPCName.Text = Environment.MachineName;
 
                 // Já escaneamos nesta sessão? Usa os dados em memória, sem WMI
@@ -101,6 +105,7 @@ namespace KitLugia.GUI.Pages
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 using var dashManager = new DashboardManager();
                 var snapshot = await dashManager.GetSystemSnapshotAsync(cts.Token);
+                if (_pageCleanedUp) return;
 
                 string os = snapshot.OsName ?? "N/A";
                 string cpu = snapshot.CpuName ?? "N/A";
@@ -123,7 +128,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
-                TxtSpecs.Text = "Falha ao ler hardware.";
+                if (!_pageCleanedUp) TxtSpecs.Text = "Falha ao ler hardware.";
                 Logger.Log($"[DASHBOARD] Erro ao carregar hardware: {ex.Message}");
             }
         }
@@ -528,7 +533,9 @@ namespace KitLugia.GUI.Pages
             var gpuInfos = SystemTweaks.GetAllGpuInfo();
             if (index >= 0 && index < gpuInfos.Count)
             {
-                settings.TargetGpuRegPath = gpuInfos[index].RegPath;
+                var regPath = gpuInfos[index].RegPath;
+                if (!string.IsNullOrWhiteSpace(regPath))
+                    settings.TargetGpuRegPath = regPath;
             }
 
             // Mapear VRAM
@@ -963,6 +970,9 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnScanLatency_Click(object sender, RoutedEventArgs e)
         {
+            if (_pageCleanedUp || _latencyScanCts != null) return;
+            var scanCts = new CancellationTokenSource();
+            _latencyScanCts = scanCts;
             try
             {
                 // Mostra loading overlay
@@ -972,13 +982,10 @@ namespace KitLugia.GUI.Pages
                 TxtBenchmarkLog.Text = "";
                 BtnCancelBenchmark.IsEnabled = true;
 
-                // Descarta o CTS da analise anterior antes de criar outro
-                _latencyScanCts?.Dispose();
-                _latencyScanCts = new CancellationTokenSource();
-                
                 // Progress reporter para atualizar a UI
                 var progress = new Progress<string>(msg =>
                 {
+                    if (_pageCleanedUp || scanCts.IsCancellationRequested) return;
                     TxtBenchmarkStatus.Text = msg;
                     TxtBenchmarkLog.Text += $"[{DateTime.Now:HH:mm:ss}] {msg}\n";
                     ScrollViewerBenchmarkLog.ScrollToBottom();
@@ -992,7 +999,8 @@ namespace KitLugia.GUI.Pages
                 });
 
                 // Executa benchmark inteligente completo
-                var benchmark = await LatencyAnalyzer.RunIntelligentBenchmarkAsync(progress, _latencyScanCts.Token);
+                var benchmark = await LatencyAnalyzer.RunIntelligentBenchmarkAsync(progress, scanCts.Token);
+                if (_pageCleanedUp || scanCts.IsCancellationRequested) return;
 
                 // Esconde loading
                 LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
@@ -1035,25 +1043,37 @@ namespace KitLugia.GUI.Pages
             }
             catch (OperationCanceledException)
             {
-                LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
-                TxtLatencyRecommendation.Text = "Benchmark cancelado pelo usuário.";
-                PanelLatencyResults.Visibility = Visibility.Visible;
+                if (!_pageCleanedUp)
+                {
+                    LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
+                    TxtLatencyRecommendation.Text = "Benchmark cancelado pelo usuário.";
+                    PanelLatencyResults.Visibility = Visibility.Visible;
+                }
                 Logger.Log("Benchmark cancelado pelo usuário");
             }
             catch (Exception ex)
             {
-                LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
-                MessageBox.Show($"Erro no benchmark: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (!_pageCleanedUp)
+                {
+                    LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
+                    MessageBox.Show($"Erro no benchmark: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
             }
             finally
             {
-                BtnScanLatency.IsEnabled = true;
-                BtnScanLatency.Content = "ANALISAR";
+                if (ReferenceEquals(_latencyScanCts, scanCts)) _latencyScanCts = null;
+                scanCts.Dispose();
+                if (!_pageCleanedUp)
+                {
+                    BtnScanLatency.IsEnabled = true;
+                    BtnScanLatency.Content = "ANALISAR";
+                }
             }
         }
 
         private void BtnCancelBenchmark_Click(object sender, RoutedEventArgs e)
         {
+            if (_pageCleanedUp) return;
             _latencyScanCts?.Cancel();
             BtnCancelBenchmark.IsEnabled = false;
             TxtBenchmarkStatus.Text = "Cancelando...";
@@ -1201,22 +1221,39 @@ namespace KitLugia.GUI.Pages
         /// sistema (antes a pagina abria com todos desmarcados mesmo ja aplicados).
         /// Setar IsChecked aqui nao dispara os handlers: eles escutam Click, nao
         /// Checked/Unchecked.</summary>
-        private void LoadCreatorTweaks()
+        private async Task LoadCreatorTweaksAsync()
         {
             try
             {
-                ChkCrBgApps.IsChecked = SystemTweaks.IsBackgroundAppsDisabled();
-                ChkCrDiag.IsChecked = SystemTweaks.IsDiagTrackDisabled();
-                ChkCrGameBar.IsChecked = SystemTweaks.IsGameBarDisabled();
-                ChkCrGdi.IsChecked = SystemTweaks.IsGdiScalingDisabled();
-                ChkCrPcie.IsChecked = SystemTweaks.IsPcieLinkStatePowerManagementDisabled();
-                ChkCrBing.IsChecked = SystemTweaks.IsBingDisabled();
-                ChkCrPowerThrottle.IsChecked = SystemTweaks.IsPowerThrottlingDisabled();
-                ChkCrVbs.IsChecked = !SystemTweaks.IsVbsEnabled();
-                ChkCrDiskTimeout.IsChecked = SystemTweaks.IsHardDiskDisplayTimeoutDisabled();
-                ChkCrNoReboot.IsChecked = SystemTweaks.IsNoAutoRebootEnabled();
-                ChkCrFsutil.IsChecked = SystemTweaks.IsMemoryUsageEnabled();
-                ChkCrGameMode.IsChecked = SystemTweaks.IsGamingOptimized();
+                // Estas consultas leem varias chaves do Registro; não devem bloquear
+                // a thread de layout durante a primeira apresentação do Dashboard.
+                var state = await Task.Run(() => (
+                    BgApps: SystemTweaks.IsBackgroundAppsDisabled(),
+                    Diag: SystemTweaks.IsDiagTrackDisabled(),
+                    GameBar: SystemTweaks.IsGameBarDisabled(),
+                    Gdi: SystemTweaks.IsGdiScalingDisabled(),
+                    Pcie: SystemTweaks.IsPcieLinkStatePowerManagementDisabled(),
+                    Bing: SystemTweaks.IsBingDisabled(),
+                    PowerThrottle: SystemTweaks.IsPowerThrottlingDisabled(),
+                    Vbs: !SystemTweaks.IsVbsEnabled(),
+                    DiskTimeout: SystemTweaks.IsHardDiskDisplayTimeoutDisabled(),
+                    NoReboot: SystemTweaks.IsNoAutoRebootEnabled(),
+                    Fsutil: SystemTweaks.IsMemoryUsageEnabled(),
+                    GameMode: SystemTweaks.IsGamingOptimized()));
+
+                if (_pageCleanedUp) return;
+                ChkCrBgApps.IsChecked = state.BgApps;
+                ChkCrDiag.IsChecked = state.Diag;
+                ChkCrGameBar.IsChecked = state.GameBar;
+                ChkCrGdi.IsChecked = state.Gdi;
+                ChkCrPcie.IsChecked = state.Pcie;
+                ChkCrBing.IsChecked = state.Bing;
+                ChkCrPowerThrottle.IsChecked = state.PowerThrottle;
+                ChkCrVbs.IsChecked = state.Vbs;
+                ChkCrDiskTimeout.IsChecked = state.DiskTimeout;
+                ChkCrNoReboot.IsChecked = state.NoReboot;
+                ChkCrFsutil.IsChecked = state.Fsutil;
+                ChkCrGameMode.IsChecked = state.GameMode;
             }
             catch (Exception ex)
             {

@@ -299,7 +299,11 @@ namespace KitLugia.Core
                 // rodava na thread de UI. Agora o backup sai para o pool.
                 backupDir = await System.Threading.Tasks.Task.Run(() => BackupBcdStore(espLetter)).ConfigureAwait(false);
                 if (backupDir != null) Logger.Log($"[BCD] Backup da loja em {backupDir}");
-                else Logger.LogWarning("BcdRepairManager", "Backup da BCD falhou — seguindo sem backup");
+                else
+                {
+                    Logger.LogWarning("BcdRepairManager", "Backup da BCD falhou — reparo cancelado para não operar sem rollback");
+                    return (false, "Não foi possível criar um backup completo da loja BCD; o reparo foi cancelado por segurança.");
+                }
             }
 
             // Comando EXATO usado pelo EaseUS (IDA: CBcdBootProc::TransferBootStaff).
@@ -420,10 +424,24 @@ namespace KitLugia.Core
             if (!File.Exists(Path.Combine(bootFolder, "BCD")))
                 return (false, $"A loja BCD não foi criada em {bootFolder}\\BCD.");
 
-            if (!File.Exists(Path.Combine(bootFolder, "bootmgfw.efi")))
-                return (false, $"bootmgfw.efi não foi gravado em {bootFolder}.");
+            if (isUefi)
+            {
+                if (!File.Exists(Path.Combine(bootFolder, "bootmgfw.efi")))
+                    return (false, $"bootmgfw.efi não foi gravado em {bootFolder}.");
+            }
+            else
+            {
+                // Em BIOS/MBR o carregador é bootmgr na raiz da partição ativa;
+                // bootmgfw.efi só existe no caminho UEFI.
+                string systemPartitionRoot = $"{Normalize(espLetter)}:\\";
+                if (!File.Exists(Path.Combine(systemPartitionRoot, "bootmgr")))
+                    return (false, $"bootmgr não foi gravado na partição de sistema {systemPartitionRoot}.");
+            }
 
-            var (rc, outp) = await RunAsync("bcdedit.exe", "/enum all", 20000);
+            // /enum sem /store lê a BCD do sistema em execução, que pode ser
+            // diferente da ESP de destino (especialmente em reparos de outro disco).
+            string storePath = Path.Combine(bootFolder, "BCD");
+            var (rc, outp) = await RunAsync("bcdedit.exe", $"/store \"{storePath}\" /enum all", 20000);
             if (rc != 0)
                 return (false, "bcdboot rodou, mas a BCD continua ilegível para o bcdedit — o arquivo pode estar corrompido.");
 
@@ -457,10 +475,32 @@ namespace KitLugia.Core
                                           "KitLugia", "BCD-Backup", stamp);
 
                 Directory.CreateDirectory(dst);
+                int copied = 0;
+                int failed = 0;
+                bool bcdCopied = false;
                 foreach (var file in Directory.EnumerateFiles(src))
                 {
-                    try { File.Copy(file, Path.Combine(dst, Path.GetFileName(file)), overwrite: true); }
-                    catch { /* arquivo em uso: segue */ }
+                    try
+                    {
+                        string target = Path.Combine(dst, Path.GetFileName(file));
+                        File.Copy(file, target, overwrite: true);
+                        copied++;
+                        if (string.Equals(Path.GetFileName(file), "BCD", StringComparison.OrdinalIgnoreCase))
+                            bcdCopied = true;
+                    }
+                    catch (Exception copyEx)
+                    {
+                        failed++;
+                        Logger.Log($"[BCD] Falha ao copiar '{file}': {copyEx.Message}");
+                    }
+                }
+
+                // O BCD é o artefato obrigatório. Uma pasta criada, ou uma cópia parcial,
+                // nunca pode ser apresentada como rollback válido.
+                if (copied == 0 || failed > 0 || !bcdCopied)
+                {
+                    Logger.Log($"[BCD] Backup incompleto: copiados={copied}, falhas={failed}, BCD={(bcdCopied ? "sim" : "não")}");
+                    return null;
                 }
 
                 // Guarda um dump do estado ANTES do reparo (para diff/diagnóstico).

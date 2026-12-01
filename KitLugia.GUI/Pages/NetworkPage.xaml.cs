@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -26,6 +27,8 @@ namespace KitLugia.GUI.Pages
         private bool _dnsRefreshing;      // reentrância do refresh de DNS (timer 10s) - NÃO bloqueia os toggles
         private bool _refreshingAdapters; // guarda anti-reentrância: ListPhysicalAdapters (WMI) pode demorar > 3s
         private bool _timersStarted;      // Loaded pode disparar mais de uma vez: não duplicar timers
+        private bool _cleanedUp;
+        private readonly CancellationTokenSource _lifetimeCts = new();
         private readonly SolidColorBrush _colorActive = new SolidColorBrush(Color.FromRgb(108, 203, 95));
         private readonly SolidColorBrush _colorDefault = new SolidColorBrush(Color.FromRgb(150, 150, 150));
         private readonly SolidColorBrush _colorWarning = new SolidColorBrush(Color.FromRgb(244, 129, 32));
@@ -67,22 +70,42 @@ namespace KitLugia.GUI.Pages
             StartRefreshTimers();
         }
 
+        private async void RefreshAdapterStatusTimer_Tick(object? sender, EventArgs e)
+        {
+            try { await RefreshAdapterStatus(cancellationToken: _lifetimeCts.Token); }
+            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+        }
+
+        private async void RefreshDnsStatusTimer_Tick(object? sender, EventArgs e)
+        {
+            try { await RefreshDnsStatus(_lifetimeCts.Token); }
+            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+        }
         private async Task LoadAllDataAsync()
         {
+            var cancellationToken = _lifetimeCts.Token;
             try
             {
                 SetRefreshIndicator("Carregando...");
-                var adapterTask = LoadAdapterInfoAsync();
-                var dnsTask = LoadStatus();
-                var settingsTask = LoadNetworkSettingsAsync();
+                var adapterTask = LoadAdapterInfoAsync(cancellationToken);
+                var dnsTask = LoadStatus(cancellationToken);
+                var settingsTask = LoadNetworkSettingsAsync(cancellationToken);
                 await Task.WhenAll(adapterTask, dnsTask, settingsTask);
+                cancellationToken.ThrowIfCancellationRequested();
                 SetRefreshIndicator("OK");
 
                 // Benchmark automático UMA vez ao abrir a página (sem esperar clique).
-                _ = RunBenchmarkAsync();
+                // O benchmark e independente do carregamento dos toggles: nao manter
+                // _isLoading=true enquanto os 26 provedores DNS terminam de responder.
+                _ = RunBenchmarkAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Navegação para outra página: descarta o carregamento sem exibir erro.
             }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 Logger.Log($"[NETWORK] Erro ao carregar dados da página: {ex.Message}");
                 SetRefreshIndicator("Erro");
             }
@@ -95,9 +118,9 @@ namespace KitLugia.GUI.Pages
         }
 
         /// <summary>Benchmark DNS compartilhado (load automático + botão "Testar Novamente").</summary>
-        private async Task RunBenchmarkAsync()
+        private async Task RunBenchmarkAsync(CancellationToken cancellationToken)
         {
-            if (_benchmarkRunning) return; // single-flight: clique durante o teste não empilha
+            if (_benchmarkRunning || cancellationToken.IsCancellationRequested) return; // single-flight
             _benchmarkRunning = true;
             try
             {
@@ -111,10 +134,12 @@ namespace KitLugia.GUI.Pages
                 // SPINNER INDIVIDUAL: BenchmarkAsync atualiza TestState por item ao vivo
                 // (INotifyPropertyChanged). A lista NÃO é reordenada durante o teste —
                 // só ao final, quando os resultados são reatribuídos.
-                var results = await Task.Run(() => DnsBenchmark.BenchmarkAsync(providers));
+                var results = await DnsBenchmark.BenchmarkAsync(providers, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // Marca o provedor atual ANTES de exibir (badge "EM USO" na linha).
                 var dnsInfo = await Task.Run(() => Toolbox.GetActiveDnsInfo());
+                cancellationToken.ThrowIfCancellationRequested();
                 DnsBenchmark.MarkCurrentProvider(results, dnsInfo.DnsIp);
 
                 // Reordena (verde -> vermelho) só AGORA, com fade suave.
@@ -139,6 +164,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 Logger.Log($"[NETWORK] Erro no benchmark DNS: {ex.Message}");
                 TxtBenchmarkStatus.Text = $"Erro: {ex.Message}";
                 if (Application.Current.MainWindow is MainWindow mwErr)
@@ -146,8 +172,11 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                PgbBenchmark.Visibility = Visibility.Collapsed;
-                BtnBenchmarkDns.IsEnabled = true;
+                if (!cancellationToken.IsCancellationRequested && !_cleanedUp)
+                {
+                    PgbBenchmark.Visibility = Visibility.Collapsed;
+                    BtnBenchmarkDns.IsEnabled = true;
+                }
                 _benchmarkRunning = false;
             }
         }
@@ -160,11 +189,11 @@ namespace KitLugia.GUI.Pages
             _timersStarted = true;
 
             _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-            _refreshTimer.Tick += async (s, e) => { try { await RefreshAdapterStatus(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); } };
+            _refreshTimer.Tick += RefreshAdapterStatusTimer_Tick;
             _refreshTimer.Start();
 
             _dnsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
-            _dnsTimer.Tick += async (s, e) => { try { await RefreshDnsStatus(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); } };
+            _dnsTimer.Tick += RefreshDnsStatusTimer_Tick;
             _dnsTimer.Start();
         }
 
@@ -184,29 +213,37 @@ namespace KitLugia.GUI.Pages
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
-        private async Task RefreshDnsStatus()
+        private async Task RefreshDnsStatus(CancellationToken cancellationToken = default)
         {
-            if (_dnsRefreshing) return; // tick anterior ainda rodando: não empilha
+            if (_dnsRefreshing || cancellationToken.IsCancellationRequested) return;
             _dnsRefreshing = true;
             try
             {
                 var dnsInfo = await Task.Run(() => Toolbox.GetActiveDnsInfo());
-                await Dispatcher.InvokeAsync(() => UpdateDnsUi(dnsInfo.Provider, dnsInfo.DnsIp));
+                cancellationToken.ThrowIfCancellationRequested();
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!cancellationToken.IsCancellationRequested && !_cleanedUp)
+                        UpdateDnsUi(dnsInfo.Provider, dnsInfo.DnsIp);
+                });
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             finally { _dnsRefreshing = false; }
         }
 
-        private async Task LoadAdapterInfoAsync()
+        private async Task LoadAdapterInfoAsync(CancellationToken cancellationToken = default)
         {
             try
             {
                 var (adapterName, adapterType, description, adapterGuid) = await Task.Run(() => Toolbox.GetAdapterWithHighestUsage());
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (TxtAdapterInfo != null)
                 {
                     await Dispatcher.InvokeAsync(() =>
                     {
+                        if (cancellationToken.IsCancellationRequested || _cleanedUp) return;
                         if (adapterName == "Erro" || adapterName == "Desconhecido")
                             TxtAdapterInfo.Text = "N\u00e3o foi poss\u00edvel detectar adaptador de rede";
                         else
@@ -215,11 +252,13 @@ namespace KitLugia.GUI.Pages
                 }
 
                 _physicalAdapters = await Task.Run(() => AdapterManager.ListPhysicalAdapters());
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (CmbNetworkAdapter != null)
                 {
                     await Dispatcher.InvokeAsync(() =>
                     {
+                        if (cancellationToken.IsCancellationRequested || _cleanedUp) return;
                         CmbNetworkAdapter.Items.Clear();
                         PopulateAdapterComboBox();
                         // Sempre ≥ 1 item (placeholder "Nenhum adaptador..." quando vazio) —
@@ -231,6 +270,7 @@ namespace KitLugia.GUI.Pages
             }
             catch
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 if (TxtAdapterInfo != null)
                 {
                     await Dispatcher.InvokeAsync(() =>
@@ -322,7 +362,7 @@ namespace KitLugia.GUI.Pages
             return string.Join(":", Enumerable.Range(0, 6).Select(i => clean.Substring(i * 2, 2)));
         }
 
-        private async Task LoadNetworkSettingsAsync()
+        private async Task LoadNetworkSettingsAsync(CancellationToken cancellationToken = default)
         {
             try
             {
@@ -336,9 +376,11 @@ namespace KitLugia.GUI.Pages
                     Toolbox.IsNagleAlgorithmDisabled(),
                     Toolbox.IsTcpRegistryTweaksApplied()
                 ));
+                cancellationToken.ThrowIfCancellationRequested();
 
                 await Dispatcher.InvokeAsync(() =>
                 {
+                    if (cancellationToken.IsCancellationRequested || _cleanedUp) return;
                     ChkCTCP.IsChecked = ctcp;
                     UpdateLabel(StatusCTCP, ctcp, "Ativo", "Padr\u00e3o");
 
@@ -361,6 +403,7 @@ namespace KitLugia.GUI.Pages
                     UpdateLabel(StatusTcpRegistry, tcpRegistry, "Ativo", "Padr\u00e3o");
                 });
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
@@ -396,9 +439,16 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+            _lifetimeCts.Cancel();
             _refreshTimer?.Stop();
+            if (_refreshTimer != null)
+                _refreshTimer.Tick -= RefreshAdapterStatusTimer_Tick;
             _refreshTimer = null;
             _dnsTimer?.Stop();
+            if (_dnsTimer != null)
+                _dnsTimer.Tick -= RefreshDnsStatusTimer_Tick;
             _dnsTimer = null;
             _timersStarted = false; // página reativada pode recriar os timers
             this.Loaded -= NetworkPage_Loaded;
@@ -411,13 +461,19 @@ namespace KitLugia.GUI.Pages
             Cleanup();
         }
 
-        private async Task LoadStatus()
+        private async Task LoadStatus(CancellationToken cancellationToken = default)
         {
             try
             {
                 var dnsInfo = await Task.Run(() => Toolbox.GetActiveDnsInfo());
-                await Dispatcher.InvokeAsync(() => UpdateDnsUi(dnsInfo.Provider, dnsInfo.DnsIp));
+                cancellationToken.ThrowIfCancellationRequested();
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!cancellationToken.IsCancellationRequested && !_cleanedUp)
+                        UpdateDnsUi(dnsInfo.Provider, dnsInfo.DnsIp);
+                });
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
@@ -467,14 +523,14 @@ namespace KitLugia.GUI.Pages
             if (result.Success) mw.ShowSuccess("SUCESSO", result.Message);
             else mw.ShowError("ERRO", result.Message);
 
-            LoadStatus();
+            LoadStatus(_lifetimeCts.Token);
         }
 
         private void BtnDnsCloudflare_Click(object sender, RoutedEventArgs e) => ApplyDns("Cloudflare");
         private void BtnDnsGoogle_Click(object sender, RoutedEventArgs e) => ApplyDns("Google");
         private void BtnDnsReset_Click(object sender, RoutedEventArgs e) => ApplyDns("DHCP");
 
-        private void BtnBenchmarkDns_Click(object sender, RoutedEventArgs e) => _ = RunBenchmarkAsync();
+        private void BtnBenchmarkDns_Click(object sender, RoutedEventArgs e) => _ = RunBenchmarkAsync(_lifetimeCts.Token);
 
         private async void BtnApplyDnsProvider_Click(object sender, RoutedEventArgs e)
         {
@@ -489,7 +545,7 @@ namespace KitLugia.GUI.Pages
                     Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.Success, result.Message);
                     if (result.Success) mainWin.ShowSuccess("SUCESSO", result.Message);
                     else mainWin.ShowError("ERRO", result.Message);
-                    LoadStatus();
+                    LoadStatus(_lifetimeCts.Token);
                 }
             }
             catch (Exception ex)
@@ -533,7 +589,7 @@ namespace KitLugia.GUI.Pages
                 Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.Success, result.Message);
                 if (result.Success) mw.ShowSuccess("SUCESSO", result.Message);
                 else mw.ShowError("ERRO", result.Message);
-                LoadStatus();
+                LoadStatus(_lifetimeCts.Token);
             }
             catch (Exception ex)
             {
@@ -657,7 +713,7 @@ namespace KitLugia.GUI.Pages
                 if (result.Success)
                 {
                     mw.ShowSuccess("ATIVO", result.Message);
-                    await RefreshAdapterStatus(forceDelay: true);
+                    await RefreshAdapterStatus(forceDelay: true, cancellationToken: _lifetimeCts.Token);
                 }
                 else
                 {
@@ -691,7 +747,7 @@ namespace KitLugia.GUI.Pages
                 if (result.Success)
                 {
                     mw.ShowSuccess("DESATIVADO", result.Message);
-                    await RefreshAdapterStatus(forceDelay: true);
+                    await RefreshAdapterStatus(forceDelay: true, cancellationToken: _lifetimeCts.Token);
                 }
                 else
                 {
@@ -726,7 +782,7 @@ namespace KitLugia.GUI.Pages
                 if (result.Success)
                 {
                     mw.ShowSuccess("REINICIADO", result.Message);
-                    await RefreshAdapterStatus(forceDelay: true);
+                    await RefreshAdapterStatus(forceDelay: true, cancellationToken: _lifetimeCts.Token);
                 }
                 else
                 {
@@ -751,11 +807,12 @@ namespace KitLugia.GUI.Pages
             return (_physicalAdapters[CmbNetworkAdapter.SelectedIndex].ConnectionName, true);
         }
 
-        private async Task RefreshAdapterStatus(bool forceDelay = false)
+        private async Task RefreshAdapterStatus(bool forceDelay = false, CancellationToken cancellationToken = default)
         {
             if (forceDelay)
-                await Task.Delay(2000);
+                await Task.Delay(2000, cancellationToken);
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (_physicalAdapters.Count == 0) return;
             if (_refreshingAdapters) return; // tick anterior ainda rodando: não empilha
 
@@ -763,6 +820,7 @@ namespace KitLugia.GUI.Pages
             try
             {
                 var refreshed = await Task.Run(() => AdapterManager.ListPhysicalAdapters());
+                cancellationToken.ThrowIfCancellationRequested();
                 if (refreshed.Count == 0) return;
 
                 await Dispatcher.InvokeAsync(() =>
@@ -789,6 +847,7 @@ namespace KitLugia.GUI.Pages
                 SetRefreshIndicator(DateTime.Now.ToString("HH:mm:ss"));
                 });
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             finally { _refreshingAdapters = false; }
         }
 
@@ -888,7 +947,7 @@ namespace KitLugia.GUI.Pages
                 if (restartResult.Success)
                 {
                     BtnRestoreMac.IsEnabled = true;
-                    await RefreshAdapterStatus(forceDelay: true);
+                    await RefreshAdapterStatus(forceDelay: true, cancellationToken: _lifetimeCts.Token);
 
                     if (changed)
                     {
@@ -977,7 +1036,7 @@ namespace KitLugia.GUI.Pages
                 if (restartResult.Success)
                 {
                     BtnRestoreMac.IsEnabled = false;
-                    await RefreshAdapterStatus(forceDelay: true);
+                    await RefreshAdapterStatus(forceDelay: true, cancellationToken: _lifetimeCts.Token);
                     mw.ShowSuccess("RESTAURADO", $"MAC original restaurado com sucesso.\n{restartResult.Message}");
                 }
                 else
@@ -1034,7 +1093,7 @@ namespace KitLugia.GUI.Pages
                     TxtNewMac.Text = FormatMacDisplay(result);
                     BtnApplyMac.IsEnabled = true;
                     BtnApplyMacText.Text = "✅ MAC detectado! Aplicar?";
-                    await RefreshAdapterStatus(forceDelay: true);
+                    await RefreshAdapterStatus(forceDelay: true, cancellationToken: _lifetimeCts.Token);
                     mw.ShowSuccess("AUTO-DETECT",
                         $"MAC funcional encontrado: {FormatMacDisplay(result)}\n\n" +
                         $"O MAC já foi aplicado no registro e está ativo no adaptador.");

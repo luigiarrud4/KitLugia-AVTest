@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -12,6 +12,7 @@ namespace KitLugia.GUI.Pages
     {
         private bool _isBusy;
         private CancellationTokenSource? _cts;
+        private bool _cleanedUp;
 
         public ShrinkPage()
         {
@@ -24,8 +25,9 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
             _cts?.Cancel();
-            _cts?.Dispose();
             _cts = null;
             this.Loaded -= ShrinkPage_Loaded;
             this.Unloaded -= ShrinkPage_Unloaded;
@@ -36,6 +38,7 @@ namespace KitLugia.GUI.Pages
 
         private async void ShrinkPage_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_cleanedUp) return;
             await CheckRefindStatusAsync();
         }
 
@@ -61,10 +64,12 @@ namespace KitLugia.GUI.Pages
                     if (esp != null) await RefindManager.DismountEspAsync(esp);
                 }
 
+                if (_cleanedUp || !IsLoaded) return;
+
                 if (installed)
                 {
                     BdrStatus.BorderBrush = (System.Windows.Media.Brush)
-                        new System.Windows.Media.BrushConverter().ConvertFromString("#4CAF50");
+                        new System.Windows.Media.BrushConverter().ConvertFromString("#4CAF50")!;
                     TxtStatusIcon.Text = "\u2705";
                     TxtStatusTitle.Text = "rEFInd instalado";
                     TxtStatusDetail.Text = "rEFInd esta ativo no ESP. Use Desinstalar para remove-lo.";
@@ -72,7 +77,7 @@ namespace KitLugia.GUI.Pages
                 else
                 {
                     BdrStatus.BorderBrush = (System.Windows.Media.Brush)
-                        new System.Windows.Media.BrushConverter().ConvertFromString("#FF9800");
+                        new System.Windows.Media.BrushConverter().ConvertFromString("#FF9800")!;
                     TxtStatusIcon.Text = "\u26A0\uFE0F";
                     TxtStatusTitle.Text = "rEFInd nao detectado";
                     TxtStatusDetail.Text = "Nenhuma instalacao do rEFInd encontrada no ESP.";
@@ -80,7 +85,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
-                AppendLog($"ERRO ao verificar status: {ex.Message}");
+                if (!_cleanedUp && IsLoaded) AppendLog($"ERRO ao verificar status: {ex.Message}");
             }
         }
 
@@ -88,7 +93,7 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnInstallRefind_Click(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _cleanedUp) return;
             _isBusy = true;
 
             try
@@ -98,6 +103,7 @@ namespace KitLugia.GUI.Pages
                 AppendLog("=== INSTALAR rEFInd ===");
 
                 var (ok, msg) = await RefindManager.InstallRefindOnlyAsync();
+                if (_cleanedUp || !IsLoaded) return;
 
                 if (ok)
                 {
@@ -105,7 +111,7 @@ namespace KitLugia.GUI.Pages
                     TxtStatusTitle.Text = "rEFInd instalado";
                     TxtStatusDetail.Text = "rEFInd esta ativo no ESP.";
                     BdrStatus.BorderBrush = (System.Windows.Media.Brush)
-                        new System.Windows.Media.BrushConverter().ConvertFromString("#4CAF50");
+                        new System.Windows.Media.BrushConverter().ConvertFromString("#4CAF50")!;
                     TxtStatusIcon.Text = "\u2705";
                 }
                 else
@@ -118,6 +124,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
+                if (_cleanedUp || !IsLoaded) return;
                 AppendLog($"ERRO: {ex.Message}");
                 MessageBox.Show($"Erro ao instalar rEFInd: {ex.Message}", "Erro",
                     MessageBoxButton.OK, MessageBoxImage.Error);
@@ -125,14 +132,13 @@ namespace KitLugia.GUI.Pages
             finally
             {
                 _isBusy = false;
-                _cts?.Dispose(); _cts = null;
-                HideProgress();
+                if (!_cleanedUp && IsLoaded) HideProgress();
             }
         }
 
         private async void BtnRemoveRefind_Click(object sender, RoutedEventArgs e)
         {
-            if (_isBusy) return;
+            if (_isBusy || _cleanedUp) return;
             _isBusy = true;
 
             try
@@ -155,6 +161,7 @@ namespace KitLugia.GUI.Pages
                 AppendLog("=== DESINSTALAR rEFInd ===");
 
                 var (ok, msg) = await EmergencyBcdBootManager.CleanupAsync(false);
+                if (_cleanedUp || !IsLoaded) return;
 
                 if (ok)
                 {
@@ -162,7 +169,7 @@ namespace KitLugia.GUI.Pages
                     TxtStatusTitle.Text = "Windows Boot Manager restaurado";
                     TxtStatusDetail.Text = "rEFInd removido do ESP.";
                     BdrStatus.BorderBrush = (System.Windows.Media.Brush)
-                        new System.Windows.Media.BrushConverter().ConvertFromString("#FF9800");
+                        new System.Windows.Media.BrushConverter().ConvertFromString("#FF9800")!;
                     TxtStatusIcon.Text = "\u26A0\uFE0F";
                 }
                 else
@@ -175,6 +182,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
+                if (_cleanedUp || !IsLoaded) return;
                 AppendLog($"ERRO: {ex.Message}");
                 MessageBox.Show($"Erro ao remover rEFInd: {ex.Message}", "Erro",
                     MessageBoxButton.OK, MessageBoxImage.Error);
@@ -182,8 +190,7 @@ namespace KitLugia.GUI.Pages
             finally
             {
                 _isBusy = false;
-                _cts?.Dispose(); _cts = null;
-                HideProgress();
+                if (!_cleanedUp && IsLoaded) HideProgress();
             }
         }
 
@@ -241,14 +248,16 @@ namespace KitLugia.GUI.Pages
 
         private void AppendLog(string line)
         {
-            Dispatcher.Invoke(() =>
+            if (_cleanedUp) return;
+            Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_cleanedUp || !IsLoaded) return;
                 string ts = DateTime.Now.ToString("HH:mm:ss");
                 TxtLog.AppendText($"[{ts}] {line}\n");
                 if (LogScroll != null)
                     LogScroll.ScrollToEnd();
                 Core.Logger.Log($"[REFIND] {line}");
-            });
+            }));
         }
 
         #endregion

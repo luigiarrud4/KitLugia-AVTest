@@ -18,10 +18,13 @@ namespace KitLugia.GUI.Pages
     public partial class WinpeToolsPage : Page
     {
         private List<DiskInfoEx> _disks = new();
-        private PartitionInfoEx _selectedPartition;
+        private PartitionInfoEx? _selectedPartition;
         private bool _isLoading;
-        private string _customIsoBootWimPath;
+        private string? _customIsoBootWimPath;
         private int _lastProgressPct;
+        private bool _cleanedUp;
+        private bool _logHandlersAttached;
+        private bool _operationInProgress;
 
         // Cores para logs
         private static readonly SolidColorBrush _infoBrush = new(System.Windows.Media.Color.FromRgb(0x88, 0x88, 0x88));
@@ -79,6 +82,8 @@ namespace KitLugia.GUI.Pages
 
         private async void OnLoaded(object s, RoutedEventArgs e)
         {
+            if (_cleanedUp || _logHandlersAttached) return;
+            _logHandlersAttached = true;
             WinbootManager.OnLogUpdate += QueueLogUpdate;
             WinbootManager.OnLogReplace += HandleLogReplace;
             _logTimer.Start();
@@ -96,8 +101,10 @@ namespace KitLugia.GUI.Pages
 
         private void HandleLogReplace(string logLine)
         {
-            Dispatcher.Invoke(() =>
+            if (_cleanedUp) return;
+            Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_cleanedUp || !IsLoaded) return;
                 var inlines = TxtOpDesc.Inlines;
                 // Remove o último par LineBreak+Run dinamicamente
                 if (inlines.Count >= 2)
@@ -119,7 +126,7 @@ namespace KitLugia.GUI.Pages
                 inlines.Add(new LineBreak());
                 inlines.Add(new Run(logLine) { Foreground = color });
                 AtualizarStatus(logLine);
-            }, DispatcherPriority.Background);
+            }), DispatcherPriority.Background);
         }
 
         private void AtualizarStatus(string logLine)
@@ -198,20 +205,21 @@ namespace KitLugia.GUI.Pages
 
         private async Task RefreshDisksAsync()
         {
-            if (_isLoading) return;
+            if (_isLoading || _cleanedUp) return;
             _isLoading = true;
 
             try
             {
                 TxtStatusBar.Text = "Carregando discos...";
                 var result = await Task.Run(() => PartitionManager.GetAllDisks());
+                if (_cleanedUp || !IsLoaded) return;
                 _disks = result ?? new();
                 PopulatePartitionList();
                 TxtStatusBar.Text = $"{_disks.Count} disco(s) carregados.";
             }
             catch (Exception ex)
             {
-                TxtStatusBar.Text = $"Erro: {ex.Message}";
+                if (!_cleanedUp && IsLoaded) TxtStatusBar.Text = $"Erro: {ex.Message}";
             }
             finally
             {
@@ -274,22 +282,24 @@ namespace KitLugia.GUI.Pages
 
         private async Task CheckWinpeStatusAsync()
         {
+            if (_cleanedUp) return;
             try
             {
                 bool found = await Task.Run(() => WinbootManager.IsWinpeReady());
+                if (_cleanedUp || !IsLoaded) return;
 
                 if (found)
                 {
-                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#223322");
+                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#223322")!;
                     TxtWinpeStatus.Text = "WinPE pronto";
-                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#88FF88");
+                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#88FF88")!;
                     BtnRemoveWinpe.Visibility = Visibility.Visible;
                 }
                 else
                 {
-                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#222233");
+                    BdrWinpeStatus.Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#222233")!;
                     TxtWinpeStatus.Text = "WinPE nao preparado";
-                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#8888FF");
+                    TxtWinpeStatus.Foreground = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#8888FF")!;
                     BtnRemoveWinpe.Visibility = Visibility.Collapsed;
                 }
 
@@ -309,13 +319,13 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnPrepareWinpe_Click(object sender, RoutedEventArgs e)
         {
-            ShowBusy("PREPARANDO WINPE",
+            if (!ShowBusy("PREPARANDO WINPE",
                 "Baixando e configurando WinPE no disco local...\n\n" +
                 "1. Baixar WinPE base (se necessario)\n" +
                 "2. Customizar com script de shrink\n" +
                 "3. Configurar entrada de boot RAMDISK\n\n" +
                 "O PC NAO sera reiniciado agora.\n" +
-                "Nenhuma particao extra sera criada.");
+                "Nenhuma particao extra sera criada.")) return;
 
             try
             {
@@ -345,7 +355,7 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnTestShell_Click(object sender, RoutedEventArgs e)
         {
-            ShowBusy("AGENDANDO TESTE DO SHELL (EXPLORER++)",
+            if (!ShowBusy("AGENDANDO TESTE DO SHELL (EXPLORER++)",
                 "Injetando Explorer++.exe (file manager) no WinPE...\n\n" +
                 "1. Resolver Explorer++.exe (raiz do kit ou KitLugia.WinPE\\Explorer++)\n" +
                 "2. Injetar no WIM via wimlib\n" +
@@ -353,7 +363,7 @@ namespace KitLugia.GUI.Pages
                 "4. Bootsequence one-time via BCD ramdisk\n\n" +
                 "O PC sera reiniciado em 10 segundos.\n" +
                 "O WinPE bootara com Explorer++ como file manager (sem kit interno).\n\n" +
-                "Se o WinPE nao estiver preparado, sera preparado automaticamente agora.");
+                "Se o WinPE nao estiver preparado, sera preparado automaticamente agora.")) return;
 
             try
             {
@@ -403,7 +413,7 @@ namespace KitLugia.GUI.Pages
                     "Leva ~8-10 min e precisa de ~6 GB livres extras em C: durante a conversao.\n\n" +
                     "Nao otimizar = fonte em RAM exige ~11 GB de RAM.");
 
-            ShowBusy("AGENDANDO BOOT DIRETO NO INSTALADOR",
+            if (!ShowBusy("AGENDANDO BOOT DIRETO NO INSTALADOR",
                 $"ISO: {System.IO.Path.GetFileName(isoPath)}\n\n" +
                 "1. Montar a ISO (estilo Titus, sem extrair com 7z)\n" +
                 "2. Copiar Sources para C:\\KL_WINPE\\InstallISO (robocopy)\n" +
@@ -421,7 +431,7 @@ namespace KitLugia.GUI.Pages
                       "FONTE EM RAM: se o PC tiver RAM suficiente (>= 11 GB livres), o install.wim\n" +
                       "e copiado para o RAMDISK X: do WinPE - ai a particao de origem pode ser\n" +
                       "EXCLUIDA na tela do Setup (instalacao limpa). Sem RAM, o fallback usa a fonte\n" +
-                      "do disco e a particao com C:\\KL_WINPE deve permanecer intacta (0x80300001)."));
+                      "do disco e a particao com C:\\KL_WINPE deve permanecer intacta (0x80300001)."))) return;
 
             try
             {
@@ -468,7 +478,7 @@ namespace KitLugia.GUI.Pages
 
             if (result != System.Windows.MessageBoxResult.Yes) return;
 
-            ShowBusy("REMOVENDO WINPE", "Limpando artefatos do WinPE...");
+            if (!ShowBusy("REMOVENDO WINPE", "Limpando artefatos do WinPE...")) return;
             try
             {
                 bool ok = await Task.Run(() => WinbootManager.RemoveWinpeAsync());
@@ -498,7 +508,7 @@ namespace KitLugia.GUI.Pages
 
             if (result != System.Windows.MessageBoxResult.Yes) return;
 
-            ShowBusy("LIMPANDO BCD", "Removendo entradas do Boot Manager...");
+            if (!ShowBusy("LIMPANDO BCD", "Removendo entradas do Boot Manager...")) return;
             try
             {
                 var (ok, msg) = await Task.Run(() => WinbootManager.CleanupAllBcdEntriesAsync());
@@ -553,13 +563,13 @@ namespace KitLugia.GUI.Pages
             OverlayShrink.Visibility = Visibility.Collapsed;
 
             const string osName = "WINPE";
-            ShowBusy($"AGENDANDO SHRINK VIA {osName}",
+            if (!ShowBusy($"AGENDANDO SHRINK VIA {osName}",
                 $"Escrevendo configuracao e agendando reboot...\n\n" +
                 $"Alvo: {drive.Replace(":", "").Trim()}: | Reduzir: {shrinkMb} MB\n" +
                 $"OS: {osName}\n\n" +
                 $"Se o WinPE nao estiver preparado, sera preparado automaticamente agora.\n" +
                 $"O PC sera reiniciado em 10 segundos.\n" +
-                $"O {osName} executara o shrink automaticamente.");
+                $"O {osName} executara o shrink automaticamente.")) return;
 
             try
             {
@@ -594,7 +604,7 @@ namespace KitLugia.GUI.Pages
 
         #region Logs
 
-        private void TxtCopyOpLog_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        private async void TxtCopyOpLog_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
         {
             try
             {
@@ -611,7 +621,11 @@ namespace KitLugia.GUI.Pages
                 {
                     System.Windows.Clipboard.SetText(text);
                     TxtCopyOpLog.Text = "✅ Copiado!";
-                    _ = Task.Run(async () => { await Task.Delay(2000); Dispatcher.Invoke(() => TxtCopyOpLog.Text = "📋 Copiar log"); });
+                    // Aguarda sem bloquear a UI e sem manter um worker/Dispatcher.Invoke
+                    // vivo depois que a página sai da árvore visual.
+                    await Task.Delay(2000);
+                    if (!_cleanedUp && IsLoaded)
+                        TxtCopyOpLog.Text = "📋 Copiar log";
                 }
             }
             catch { }
@@ -700,9 +714,10 @@ namespace KitLugia.GUI.Pages
 
         #region Busy Overlay (com barra de progresso real)
 
-        private void ShowBusy(string title, string description)
+        private bool ShowBusy(string title, string description)
         {
-            _cts?.Cancel();
+            if (_cleanedUp || _operationInProgress) return false;
+            _operationInProgress = true;
             _cts = new CancellationTokenSource();
             OverlayBusy.Visibility = Visibility.Visible;
             TxtOpTitle.Text = title;
@@ -723,21 +738,34 @@ namespace KitLugia.GUI.Pages
             {
                 mw.IsNavigationLocked = true;
             }
+            return true;
         }
 
         private void UpdateStatus(string status)
         {
-            Dispatcher.Invoke(() =>
+            if (_cleanedUp) return;
+            Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_cleanedUp || !IsLoaded) return;
                 AppendColoredLog(status);
                 if (status.Length < 120)
                     TxtProgressStatus.Text = status;
                 ScrollOverlayToBottom();
-            }, DispatcherPriority.Background);
+            }), DispatcherPriority.Background);
         }
 
         private void ShowBusyResult(string result)
         {
+            var completedCts = _cts;
+            _cts = null;
+            completedCts?.Dispose();
+            _operationInProgress = false;
+            if (_cleanedUp || !IsLoaded)
+            {
+                if (System.Windows.Application.Current.MainWindow is MainWindow closedWindow)
+                    closedWindow.IsNavigationLocked = false;
+                return;
+            }
             UpdateProgressBar(100, "Concluído");
             TxtProgressStatus.Text = result;
             TxtOpDesc.Inlines.Add(new LineBreak());
@@ -897,22 +925,40 @@ namespace KitLugia.GUI.Pages
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            var proc = Process.Start(psi);
+            using var proc = Process.Start(psi);
             if (proc == null) return (-1, "");
-            var output = await proc.StandardOutput.ReadToEndAsync();
-            var error = await proc.StandardError.ReadToEndAsync();
+            // Drenar stdout/stderr em paralelo. O timeout precisa acompanhar o
+            // processo desde o início; aguardar ReadToEnd antes de WaitForExit
+            // tornava o timeout ineficaz quando o comando travava ou enchia um pipe.
+            Task<string> outputTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> errorTask = proc.StandardError.ReadToEndAsync();
             if (timeoutMs > 0)
             {
-                if (!proc.WaitForExit(timeoutMs))
+                using var timeoutCts = new CancellationTokenSource(timeoutMs);
+                try
                 {
-                    try { proc.Kill(entireProcessTree: true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                    return (-1, "TIMEOUT");
+                    await proc.WaitForExitAsync(timeoutCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (!proc.HasExited)
+                    {
+                        try { proc.Kill(entireProcessTree: true); }
+                        catch (Exception ex) { Logger.Log($"Falha ao encerrar processo após timeout: {ex.Message}"); }
+                        try { await proc.WaitForExitAsync(); }
+                        catch (Exception ex) { Logger.Log($"Falha aguardando processo após timeout: {ex.Message}"); }
+                        try { await Task.WhenAll(outputTask, errorTask); }
+                        catch (Exception ex) { Logger.Log($"Falha drenando saída após timeout: {ex.Message}"); }
+                        return (-1, "TIMEOUT");
+                    }
                 }
             }
             else
             {
-                proc.WaitForExit();
+                await proc.WaitForExitAsync();
             }
+            var output = await outputTask;
+            var error = await errorTask;
             return (proc.ExitCode, output + error);
         }
 
@@ -928,10 +974,10 @@ namespace KitLugia.GUI.Pages
                 return;
             }
 
-            ShowBusy("PREPARANDO CUSTOM WINPE",
+            if (!ShowBusy("PREPARANDO CUSTOM WINPE",
                 "Copiando boot.wim e configurando entrada BCD...\n\n" +
                 "O bootsequence sera configurado para o proximo reboot.\n" +
-                "O shrink NAO sera incluido - apenas teste do WinPE.");
+                "O shrink NAO sera incluido - apenas teste do WinPE.")) return;
 
             try
             {
@@ -969,13 +1015,14 @@ namespace KitLugia.GUI.Pages
 
             if (result != System.Windows.MessageBoxResult.Yes) return;
 
-            ShowBusy("REMOVENDO CUSTOM WINPE", "Limpando artefatos...");
+            if (!ShowBusy("REMOVENDO CUSTOM WINPE", "Limpando artefatos...")) return;
             try
             {
                 bool ok = await Task.Run(() => WinbootManager.RemoveCustomWinpe());
                 ShowBusyResult(ok
                     ? "Custom WinPE removido com sucesso.\nEntrada BCD removida, arquivos deletados."
                     : "Nenhuma entrada BCD custom encontrada para remover.");
+                if (_cleanedUp || !IsLoaded) return;
                 _customIsoBootWimPath = null;
                 TxtCustomIsoPath.Text = "Nenhum ISO carregado";
                 BtnPrepareCustomWinpe.IsEnabled = false;
@@ -989,13 +1036,17 @@ namespace KitLugia.GUI.Pages
         #endregion
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
             _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = null;
             _logTimer?.Stop();
-            _logTimer = null;
-            try { WinbootManager.OnLogUpdate -= QueueLogUpdate; } catch { }
-            try { WinbootManager.OnLogReplace -= HandleLogReplace; } catch { }
+            _logTimer = null!;
+            if (_logHandlersAttached)
+            {
+                WinbootManager.OnLogUpdate -= QueueLogUpdate;
+                WinbootManager.OnLogReplace -= HandleLogReplace;
+                _logHandlersAttached = false;
+            }
             Loaded -= OnLoaded;
             this.Unloaded -= WinpeToolsPage_Unloaded;
             this.DataContext = null;
@@ -1011,14 +1062,14 @@ namespace KitLugia.GUI.Pages
 
     public class PartitionListItem
     {
-        public string DiskLabel { get; set; }
-        public string DriveLetter { get; set; }
-        public string Label { get; set; }
-        public string FileSystem { get; set; }
-        public string SizeString { get; set; }
-        public string FreeSpaceString { get; set; }
+        public string DiskLabel { get; set; } = string.Empty;
+        public string DriveLetter { get; set; } = string.Empty;
+        public string Label { get; set; } = string.Empty;
+        public string FileSystem { get; set; } = string.Empty;
+        public string SizeString { get; set; } = string.Empty;
+        public string FreeSpaceString { get; set; } = string.Empty;
         public bool IsUnallocated { get; set; }
-        public object Tag { get; set; }
+        public object? Tag { get; set; }
 
     }
 }

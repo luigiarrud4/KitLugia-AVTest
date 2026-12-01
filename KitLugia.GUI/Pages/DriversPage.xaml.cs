@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -29,6 +30,7 @@ namespace KitLugia.GUI.Pages
         private bool _isDriverOperation;
         private int _initialTabIndex;
         private bool _loadedOnce;
+        private bool _isCleanedUp;
 
         public DriversPage(int tabIndex = 0)
         {
@@ -57,9 +59,12 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
-
+            if (_isCleanedUp) return;
+            _isCleanedUp = true;
+            // As duas cargas compartilham esta CTS e podem ainda observar o token.
+            // Cancelamos e soltamos a referência; a CTS será coletada quando os
+            // tokens locais e as operações terminarem (não há handle criado aqui).
             _cts?.Cancel();
-            _cts?.Dispose();
             _cts = null;
 
 
@@ -101,6 +106,9 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadDrivers()
         {
+            if (_isCleanedUp) return;
+            var cts = _cts;
+            var token = cts?.Token ?? CancellationToken.None;
             await Dispatcher.InvokeAsync(() => SetLoading(true, "Analisando Hardware..."));
 
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Carregando Drivers", "Drivers");
@@ -110,8 +118,11 @@ namespace KitLugia.GUI.Pages
                 // Carrega usando o novo método nativo Async
                 _allDrivers = await DriverManager.GetSystemDriversAsync(includeMicrosoft: false);
 
+                if (_isCleanedUp || token.IsCancellationRequested) return;
+
                 await Dispatcher.InvokeAsync(() =>
                 {
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
                     FilterAndRefresh();
                     SetLoading(false);
                 });
@@ -120,7 +131,11 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
-                await Dispatcher.InvokeAsync(() => SetLoading(false));
+                if (!_isCleanedUp && !token.IsCancellationRequested)
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!_isCleanedUp) SetLoading(false);
+                    });
                 Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, ex.Message);
             }
         }
@@ -331,25 +346,34 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadKernelDrivers()
         {
+            if (_isCleanedUp) return;
+            var cts = _cts;
+            var token = cts?.Token ?? CancellationToken.None;
             try
             {
                 await Dispatcher.InvokeAsync(() => SetLoading(true, "Analisando drivers de inicialização..."));
-                var token = _cts?.Token ?? CancellationToken.None;
                 var drivers = await Task.Run(() => KernelDriverManager.GetKernelDrivers(includeDisabled: false), token);
+                if (_isCleanedUp || token.IsCancellationRequested) return;
                 _allKernelDrivers = drivers;
 
                 await Dispatcher.InvokeAsync(() =>
                 {
+                    if (_isCleanedUp || token.IsCancellationRequested) return;
                     ApplyKernelFilter();
                     UpdateKernelSummary();
                     SetLoading(false);
                 });
             }
-            catch (OperationCanceledException) { await Dispatcher.InvokeAsync(() => SetLoading(false)); }
+            catch (OperationCanceledException)
+            {
+                if (!_isCleanedUp)
+                    await Dispatcher.InvokeAsync(() => { if (!_isCleanedUp) SetLoading(false); });
+            }
             catch (Exception ex)
             {
                 Logger.LogError("LoadKernelDrivers", ex.Message);
-                await Dispatcher.InvokeAsync(() => SetLoading(false));
+                if (!_isCleanedUp)
+                    await Dispatcher.InvokeAsync(() => { if (!_isCleanedUp) SetLoading(false); });
             }
         }
 
@@ -470,8 +494,9 @@ namespace KitLugia.GUI.Pages
                 // Chama o método que restauramos no DiagnosticsManager
                 var status = Toolbox.GetDriverVerifierStatus();
 
-                Dispatcher.Invoke(() =>
+                Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    if (!IsLoaded || _cts?.IsCancellationRequested == true) return;
                     TxtVerifierStatus.Text = status.StatusMessage;
 
                     if (status.IsActive)
@@ -484,7 +509,7 @@ namespace KitLugia.GUI.Pages
                         // Cinza (Inativo = Normal)
                         TxtVerifierStatus.Foreground = new SolidColorBrush(Color.FromRgb(150, 150, 150));
                     }
-                });
+                }));
             });
         }
 

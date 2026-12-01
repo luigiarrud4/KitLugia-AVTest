@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace KitLugia.Core
@@ -104,13 +105,15 @@ namespace KitLugia.Core
         /// atualiza o próprio estado ao vivo (Testing -> Done/Failed) — estilo DNS Jumper.
         /// A lista só é reordenada no fim (a UI decide quando ordenar).
         /// </summary>
-        public static async Task<List<DnsProvider>> BenchmarkAsync(List<DnsProvider> providers)
+        public static async Task<List<DnsProvider>> BenchmarkAsync(List<DnsProvider> providers, CancellationToken cancellationToken = default)
         {
             var tasks = providers.Select(async provider =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 provider.TestState = DnsTestState.Testing;
 
-                var primary = await MeasureBestOf3Async(provider.Primary);
+                var primary = await MeasureBestOf3Async(provider.Primary, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (primary.Latency >= 0)
                 {
@@ -119,7 +122,7 @@ namespace KitLugia.Core
                 }
                 else
                 {
-                    var secondary = await MeasureBestOf3Async(provider.Secondary);
+                    var secondary = await MeasureBestOf3Async(provider.Secondary, cancellationToken);
                     provider.LatencyMs = secondary.Latency;
                     provider.MeasuredVia = secondary.Via;
                 }
@@ -127,9 +130,10 @@ namespace KitLugia.Core
                 // RESOLUÇÃO REAL (o que o DNS Jumper NÃO faz no teste de lista):
                 // query DNS UDP tipo A na porta 53 do servidor. Mede o tempo total
                 // de processamento do resolver (não só a rede, como o ping ICMP).
-                var resolve = await DnsQueryMsAsync(provider.Primary) is double rp && rp >= 0
+                var resolve = await DnsQueryMsAsync(provider.Primary, cancellationToken) is double rp && rp >= 0
                     ? rp
-                    : await DnsQueryMsAsync(provider.Secondary);
+                    : await DnsQueryMsAsync(provider.Secondary, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 provider.ResolveMs = resolve;
 
                 provider.TestState = (provider.LatencyMs >= 0 || resolve >= 0) ? DnsTestState.Done : DnsTestState.Failed;
@@ -162,8 +166,9 @@ namespace KitLugia.Core
         /// Melhor de 3 tentativas. Tentativas 1 e 2: ICMP. Tentativa 3 (só se ambas falharem):
         /// TCP connect na porta 443 — vários servidores públicos dropam ICMP mas respondem TCP.
         /// </summary>
-        private static async Task<(double Latency, string Via)> MeasureBestOf3Async(string ip)
+        private static async Task<(double Latency, string Via)> MeasureBestOf3Async(string ip, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(ip) || !System.Net.IPAddress.TryParse(ip, out _))
                 return (-1, "ICMP");
 
@@ -171,7 +176,8 @@ namespace KitLugia.Core
 
             for (int i = 0; i < 2; i++)
             {
-                var ms = await PingDnsAsync(ip);
+                cancellationToken.ThrowIfCancellationRequested();
+                var ms = await PingDnsAsync(ip, cancellationToken);
                 if (ms >= 0 && (best < 0 || ms < best)) best = ms;
                 if (best >= 0 && best <= 5) break; // rota já excelente, sem desperdiçar tentativas
             }
@@ -179,7 +185,7 @@ namespace KitLugia.Core
             if (best >= 0) return (best, "ICMP");
 
             // Fallback TCP 443 (endpoints DoH/quic respondem TCP mesmo sem ICMP)
-            var tcp = await TcpConnectMsAsync(ip, 443, 1500);
+            var tcp = await TcpConnectMsAsync(ip, 443, 1500, cancellationToken);
             return (tcp, tcp >= 0 ? "TCP:443" : "ICMP");
         }
 
@@ -212,8 +218,12 @@ namespace KitLugia.Core
             catch { return -1; } // timeout (SocketException) ou recusa
         }
 
-        private static async Task<double> DnsQueryMsAsync(string ip, int timeoutMs = 1500)
-            => await Task.Run(() => DnsQueryMsSync(ip, timeoutMs));
+        private static Task<double> DnsQueryMsAsync(string ip, CancellationToken cancellationToken, int timeoutMs = 1500)
+            => Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return DnsQueryMsSync(ip, timeoutMs);
+            }, cancellationToken);
 
         // Random.Shared: thread-safe (instancia propria de Random NAO e, e BuildDnsQuery roda em paralelo)
         private static readonly System.Random _queryIdRng = System.Random.Shared;
@@ -241,30 +251,50 @@ namespace KitLugia.Core
             return ms.ToArray();
         }
 
-        public static async Task<double> PingDnsAsync(string ip)
+        public static async Task<double> PingDnsAsync(string ip, CancellationToken cancellationToken = default)
         {
             try
             {
                 using var client = new System.Net.NetworkInformation.Ping();
+                using var registration = cancellationToken.Register(client.SendAsyncCancel);
                 var reply = await client.SendPingAsync(IPAddress.Parse(ip), 2000);
+                cancellationToken.ThrowIfCancellationRequested();
                 return reply.Status == System.Net.NetworkInformation.IPStatus.Success ? reply.RoundtripTime : -1;
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return -1; }
         }
 
-        private static async Task<double> TcpConnectMsAsync(string ip, int port, int timeoutMs)
+        private static async Task<double> TcpConnectMsAsync(string ip, int port, int timeoutMs, CancellationToken cancellationToken)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 using var client = new System.Net.Sockets.TcpClient();
-                var connectTask = client.ConnectAsync(IPAddress.Parse(ip), port);
-                var completed = await Task.WhenAny(connectTask, Task.Delay(timeoutMs));
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(timeoutMs);
+                try
+                {
+                    // Cancelar ConnectAsync diretamente evita deixar uma tarefa de conexão
+                    // pendente quando o timeout vence (o padrão antigo usava WhenAny e
+                    // abandonava connectTask sem observar sua conclusão).
+                    await client.ConnectAsync(IPAddress.Parse(ip), port, timeoutCts.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return -1; // timeout local do provedor, não cancelamento da página
+                }
+                cancellationToken.ThrowIfCancellationRequested();
                 sw.Stop();
-                if (completed == connectTask && client.Connected)
+                if (client.Connected)
                     return sw.Elapsed.TotalMilliseconds;
                 return -1;
             }
+            catch (OperationCanceledException) { throw; }
             catch { return -1; }
         }
     }

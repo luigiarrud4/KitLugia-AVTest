@@ -215,7 +215,9 @@ public static class ContextMenuManager
             var full = Environment.ExpandEnvironmentVariables(clean);
             if (!File.Exists(full)) return IsSystemPath(dllPath);
 
-            var info = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(full);
+#pragma warning disable SYSLIB0057 // CreateFromSignedFile: sem substituto direto para extrair o certificado de um PE assinado
+            using var info = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromSignedFile(full);
+#pragma warning restore SYSLIB0057
             var subject = info.Subject ?? "";
             // Certificado autenticado pela Microsoft (qualquer unidade: Redmond WA / IE / etc.)
             if (subject.Contains("Microsoft", StringComparison.OrdinalIgnoreCase))

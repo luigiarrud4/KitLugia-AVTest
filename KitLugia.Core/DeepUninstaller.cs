@@ -120,6 +120,11 @@ namespace KitLugia.Core
                         {
                             if (proc.Id == selfPid || proc.HasExited || !killedIds.Add(proc.Id)) continue;
                             if (ProtectedProcessNames.Contains(proc.ProcessName)) continue;
+                            if (!IsProcessInsideInstallLocation(proc, installLocation))
+                            {
+                                Logger.Log($"[UNINSTALL] Processo '{proc.ProcessName}' (PID {proc.Id}) preservado: caminho do executável não pertence à instalação informada.");
+                                continue;
+                            }
                             KillProcessGracefully(proc);
                         }
                         catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -143,6 +148,28 @@ namespace KitLugia.Core
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+        }
+
+        private static bool IsProcessInsideInstallLocation(Process process, string installLocation)
+        {
+            // Process name alone is not proof of ownership: unrelated products can
+            // share generic names (update, helper, launcher). If the executable path
+            // cannot be verified, preserve the process rather than killing by guess.
+            if (string.IsNullOrWhiteSpace(installLocation)) return false;
+            try
+            {
+                string expected = Path.GetFullPath(installLocation.Trim().Trim('"')).TrimEnd('\\', '/');
+                string? executable = process.MainModule?.FileName;
+                if (string.IsNullOrWhiteSpace(executable)) return false;
+                string actual = Path.GetFullPath(executable).TrimEnd('\\', '/');
+                if (File.Exists(expected))
+                    return actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
+                return actual.Equals(expected, StringComparison.OrdinalIgnoreCase) ||
+                       actual.StartsWith(expected + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                       (Path.AltDirectorySeparatorChar != Path.DirectorySeparatorChar &&
+                        actual.StartsWith(expected + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+            }
+            catch { return false; }
         }
 
         public static async Task<UninstallResult> DeepUninstallProgram(string displayName, string uninstallString, string installLocation, string publisher, string displayIcon, bool createRestorePoint = true, IProgress<string>? progress = null, bool captureBaseline = true, string quietUninstallString = "")
@@ -641,9 +668,9 @@ namespace KitLugia.Core
         {
             if (string.IsNullOrEmpty(path)) return CleanupSafety.Uncertain;
 
-            // Inside install location ? Safe
-            if (!string.IsNullOrEmpty(installLocation) &&
-                path.StartsWith(installLocation, StringComparison.OrdinalIgnoreCase))
+            // Path prefixes must respect directory boundaries: C:\\Apps\\FooBar
+            // is not inside C:\\Apps\\Foo. Normalize both sides before classifying.
+            if (!string.IsNullOrEmpty(installLocation) && IsSameOrChildPath(path, installLocation))
                 return CleanupSafety.Safe;
 
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -651,8 +678,7 @@ namespace KitLugia.Core
             string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
 
             // Local AppData with exact name match ? Safe
-            if (!string.IsNullOrEmpty(localAppData) &&
-                path.StartsWith(localAppData, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(localAppData) && IsSameOrChildPath(path, localAppData))
             {
                 string relative = path[localAppData.Length..].TrimStart('\\');
                 if (relative.StartsWith(displayName, StringComparison.OrdinalIgnoreCase) ||
@@ -662,8 +688,7 @@ namespace KitLugia.Core
             }
 
             // Roaming AppData with exact name match ? Safe / otherwise Moderate
-            if (!string.IsNullOrEmpty(roamingAppData) &&
-                path.StartsWith(roamingAppData, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(roamingAppData) && IsSameOrChildPath(path, roamingAppData))
             {
                 string relative = path[roamingAppData.Length..].TrimStart('\\');
                 if (relative.StartsWith(displayName, StringComparison.OrdinalIgnoreCase) ||
@@ -673,8 +698,7 @@ namespace KitLugia.Core
             }
 
             // ProgramData ? Uncertain (shared data)
-            if (!string.IsNullOrEmpty(programData) &&
-                path.StartsWith(programData, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(programData) && IsSameOrChildPath(path, programData))
                 return CleanupSafety.Uncertain;
 
             // Path contains display name ? Moderate
@@ -683,6 +707,20 @@ namespace KitLugia.Core
 
             // Unknown ? Uncertain
             return CleanupSafety.Uncertain;
+        }
+
+        private static bool IsSameOrChildPath(string candidate, string root)
+        {
+            try
+            {
+                string fullCandidate = Path.GetFullPath(candidate.Trim().Trim('"')).TrimEnd('\\', '/');
+                string fullRoot = Path.GetFullPath(root.Trim().Trim('"')).TrimEnd('\\', '/');
+                return fullCandidate.Equals(fullRoot, StringComparison.OrdinalIgnoreCase) ||
+                       fullCandidate.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                       (Path.AltDirectorySeparatorChar != Path.DirectorySeparatorChar &&
+                        fullCandidate.StartsWith(fullRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+            }
+            catch { return false; }
         }
 
         public static CleanupSafety ClassifyRegistrySafety(string displayName, string installLocation, string path)
@@ -3257,9 +3295,23 @@ namespace KitLugia.Core
 
             foreach (var file in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
             {
+                if (ct.IsCancellationRequested)
+                {
+                    progress?.Report("Limpeza cancelada pelo usuário; os itens restantes foram preservados.");
+                    break;
+                }
                 progress?.Report($"Limpando arquivos ({++current}/{totalItems})...");
                 try
                 {
+                    if (!File.Exists(file) && !Directory.Exists(file))
+                        continue;
+
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        logEntries.Add($"SKIPPED  {file} [reparse point; alvo externo não será seguido]");
+                        continue;
+                    }
+
                     // Self-check: never delete KitLugia's own files
                     if (IsKitLugiaSelfPath(file))
                         continue;
@@ -3294,7 +3346,6 @@ namespace KitLugia.Core
                     // seguia como se houvesse copia de seguranca.
                     // Backup so e' obrigatorio quando vai para a LIXEIRA: no
                     // modo permanente o usuario ja assumiu a perda.
-                    bool backupOk = true;
                     string? fileBackup = null;
                     if (toBin)
                     {
@@ -3305,7 +3356,6 @@ namespace KitLugia.Core
                         }
                         else
                         {
-                            backupOk = false;
                             result.DeleteErrors.Add($"{file}: backup falhou - nada foi apagado (sem rede de seguranca)");
                             logEntries.Add($"SKIPPED  {file} [backup falhou - remoção cancelada por seguranca]");
                             progress?.Report($"Backup falhou para {Path.GetFileName(file)} - item preservado");
@@ -3400,6 +3450,11 @@ namespace KitLugia.Core
 
             foreach (var reg in registryToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
             {
+                if (ct.IsCancellationRequested)
+                {
+                    progress?.Report("Limpeza cancelada pelo usuário; as entradas restantes foram preservadas.");
+                    break;
+                }
                 progress?.Report($"Limpando registro ({++current}/{totalItems})...");
                 SafeDeleteRegistryEntry(reg, displayName, installLocation, result, logEntries, ct);
             }
@@ -3435,6 +3490,13 @@ namespace KitLugia.Core
         {
             try
             {
+                if (!File.Exists(fullPath) && !Directory.Exists(fullPath)) return null;
+                if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    Logger.Log($"[BACKUP] Reparse point não será seguido: {fullPath}");
+                    return null;
+                }
+
                 if (!Directory.Exists(FileBackupDir))
                     Directory.CreateDirectory(FileBackupDir);
                 string safeName = fullPath
@@ -3453,7 +3515,9 @@ namespace KitLugia.Core
                     // PerformCleanup cancelava a remoção do item inteiro.
                     var backupOpts = new System.IO.EnumerationOptions
                     {
-                        IgnoreInaccessible = true,
+                        // Backup de segurança precisa ser completo: se uma subpasta
+                        // não puder ser lida, abortar e impedir a remoção original.
+                        IgnoreInaccessible = false,
                         RecurseSubdirectories = true,
                         AttributesToSkip = FileAttributes.ReparsePoint
                     };
@@ -3464,7 +3528,7 @@ namespace KitLugia.Core
                         // Substring, não Replace: se o caminho da pasta aparece 2x no caminho
                         // do arquivo (ex.: C:\App\App\...), o Replace estragava o caminho relativo.
                         string rel = srcFile[fullPath.Length..].TrimStart('\\');
-                        string targetFile = dest + rel;
+                        string targetFile = Path.Combine(dest, rel);
                         Directory.CreateDirectory(Path.GetDirectoryName(targetFile)!);
                         File.Copy(srcFile, targetFile, true);
                     }
@@ -4562,6 +4626,11 @@ namespace KitLugia.Core
                         {
                             if (proc.Id == selfPid || proc.HasExited || !killedIds.Add(proc.Id)) continue;
                             if (ProtectedProcessNames.Contains(proc.ProcessName)) continue;
+                            if (!IsProcessInsideInstallLocation(proc, installLocation))
+                            {
+                                Logger.Log($"[UNINSTALL] Processo '{proc.ProcessName}' (PID {proc.Id}) preservado: caminho do executável não pertence à instalação informada.");
+                                continue;
+                            }
                             KillProcessGracefully(proc);
                         }
                         catch { Logger.LogWarning("Unknown", "Exception suppressed"); }

@@ -161,6 +161,9 @@ namespace KitLugia.Core
         [DllImport("rust_native.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern int mft_scan_index_ffi(IntPtr volumeRoot, IntPtr prefixes, IntPtr outBuf,
             int outCapacity, MftProgressCallback? progress);
+        [DllImport("rust_native.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int mft_folder_sizes_ffi(IntPtr volumeRoot, IntPtr prefixes,
+            IntPtr outBuf, int outCount, MftProgressCallback? progress);
         private static int _indexExportOk = 1; // 1 = tenta, 0 = caiu no fallback
 
         public static List<MftVolumeResult>? ScanAllVolumes(string[] locations, Action<string>? status = null)
@@ -211,6 +214,52 @@ namespace KitLugia.Core
         // (ex.: portateis + FolderSizeMft medindo programas) deixavam a UI sem
         // CPU — a animacao parava junto com a tela. Quem chega depois espera.
         private static readonly System.Threading.SemaphoreSlim MftScanGate = new(1, 1);
+
+        /// <summary>
+        /// Agrega tamanhos no Rust sem copiar todas as entradas MFT para arrays
+        /// gerenciados. Retorna false quando a exportacao/scan falha; o caller
+        /// pode entao usar o fallback classico.
+        /// </summary>
+        public static bool TryComputeFolderSizes(string volumeRoot, string[] locations,
+            out long[] sizes)
+        {
+            sizes = Array.Empty<long>();
+            if (string.IsNullOrWhiteSpace(volumeRoot) || locations == null || locations.Length == 0)
+                return false;
+
+            IntPtr rootPtr = IntPtr.Zero, prefixesPtr = IntPtr.Zero, output = IntPtr.Zero;
+            MftScanGate.Wait();
+            try
+            {
+                string prefixes = string.Join(";", locations.Select(l =>
+                    l.Substring(volumeRoot.Length).TrimStart('\\').Replace('\\', '/')));
+                rootPtr = Marshal.StringToCoTaskMemUni(volumeRoot);
+                prefixesPtr = Marshal.StringToCoTaskMemUni(prefixes);
+                output = Marshal.AllocHGlobal(checked(locations.Length * sizeof(long)));
+                int rc = mft_folder_sizes_ffi(rootPtr, prefixesPtr, output, locations.Length, null);
+                if (rc != locations.Length) return false;
+
+                var values = new long[locations.Length];
+                for (int i = 0; i < values.Length; i++)
+                    values[i] = Marshal.ReadInt64(output, i * sizeof(long));
+                sizes = values;
+                return true;
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException
+                or EntryPointNotFoundException or OutOfMemoryException or OverflowException
+                or ArgumentException)
+            {
+                Logger.Log($"[MFT] Agregacao Rust indisponivel em {volumeRoot}: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                if (output != IntPtr.Zero) Marshal.FreeHGlobal(output);
+                if (rootPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(rootPtr);
+                if (prefixesPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(prefixesPtr);
+                MftScanGate.Release();
+            }
+        }
 
         public static MftVolumeResult? TryScanVolume(string volumeRoot, string[] locations, Action<string>? status = null)
         {

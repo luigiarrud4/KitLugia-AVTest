@@ -1771,8 +1771,8 @@ namespace KitLugia.Core
                     {
                         try
                         {
-                            var atual = Registry.GetValue(tweak.KeyPath, tweak.ValueName, null)?.ToString() ?? "";
-                            string tipo = tweak.KeyPath.Contains("SYSTEM", StringComparison.OrdinalIgnoreCase) ? "System" : "User";
+                            var atual = Registry.GetValue(tweak.KeyPath ?? "", tweak.ValueName, null)?.ToString() ?? "";
+                            string tipo = (tweak.KeyPath ?? "").Contains("SYSTEM", StringComparison.OrdinalIgnoreCase) ? "System" : "User";
                             string problemas = PathRepair.DescribeProblems(atual, tipo);
                             if (!string.IsNullOrEmpty(problemas)) pendencia = $" Pendências: {problemas}";
                         }

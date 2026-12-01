@@ -27,22 +27,33 @@ namespace KitLugia.GUI.Pages
         private List<ScannableTweak>? _allTweaks;
         private List<ScannableTweak>? _cachedFilteredTweaks;
         private bool _isLoaded = false;
+        private bool _isCleanedUp;
+        private bool _scanStarted;
 
         public IntegrityPage()
         {
             InitializeComponent();
             UpdateUiState(false);
             this.Unloaded += IntegrityPage_Unloaded;
-            RunScan();
+            this.Loaded += IntegrityPage_Loaded;
+        }
+
+        private void IntegrityPage_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (_isCleanedUp || _scanStarted) return;
+            _scanStarted = true;
+            _ = RunScan();
         }
 
         public void Cleanup()
         {
+            if (_isCleanedUp) return;
+            _isCleanedUp = true;
             _scanCts?.Cancel();
-            _scanCts?.Dispose();
             _scanCts = null;
             _isBusy = false;
             _isLoaded = false;
+            this.Loaded -= IntegrityPage_Loaded;
             this.Unloaded -= IntegrityPage_Unloaded;
 
             if (ItemsList != null)
@@ -63,11 +74,12 @@ namespace KitLugia.GUI.Pages
 
         private async Task RunScan()
         {
-            if (_isBusy) return;
+            if (_isCleanedUp || _isBusy) return;
             _isBusy = true;
 
-            _scanCts = new CancellationTokenSource();
-            var token = _scanCts.Token;
+            var scanCts = new CancellationTokenSource();
+            _scanCts = scanCts;
+            var token = scanCts.Token;
 
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Verificando Integridade do Sistema", "Integrity");
             bool success = true;
@@ -82,7 +94,7 @@ namespace KitLugia.GUI.Pages
                 // Executa scan em background thread
                 var tweaks = await Task.Run(() => Guardian.GetHarmfulTweaksWithStatus(), token);
 
-                if (token.IsCancellationRequested) return;
+                if (_isCleanedUp || token.IsCancellationRequested) return;
 
                 // Armazena todos os tweaks para filtragem
                 _allTweaks = tweaks;
@@ -106,7 +118,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
-                if (Application.Current.MainWindow is MainWindow mw)
+                if (!_isCleanedUp && Application.Current.MainWindow is MainWindow mw)
                     mw.ShowError("ERRO NO SCAN", ex.Message);
 
                 success = false;
@@ -114,10 +126,15 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
+                if (ReferenceEquals(_scanCts, scanCts)) _scanCts = null;
+                scanCts.Dispose();
                 _isBusy = false;
-                ShowLoadingOverlay(false);
                 Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, success, message);
-                UpdateUiState(isLoading: false);
+                if (!_isCleanedUp)
+                {
+                    ShowLoadingOverlay(false);
+                    UpdateUiState(isLoading: false);
+                }
             }
         }
 

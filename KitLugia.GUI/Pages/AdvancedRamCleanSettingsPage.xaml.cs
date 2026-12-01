@@ -39,11 +39,15 @@ namespace KitLugia.GUI.Pages
         private void SliderWarningLevel_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             TxtWarningLevel.Text = $"{(int)e.NewValue}%";
+            if (SliderDangerLevel != null && SliderDangerLevel.Value <= e.NewValue)
+                SliderDangerLevel.Value = Math.Min(SliderDangerLevel.Maximum, e.NewValue + 1);
         }
 
         private void SliderDangerLevel_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             TxtDangerLevel.Text = $"{(int)e.NewValue}%";
+            if (SliderWarningLevel != null && SliderWarningLevel.Value >= e.NewValue)
+                SliderWarningLevel.Value = Math.Max(SliderWarningLevel.Minimum, e.NewValue - 1);
         }
 
 
@@ -84,6 +88,13 @@ namespace KitLugia.GUI.Pages
                 ChkCombineLists.IsEnabled = false;
                 Logger.Log("⚠️ Combine Memory Lists desabilitado - não suportado nesta versão do Windows");
             }
+
+
+            // Nao ha comandos estaveis para limpar isoladamente estas duas listas.
+            ChkRegistryCache.IsChecked = false;
+            ChkRegistryCache.IsEnabled = false;
+            ChkModifiedFileCache.IsChecked = false;
+            ChkModifiedFileCache.IsEnabled = false;
         }
         
         private async Task LoadSettingsAsync()
@@ -131,6 +142,7 @@ namespace KitLugia.GUI.Pages
             TxtAutoReductInterval.Text = $"{data["AutoReductInterval"]}s";
             TxtWarningLevel.Text = $"{data["WarningLevel"]}%";
             TxtDangerLevel.Text = $"{data["DangerLevel"]}%";
+            CheckWindowsVersion();
         }
         
         private async Task SaveSettingsAsync()
@@ -145,8 +157,8 @@ namespace KitLugia.GUI.Pages
             var mfc = ChkModifiedFileCache.IsChecked == true ? 1 : 0;
             var arl = (int)SliderAutoReductLimit.Value;
             var ari = (int)SliderAutoReductInterval.Value;
-            var wl = (int)SliderWarningLevel.Value;
-            var dl = (int)SliderDangerLevel.Value;
+            var wl = Math.Clamp((int)SliderWarningLevel.Value, 50, 85);
+            var dl = Math.Clamp((int)SliderDangerLevel.Value, wl + 1, 95);
 
             await Task.Run(() =>
             {
@@ -172,6 +184,9 @@ namespace KitLugia.GUI.Pages
                     Logger.LogError("AdvancedRamCleanSettingsPage.SaveSettings", $"Erro: {ex.Message}");
                 }
             });
+
+            if (Application.Current.MainWindow is MainWindow mainWindow)
+                mainWindow.TrayService?.ReloadAdvancedRamSettings();
         }
         
         private void BtnRestoreDefault_Click(object sender, RoutedEventArgs e)

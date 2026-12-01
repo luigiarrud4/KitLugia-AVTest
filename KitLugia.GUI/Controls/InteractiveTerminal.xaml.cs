@@ -116,8 +116,10 @@ namespace KitLugia.GUI.Controls
 
                         case "SER":
                             VirtualTerminal.WriteLine(">> Aplicando preset GAMER nos serviços...");
-                            BackgroundProcessManager.ApplyServicePreset("Gamer");
-                            VirtualTerminal.WriteLine(">> [OK] Serviços otimizados.");
+                            var servicePreset = BackgroundProcessManager.ApplyServicePreset("Gamer");
+                            VirtualTerminal.WriteLine(servicePreset.Success
+                                ? $">> [OK] {servicePreset.Message}"
+                                : $">> [ERRO] {servicePreset.Message}");
                             break;
 
                         case "1":

@@ -124,6 +124,13 @@ namespace KitLugia.Core
             "SystemEventsBroker", "Themes", "UserManager", "Winmgmt", "WpnService", "BFE", "CryptSvc", "PlugPlay"
         };
 
+        // Service names flow into sc.exe arguments and PowerShell single-quoted
+        // literals below. Accept the Windows service-name subset that cannot
+        // terminate either quoting context or inject another command.
+        private static bool IsSafeServiceName(string? serviceName) =>
+            !string.IsNullOrWhiteSpace(serviceName) && serviceName.Length <= 256 &&
+            !serviceName.Any(c => char.IsControl(c) || c is '\'' or '"' or '/' or '\\');
+
         public static List<ServiceInfo> GetAllServices()
         {
 
@@ -187,13 +194,20 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) ToggleServiceState(string serviceName, string newMode)
         {
+            if (!IsSafeServiceName(serviceName))
+                return (false, "Nome de serviço inválido.");
+
+            newMode = (newMode ?? "").Trim().ToLowerInvariant();
+            if (newMode is not ("disabled" or "auto" or "delayed-auto" or "demand"))
+                return (false, "Modo de inicialização inválido. Use disabled, auto, delayed-auto ou demand.");
+
             try
             {
                 // -------- MÉTODO 1: sc.exe config (padrão da Microsoft) --------
                 string cmd = $"config \"{serviceName}\" start= {newMode}";
-                string result = SystemUtils.RunExternalProcess("sc.exe", cmd, true);
+                var (scExitCode, result) = SystemUtils.RunExternalProcessWithCode("sc.exe", cmd, true);
 
-                if (result.Contains("sucesso", StringComparison.OrdinalIgnoreCase) || result.Contains("SUCCESS", StringComparison.OrdinalIgnoreCase))
+                if (scExitCode == 0)
                 {
                     if (newMode == "disabled") SystemUtils.RunExternalProcess("sc.exe", $"stop \"{serviceName}\"", true);
                     if (newMode == "auto" || newMode == "delayed-auto") SystemUtils.RunExternalProcess("sc.exe", $"start \"{serviceName}\"", true);
@@ -269,6 +283,9 @@ namespace KitLugia.Core
         /// </summary>
         public static (bool Success, string Message) StartServiceNow(string serviceName)
         {
+            if (!IsSafeServiceName(serviceName))
+                return (false, "Nome de serviço inválido.");
+
             // Método 0: se o serviço está DESATIVADO, reconfigura para Manual primeiro
             // (serviço desativado nunca inicia — erro 1058).
             try
@@ -325,6 +342,9 @@ namespace KitLugia.Core
         /// </summary>
         public static (bool Success, string Message) StopServiceNow(string serviceName)
         {
+            if (!IsSafeServiceName(serviceName))
+                return (false, "Nome de serviço inválido.");
+
             // Método 1: ServiceController (graceful — permite cleanup do serviço)
             var r1 = ServiceHelper.TryStopServiceWithMessage(serviceName);
             if (r1.Success) return r1;
@@ -411,6 +431,9 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) ApplyServicePreset(string presetName)
         {
+            if (presetName is not ("Safe" or "Gamer" or "GamerPlus" or "Restore"))
+                return (false, "Perfil de serviços desconhecido.");
+
             Logger.Log($"Aplicando preset de serviços: {presetName}...");
             List<string> targets = new();
             string mode = "disabled";
@@ -432,7 +455,7 @@ namespace KitLugia.Core
                 if (presetName == "Restore" && (svc == "XblGameSave" || svc == "Fax")) currentMode = "demand";
                 if (ToggleServiceState(svc, currentMode).Success) successCount++;
             }
-            return (true, $"{successCount}/{totalTargets} serviços processados.");
+            return (successCount == totalTargets, $"{successCount}/{totalTargets} serviços processados com sucesso.");
         }
 
         // =========================================================
@@ -551,13 +574,12 @@ namespace KitLugia.Core
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
                 List<string> targets;
-                string mode;
                 switch (presetName)
                 {
-                    case "Safe": targets = new List<string> { "Fax", "RetailDemo", "Spooler", "PrintWorkflow" }; mode = "disabled"; break;
-                    case "Gamer": targets = _safeToDisable.ToList(); mode = "disabled"; break;
-                    case "GamerPlus": targets = _safeToDisable.Concat(_thirdPartySafeToDisable).ToList(); mode = "disabled"; break;
-                    case "Restore": targets = _safeToDisable.ToList(); mode = "auto"; break;
+                    case "Safe": targets = new List<string> { "Fax", "RetailDemo", "Spooler", "PrintWorkflow" }; break;
+                    case "Gamer": targets = _safeToDisable.ToList(); break;
+                    case "GamerPlus": targets = _safeToDisable.Concat(_thirdPartySafeToDisable).ToList(); break;
+                    case "Restore": targets = _safeToDisable.ToList(); break;
                     default: return result;
                 }
 
@@ -764,6 +786,9 @@ namespace KitLugia.Core
         /// </summary>
         public static (bool Success, string Message) ApplyTaskPreset(string presetName)
         {
+            if (presetName is not ("DisableMicrosoft" or "DisableAll" or "RestoreAll"))
+                return (false, "Perfil de tarefas desconhecido.");
+
             int count = 0;
             int total = 0;
             try

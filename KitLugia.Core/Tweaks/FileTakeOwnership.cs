@@ -25,10 +25,10 @@ namespace KitLugia.Core;
 ///   próximo (árvores totalmente negadas funcionam).
 /// - Skip de reparse points (junctions/symlinks): evita loop infinito em
 ///   C:\Windows.old\Documents and Settings → C:\Users.
-/// - Arquivos/pastas negados usam SetNamedSecurityInfo (dono + substituição de DACL
-///   por Administradores:F) — não precisa de permissão de LEITURA, só SeTakeOwnership.
-/// - Fallback clássico takeown.exe + icacls (SID S-1-5-32-544, locale-proof) quando
-///   restarem falhas — mesma técnica comprovada da Microsoft para Windows.old.
+/// - Arquivos/pastas negados usam SetNamedSecurityInfo para alterar somente o owner;
+///   a DACL é preservada quando não pode ser lida, e a falha parcial é reportada.
+/// - Fallback clássico takeown.exe + icacls existe apenas para chamadas com opt-in
+///   explícito, pois /grant recursivo altera DACLs da árvore inteira.
 /// </summary>
 public static class FileTakeOwnership
 {
@@ -73,10 +73,10 @@ public static class FileTakeOwnership
     private const uint FILE_SHARE_DELETE = 0x00000004;
     private const uint OPEN_EXISTING = 3;
     private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 
     private const int SE_FILE_OBJECT = 1;
     private const int OWNER_SECURITY_INFORMATION = 0x00000001;
-    private const int DACL_SECURITY_INFORMATION = 0x00000004;
 
     private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
     private const uint TOKEN_QUERY = 0x0008;
@@ -111,7 +111,7 @@ public static class FileTakeOwnership
         {
             IntPtr h = CreateFileW(target, GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
             if (h == new IntPtr(-1) || h == IntPtr.Zero)
             {
                 int err = Marshal.GetLastWin32Error();
@@ -124,34 +124,95 @@ public static class FileTakeOwnership
         catch { return true; }
     }
 
-    /// <summary>Habilita os privilégios necessários (chamado uma vez por operação).</summary>
-    public static bool EnablePrivileges()
+    /// <summary>
+    /// Habilita privilégios apenas durante a operação e restaura o estado anterior
+    /// do token ao sair do escopo.
+    /// </summary>
+    private sealed class PrivilegeScope : IDisposable
     {
-        try
+        private IntPtr _token;
+        private readonly List<TOKEN_PRIVILEGES> _previousStates = new();
+
+        internal PrivilegeScope(IntPtr token) => _token = token;
+
+        internal bool TryEnable(string privilegeName, out int error)
         {
-            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out var token))
+            error = 0;
+            if (!LookupPrivilegeValue(null, privilegeName, out LUID luid))
+            {
+                error = Marshal.GetLastWin32Error();
                 return false;
+            }
+
+            var tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = SE_PRIVILEGE_ENABLED };
+            IntPtr previous = Marshal.AllocHGlobal(1024);
+            IntPtr returned = Marshal.AllocHGlobal(sizeof(uint));
             try
             {
-                foreach (var priv in new[] { "SeTakeOwnershipPrivilege", "SeRestorePrivilege", "SeBackupPrivilege", "SeDebugPrivilege" })
+                Marshal.WriteInt32(returned, 0);
+                Marshal.SetLastPInvokeError(0);
+                bool adjusted = AdjustTokenPrivileges(_token, false, ref tp, 1024, previous, returned);
+                error = Marshal.GetLastWin32Error();
+                uint previousLength = unchecked((uint)Marshal.ReadInt32(returned));
+                if (previousLength > 1024)
                 {
-                    if (!LookupPrivilegeValue(null, priv, out LUID luid))
-                    {
-                        Logger.Log($"[TAKE OWNERSHIP] {priv}: LookupPrivilegeValue falhou (erro {Marshal.GetLastWin32Error()})");
-                        continue;
-                    }
-                    var tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = SE_PRIVILEGE_ENABLED };
-                    AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
-                    // 1300 (ERROR_NOT_ALL_ASSIGNED) = privilégio ausente no token (não é admin).
-                    int err = Marshal.GetLastWin32Error();
-                    if (err != 0)
-                        Logger.Log($"[TAKE OWNERSHIP] {priv} NAO habilitado (erro {err}).");
+                    error = 13; // ERROR_INVALID_DATA
+                    return false;
                 }
-                return true;
+                if (previousLength >= (uint)Marshal.SizeOf<TOKEN_PRIVILEGES>())
+                    _previousStates.Add(Marshal.PtrToStructure<TOKEN_PRIVILEGES>(previous));
+                return adjusted && error == 0;
             }
-            finally { CloseHandle(token); }
+            finally
+            {
+                Marshal.FreeHGlobal(previous);
+                Marshal.FreeHGlobal(returned);
+            }
         }
-        catch { return false; }
+
+        public void Dispose()
+        {
+            if (_token == IntPtr.Zero) return;
+            try
+            {
+                for (int i = _previousStates.Count - 1; i >= 0; i--)
+                {
+                    var previous = _previousStates[i];
+                    Marshal.SetLastPInvokeError(0);
+                    if (!AdjustTokenPrivileges(_token, false, ref previous, 0, IntPtr.Zero, IntPtr.Zero) ||
+                        Marshal.GetLastWin32Error() != 0)
+                        Logger.LogWarning("TakeOwnership", "Falha ao restaurar o estado anterior de um privilégio do token.");
+                }
+            }
+            finally
+            {
+                CloseHandle(_token);
+                _token = IntPtr.Zero;
+                _previousStates.Clear();
+            }
+        }
+    }
+
+    private static bool TryEnablePrivileges(out PrivilegeScope? scope, bool restoringOwner = false)
+    {
+        scope = null;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out var token))
+            return false;
+        var candidate = new PrivilegeScope(token);
+        var required = restoringOwner
+            ? new[] { "SeTakeOwnershipPrivilege", "SeRestorePrivilege" }
+            : new[] { "SeTakeOwnershipPrivilege" };
+        foreach (string privilege in required)
+        {
+            if (!candidate.TryEnable(privilege, out int error))
+            {
+                Logger.Log($"[TAKE OWNERSHIP] {privilege} NÃO habilitado (erro {error}{(error == 1300 ? ", ERROR_NOT_ALL_ASSIGNED" : "")}).");
+                candidate.Dispose();
+                return false;
+            }
+        }
+        scope = candidate;
+        return true;
     }
 
     /// <summary>
@@ -203,14 +264,16 @@ public static class FileTakeOwnership
         public bool FallbackUsed;
         /// <summary>Mensagem descritiva do fallback clássico.</summary>
         public string FallbackMessage = "";
-        public bool Ok => Failed == 0;
+        /// <summary>True quando a operação foi interrompida por CancellationToken.</summary>
+        public bool Cancelled;
+        public bool Ok => Failed == 0 && !Cancelled;
     }
 
     /// <summary>
     /// Assume propriedade + FullControl de um arquivo ou pasta (recursivo se pasta).
     /// Tudo in-process: zero spawns, progress reportável, cancelável.
-    /// Se restarem falhas (árvores totalmente negadas tipo Windows.old), roda o fallback
-    /// clássico takeown.exe + icacls automaticamente.
+    /// O fallback recursivo icacls não é executado automaticamente: ele altera DACLs
+    /// de toda a árvore e pode modificar permissões legítimas já existentes.
     /// </summary>
     public static Result TakeOwn(string path, bool recursive, Action<int>? progress = null, CancellationToken ct = default)
         => TakeOwn(path, recursive, (done, total, file) => progress?.Invoke(done), ct);
@@ -219,7 +282,7 @@ public static class FileTakeOwnership
         => TakeOwn(path, recursive, progressDetailed, grantFullControlOnDirs: true, ct);
 
     public static Result TakeOwn(string path, bool recursive, Action<int, int, string>? progressDetailed, bool grantFullControlOnDirs, CancellationToken ct = default)
-        => TakeOwnCore(path, recursive, progressDetailed, grantFullControlOnDirs, allowClassicFallback: true, ct);
+        => TakeOwnCore(path, recursive, progressDetailed, grantFullControlOnDirs, allowClassicFallback: false, ct);
 
     public static Result TakeOwn(string path, bool recursive, Action<int, int, string>? progressDetailed, bool grantFullControlOnDirs, bool allowClassicFallback, CancellationToken ct = default)
         => TakeOwnCore(path, recursive, progressDetailed, grantFullControlOnDirs, allowClassicFallback, ct);
@@ -228,7 +291,7 @@ public static class FileTakeOwnership
     {
         var result = new Result();
 
-        if (!EnablePrivileges())
+        if (!TryEnablePrivileges(out var privilegeScope))
         {
             string msg = "Privilégios de administrador indisponíveis (SeTakeOwnershipPrivilege não pôde ser habilitado). Execute o KitLugia como Administrador (UAC).";
             Logger.Log($"[TAKE OWNERSHIP] {msg}");
@@ -236,6 +299,7 @@ public static class FileTakeOwnership
             result.Failed++;
             return result;
         }
+        using var activePrivilegeScope = privilegeScope;
 
         bool isDir;
         if (File.Exists(path)) isDir = false;
@@ -251,6 +315,27 @@ public static class FileTakeOwnership
                 return result;
             }
             Logger.Log($"[TAKE OWNERSHIP] Caminho existe mas ACL nega leitura (erro {errCode}) — assumindo como pasta: {path}");
+        }
+
+        // Nunca começar uma operação recursiva a partir de um link/junction:
+        // SetNamedSecurityInfo e as APIs gerenciadas podem resolver o destino,
+        // fazendo a operação escapar da árvore explicitamente escolhida.
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            {
+                const string message = "O caminho inicial é um link/reparse point; operação recusada para evitar alterar o destino.";
+                result.Errors.Add(message);
+                result.Failed++;
+                Logger.Log($"[TAKE OWNERSHIP] {message} {path}");
+                return result;
+            }
+        }
+        catch (Exception ex)
+        {
+            result.Errors.Add($"Não foi possível validar o caminho inicial com segurança: {ex.Message}");
+            result.Failed++;
+            return result;
         }
 
         // FIX PT-BR: usar SID bem conhecido em vez de "Administrators"/"Administradores" hard-coded.
@@ -291,6 +376,7 @@ public static class FileTakeOwnership
         result.Total = Math.Max(1, preCount + 1);
 
         int done = 0;
+        bool skippedReparsePoint = false;
         void Report(string cur)
         {
             done++;
@@ -315,16 +401,15 @@ public static class FileTakeOwnership
                     int err = SetNamedSecurityInfo(target, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, ownerBytes, null, null, null);
                     if (err != 0) throw new Win32Exception(err);
 
-                    // PROVA-DE-TUDO (03/09, testado em árvore com DENY explícito): só trocar o
-                    // dono NÃO destrava itens com ACE de deny no DACL (ex: Lugia:(OI)(CI)(DENY)(RX))
-                    // — deny vence até para o novo dono elevado. GetFileAttributesW NÃO detecta
-                    // (passa em arquivo negado); o probe real é abrir para leitura (CreateFile
-                    // GENERIC_READ). Se continuar inacessível após virar nosso, substitui o DACL
-                    // por Administradores:F no MESMO SetNamedSecurityInfo (continua O(1), sem ler nada).
+                    // Trocar o dono não remove ACEs DENY explícitas. Não substituímos a DACL
+                    // automaticamente: isso apagaria permissões legítimas de usuários/serviços.
                     if (!CanReadOpen(target))
                     {
-                        SetOwnerAndDaclNative(target, adminSid);
-                        Logger.Log($"[TAKE OWNERSHIP] DENY detectado no DACL — DACL substituído por Administradores:F: {target}");
+                        result.Failed++;
+                        if (result.Errors.Count < 20)
+                            result.Errors.Add($"{Path.GetFileName(target)}: propriedade alterada, mas o acesso continua negado por ACL ou indisponibilidade do item; DACL preservada.");
+                        Logger.Log($"[TAKE OWNERSHIP] Acesso continua negado após alterar owner; DACL preservada: {target}");
+                        return;
                     }
                 }
                 else if (dirTarget)
@@ -348,7 +433,8 @@ public static class FileTakeOwnership
             }
             catch (UnauthorizedAccessException)
             {
-                // ACL negou a LEITURA — substitui dono + DACL via Win32 (não precisa ler o atual)
+                // ACL negou a leitura da ACL gerenciada. Altera somente o owner e preserva
+                // integralmente a DACL; sem READ_CONTROL não é seguro reconstruí-la.
                 OwnDenied(target, dirTarget);
             }
             catch (Exception ex)
@@ -362,9 +448,11 @@ public static class FileTakeOwnership
         {
             try
             {
-                SetOwnerAndDaclNative(target, adminSid);
-                result.Success++;
-                Logger.Log($"[TAKE OWNERSHIP] ACL substituída via Win32 (item negado): {target}");
+                SetOwnerNative(target, adminSid);
+                result.Failed++;
+                if (result.Errors.Count < 20)
+                    result.Errors.Add($"{Path.GetFileName(target)}: proprietário alterado, mas não foi possível conceder FullControl sem ler a DACL; permissões existentes foram preservadas.");
+                Logger.Log($"[TAKE OWNERSHIP] Owner alterado; DACL preservada por não haver leitura segura: {target}");
             }
             catch (Exception ex)
             {
@@ -404,6 +492,24 @@ public static class FileTakeOwnership
                     }
                     foreach (var f in files)
                     {
+                        // Arquivos também podem ser symlinks/reparse points; não
+                        // deixar o caminho nativo alterar um alvo fora da árvore.
+                        try
+                        {
+                            if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0)
+                            {
+                                skippedReparsePoint = true;
+                                continue;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            // Se não conseguimos confirmar que o item não é reparse point,
+                            // não permitimos que o fallback recursivo atravesse essa entrada.
+                            skippedReparsePoint = true;
+                            Logger.Log($"[TAKE OWNERSHIP] Não foi possível validar reparse point; item ignorado e fallback recursivo bloqueado: {f} ({ex.Message})");
+                            continue;
+                        }
                         OwnOne(f, dirTarget: false);
                         Report(f);
                     }
@@ -419,9 +525,18 @@ public static class FileTakeOwnership
                         // evita loop em junction/symlink (ex: Windows.old\Documents and Settings → C:\Users)
                         try
                         {
-                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                            {
+                                skippedReparsePoint = true;
+                                continue;
+                            }
                         }
-                        catch { continue; }
+                        catch (Exception ex)
+                        {
+                            skippedReparsePoint = true;
+                            Logger.Log($"[TAKE OWNERSHIP] Não foi possível validar reparse point; diretório ignorado e fallback recursivo bloqueado: {sub} ({ex.Message})");
+                            continue;
+                        }
                         OwnOne(sub, dirTarget: true);
                         Report(sub);
                         queue.Enqueue(sub);
@@ -430,11 +545,16 @@ public static class FileTakeOwnership
             }
         }
 
-        // ── Fallback clássico (a prova de tudo): takeown.exe + icacls com SID ──
-        // takeown.exe usa semântica de backup internamente e é o método comprovado da
-        // Microsoft para Windows.old (`takeown /f C:\Windows.old /r /d y`). Só roda se
-        // sobraram falhas no pass in-process.
-        if (allowClassicFallback && result.Failed > 0 && !ct.IsCancellationRequested)
+        // ── Fallback clássico opcional: takeown.exe + icacls com SID ──
+        // Não é habilitado pelos overloads padrão: icacls /grant recursivo altera DACLs
+        // de toda a árvore. Só pode ser executado por chamada que faça opt-in explícito.
+        if (skippedReparsePoint)
+        {
+            result.Failed++;
+            result.Errors.Add("Um ou mais reparse points foram ignorados por segurança; fallback recursivo desativado para não alcançar destinos externos.");
+        }
+
+        if (allowClassicFallback && result.Failed > 0 && !skippedReparsePoint && !ct.IsCancellationRequested)
         {
             var fb = RunClassicTakeOwn(path);
             result.FallbackUsed = true;
@@ -454,6 +574,15 @@ public static class FileTakeOwnership
             }
         }
 
+        // Itens ainda não processados por cancelamento não podem ser reportados
+        // como sucesso apenas porque nenhum item já visitado falhou.
+        result.Cancelled = ct.IsCancellationRequested;
+        if (result.Cancelled)
+        {
+            result.Failed++;
+            result.Errors.Add("Operação cancelada; a árvore pode ter ficado parcialmente processada.");
+        }
+
         Logger.Log($"[TAKE OWNERSHIP] {path}: {result.Success}/{result.Total} ok, {result.Failed} falhas{(ct.IsCancellationRequested ? " (cancelado)" : "")}{(result.FallbackUsed ? " [fallback clássico usado]" : "")}");
         return result;
     }
@@ -468,27 +597,13 @@ public static class FileTakeOwnership
         return result;
     }
 
-    /// <summary>Substitui dono + DACL (Administradores:F) via SetNamedSecurityInfo — não precisa de leitura.</summary>
-    private static void SetOwnerAndDaclNative(string target, SecurityIdentifier ownerSid)
+    /// <summary>Altera somente o proprietário via SetNamedSecurityInfo, sem tocar na DACL.</summary>
+    private static void SetOwnerNative(string target, SecurityIdentifier ownerSid)
     {
         byte[] ownerBytes = new byte[ownerSid.BinaryLength];
         ownerSid.GetBinaryForm(ownerBytes, 0);
-
-        var ace = new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
-            (int)FileSystemRights.FullControl, ownerSid, false, null);
-        var dacl = new RawAcl(GenericAcl.AclRevisionDS, 1);
-        dacl.InsertAce(0, ace);
-
-        // ⚠️ pDacl de SetNamedSecurityInfo é um PACL (ponteiro para ACL crua), NÃO um
-        // SECURITY_DESCRIPTOR. Bug real (03/09, testado): passar os bytes de um descriptor
-        // faz o Windows ler o cabeçalho do SD como cabeçalho de ACL — AceCount vira o
-        // OwnerOffset (0) → DACL VAZIO gravado → nega TUDO (até para o dono elevado).
-        byte[] aclBytes = new byte[dacl.BinaryLength];
-        dacl.GetBinaryForm(aclBytes, 0);
-
-        int err = SetNamedSecurityInfo(target, SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            ownerBytes, null, aclBytes, null);
+        int err = SetNamedSecurityInfo(target, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            ownerBytes, null, null, null);
         if (err != 0) throw new Win32Exception(err);
     }
 
@@ -497,10 +612,10 @@ public static class FileTakeOwnership
         try
         {
             Logger.Log($"[TAKE OWNERSHIP] Fallback clássico (takeown.exe + icacls, SID locale-proof) em: {path}");
-            int code1 = RunTool("takeown.exe", $"/f \"{path}\" /r /d y", 15 * 60 * 1000);
+            int code1 = RunTool("takeown.exe", new[] { "/f", path, "/r", "/d", "y" }, 15 * 60 * 1000);
             if (code1 != 0) return (false, $"takeown.exe exit {code1}");
             // *S-1-5-32-544 = Administradores (qualquer idioma). /c continua em erro, /l não segue symlinks.
-            int code2 = RunTool("icacls.exe", $"\"{path}\" /grant *S-1-5-32-544:F /t /c /l /q", 15 * 60 * 1000);
+            int code2 = RunTool("icacls.exe", new[] { path, "/grant", "*S-1-5-32-544:F", "/t", "/c", "/l", "/q" }, 15 * 60 * 1000);
             if (code2 != 0) return (false, $"icacls.exe exit {code2}");
             return (true, "Take ownership completo via takeown.exe + icacls (fallback clássico).");
         }
@@ -511,33 +626,70 @@ public static class FileTakeOwnership
         }
     }
 
-    private static int RunTool(string exe, string args, int timeoutMs)
+    private static int RunTool(string exe, IReadOnlyList<string> arguments, int timeoutMs)
     {
-        using var p = Process.Start(new ProcessStartInfo(exe, args)
+        // Resolve explicitamente no diretório do Windows e usa ArgumentList para
+        // evitar ambiguidade de aspas/metacaracteres em caminhos fornecidos pelo usuário.
+        string systemExe = Path.Combine(Environment.SystemDirectory, exe);
+        var startInfo = new ProcessStartInfo(systemExe)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true
-        });
+        };
+        foreach (string argument in arguments) startInfo.ArgumentList.Add(argument);
+
+        using var p = Process.Start(startInfo);
         if (p == null) return -1;
-        string o = p.StandardOutput.ReadToEnd();
-        string e = p.StandardError.ReadToEnd();
+
+        // Ler stdout até EOF antes de stderr (ou vice-versa) pode bloquear quando
+        // o pipe não lido enche. Consome os dois simultaneamente e limita o log.
+        var stdout = new System.Text.StringBuilder();
+        var stderr = new System.Text.StringBuilder();
+        var outputLock = new object();
+        void AppendBounded(System.Text.StringBuilder target, string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            lock (outputLock)
+            {
+                if (target.Length >= 4096) return;
+                int remaining = 4096 - target.Length;
+                target.Append(value.AsSpan(0, Math.Min(value.Length, remaining)));
+            }
+        }
+        p.OutputDataReceived += (_, e) => AppendBounded(stdout, e.Data is null ? null : e.Data + Environment.NewLine);
+        p.ErrorDataReceived += (_, e) => AppendBounded(stderr, e.Data is null ? null : e.Data + Environment.NewLine);
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
+
         if (!p.WaitForExit(timeoutMs))
         {
-            try { p.Kill(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            try { p.Kill(entireProcessTree: true); } catch { Logger.LogWarning("Unknown", "Falha ao encerrar processo auxiliar após timeout."); }
+            try { p.WaitForExit(5000); } catch { }
             return -2;
         }
-        Logger.Log($"[TAKE OWNERSHIP] {exe} exit={p.ExitCode} out={(o.Length > 300 ? o[..300] : o)} err={(e.Length > 300 ? e[..300] : e)}");
+        // Garante que os eventos assíncronos já foram drenados.
+        p.WaitForExit();
+        Logger.Log($"[TAKE OWNERSHIP] {exe} exit={p.ExitCode} out={stdout} err={stderr}");
         return p.ExitCode;
     }
 
-    /// <summary>Restaura owner para TrustedInstaller (desfazer) — SID fixo, locale-proof.</summary>
+    /// <summary>
+    /// Define o owner como TrustedInstaller — SID fixo, locale-proof.
+    /// Isto NÃO restaura o owner original nem a DACL anterior; é apenas uma
+    /// operação de owner direcionada para itens cujo proprietário esperado é TI.
+    /// </summary>
     public static bool RestoreToTrustedInstaller(string path)
     {
         try
         {
-            EnablePrivileges();
+            if (!TryEnablePrivileges(out var privilegeScope, restoringOwner: true))
+            {
+                Logger.Log("[TAKE OWNERSHIP] Não foi possível habilitar os privilégios para restaurar o proprietário.");
+                return false;
+            }
+            using var activePrivilegeScope = privilegeScope;
             // SID do TrustedInstaller (S-1-5-80-3139157870-2983391045-3678747466-658725712-1809340420)
             var ti = new SecurityIdentifier("S-1-5-80-3139157870-2983391045-3678747466-658725712-1809340420");
 

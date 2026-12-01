@@ -9,6 +9,7 @@ using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -25,6 +26,11 @@ namespace KitLugia.GUI.Pages
         private DispatcherTimer _updateTimer = null!;
         private ProcessOptimizationManager _optimizationManager = null!;
         private bool _isLoaded = false;
+        private bool _refreshInProgress;
+        private CancellationTokenSource? _lifetimeCts;
+        private int _autoOptimizationInProgress;
+        private long _lastNetworkBytes;
+        private DateTime _lastNetworkSampleUtc;
 
         // Nomes de processos do Windows / sistema que ficam embaixo
         private static readonly HashSet<string> _windowsProcessNames = new(StringComparer.OrdinalIgnoreCase)
@@ -69,6 +75,7 @@ namespace KitLugia.GUI.Pages
             if (!_isLoaded)
             {
                 _isLoaded = true;
+                _lifetimeCts = new CancellationTokenSource();
                 _updateTimer?.Start();
                 _ = RefreshProcessesAsync();
             }
@@ -92,10 +99,19 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
-            _updateTimer?.Stop();
-            _updateTimer = null;
-            _processes?.Clear();
             _isLoaded = false;
+            try { _lifetimeCts?.Cancel(); } catch (ObjectDisposedException) { }
+            _lifetimeCts?.Dispose();
+            _lifetimeCts = null;
+            _updateTimer?.Stop();
+            if (_updateTimer != null)
+                _updateTimer.Tick -= UpdateTimer_Tick;
+            _updateTimer = null!;
+            if (_optimizationManager != null)
+                _optimizationManager.StatusChanged -= OnOptimizationStatusChanged;
+            _optimizationManager = null!;
+            _processes?.Clear();
+            _processes = null!;
             this.Loaded -= ProcessMonitorPage_Loaded;
             this.Unloaded -= ProcessMonitorPage_Unloaded;
             this.DataContext = null;
@@ -109,8 +125,13 @@ namespace KitLugia.GUI.Pages
         private void InitializeOptimizationManager()
         {
             _optimizationManager = new ProcessOptimizationManager();
-            _optimizationManager.StatusChanged += (message, color) =>
-                Dispatcher.Invoke(() => UpdateStatus(message, color));
+            _optimizationManager.StatusChanged += OnOptimizationStatusChanged;
+        }
+
+        private void OnOptimizationStatusChanged(string message, string color)
+        {
+            if (Dispatcher.CheckAccess()) UpdateStatus(message, color);
+            else Dispatcher.BeginInvoke(() => UpdateStatus(message, color));
         }
 
         private void LoadDefaultProfiles()
@@ -227,81 +248,9 @@ namespace KitLugia.GUI.Pages
         private async void UpdateTimer_Tick(object? sender, EventArgs e)
         {
             if (!_isLoaded) return;
-
             UpdateSystemInfo();
-
-            int filterIndex = CmbFilter?.SelectedIndex ?? 0;
-
-            var currentProcesses = await Task.Run(() =>
-            {
-                var result = new List<ProcessMonitorInfo>();
-                try
-                {
-                    var allProcs = Process.GetProcesses();
-                    foreach (var proc in allProcs)
-                    {
-                        try
-                        {
-                            var info = SafeEnumerateProcess(proc);
-                            if (info != null)
-                                result.Add(info);
-                        }
-                        catch { /* Already handled in SafeEnumerateProcess */ }
-                        finally
-                        {
-                            try { proc.Dispose(); } catch { }
-                        }
-                    }
-
-                    // Apply filter
-                    if (filterIndex == 1)
-                        result = result.Where(p => p.Category == ProcessCategory.UserApp).ToList();
-                    else if (filterIndex == 2)
-                        result = result.Where(p => p.Category == ProcessCategory.Background).ToList();
-                    else if (filterIndex == 3)
-                        result = result.Where(p => p.Category == ProcessCategory.WindowsSystem).ToList();
-
-                    // Sort: User apps first (by CPU desc), then Background, then Windows System
-                    return result
-                        .OrderBy(p => p.Category)
-                        .ThenByDescending(p => p.CpuUsage)
-                        .ThenBy(p => p.Name)
-                        .Take(80)
-                        .ToList();
-                }
-                catch { return new List<ProcessMonitorInfo>(); }
-            });
-
-            try
-            {
-                // Efficient update: update existing, add new, remove gone
-                var toRemove = new List<ProcessMonitorInfo>();
-                foreach (var existing in _processes)
-                {
-                    var updated = currentProcesses.FirstOrDefault(p => p.Id == existing.Id);
-                    if (updated != null)
-                        existing.UpdateFrom(updated);
-                    else
-                        toRemove.Add(existing);
-                }
-
-                foreach (var proc in toRemove)
-                    _processes.Remove(proc);
-
-                foreach (var proc in currentProcesses)
-                {
-                    if (!_processes.Any(p => p.Id == proc.Id))
-                        _processes.Add(proc);
-                }
-
-                ProcessCountText.Text = $"{_processes.Count} processos";
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"Erro ao atualizar lista de processos: {ex.Message}");
-            }
-
-            CheckForAutoOptimizations();
+            await RefreshProcessesAsync();
+            if (_isLoaded) CheckForAutoOptimizations();
         }
 
         private void UpdateSystemInfo()
@@ -336,30 +285,52 @@ namespace KitLugia.GUI.Pages
             if (!AutoDetectSteam.IsChecked.HasValue || !AutoDetectEpic.IsChecked.HasValue)
                 return;
 
-            var steamProcesses = _processes.Where(p =>
+            // O tick ocorre a cada 3 s. Nao deixe uma verificacao lenta acumular
+            // workers que repetem as mesmas alteracoes de prioridade/afinidade.
+            if (Interlocked.Exchange(ref _autoOptimizationInProgress, 1) != 0)
+                return;
+
+            var processSnapshot = _processes?.ToList() ?? new List<ProcessMonitorInfo>();
+            var steamProcesses = processSnapshot.Where(p =>
                 p.Name.Contains("steam", StringComparison.OrdinalIgnoreCase) ||
                 p.Name.Contains("steamwebhelper", StringComparison.OrdinalIgnoreCase)).ToList();
 
-            var epicProcesses = _processes.Where(p =>
+            var epicProcesses = processSnapshot.Where(p =>
                 p.Name.Contains("epic", StringComparison.OrdinalIgnoreCase) ||
                 p.Name.Contains("eos", StringComparison.OrdinalIgnoreCase)).ToList();
 
             bool autoNetwork = AutoDetectHighNetwork.IsChecked == true;
             bool autoSteam = AutoDetectSteam.IsChecked == true;
             bool autoEpic = AutoDetectEpic.IsChecked == true;
+            var optimizationManager = _optimizationManager;
 
             Task.Run(() =>
             {
-                var networkActivity = GetNetworkActivity();
+                try
+                {
+                    if (!_isLoaded || optimizationManager == null)
+                        return;
 
-                if (autoNetwork && networkActivity > 10)
-                    ActivateUltraPerformanceMode();
+                    var networkActivity = GetNetworkActivity();
+                    if (autoNetwork && networkActivity > 10)
+                        ActivateUltraPerformanceMode(optimizationManager, processSnapshot);
 
-                if (autoSteam && steamProcesses.Any())
-                    OptimizeGamingProcesses(steamProcesses, "Steam");
+                    if (!_isLoaded) return;
+                    if (autoSteam && steamProcesses.Count > 0)
+                        OptimizeGamingProcesses(optimizationManager, steamProcesses, "Steam");
 
-                if (autoEpic && epicProcesses.Any())
-                    OptimizeGamingProcesses(epicProcesses, "Epic Games");
+                    if (!_isLoaded) return;
+                    if (autoEpic && epicProcesses.Count > 0)
+                        OptimizeGamingProcesses(optimizationManager, epicProcesses, "Epic Games");
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"Erro na auto-otimizacao de processos: {ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _autoOptimizationInProgress, 0);
+                }
             });
         }
 
@@ -371,36 +342,48 @@ namespace KitLugia.GUI.Pages
                     .Where(i => i.OperationalStatus == OperationalStatus.Up &&
                                i.NetworkInterfaceType != NetworkInterfaceType.Loopback);
 
-                double totalActivity = 0;
+                long totalBytes = 0;
                 foreach (var ni in networkInterfaces)
                 {
                     var stats = ni.GetIPv4Statistics();
-                    totalActivity += stats.BytesReceived + stats.BytesSent;
+                    totalBytes += (long)stats.BytesReceived + stats.BytesSent;
                 }
 
-                return totalActivity / (1024 * 1024);
+                var now = DateTime.UtcNow;
+                long previousBytes = Interlocked.Exchange(ref _lastNetworkBytes, totalBytes);
+                var previousTime = _lastNetworkSampleUtc;
+                _lastNetworkSampleUtc = now;
+
+                // GetIPv4Statistics retorna bytes acumulados desde o inicio da
+                // interface, nao trafego recente. Comparar o total com 10 MB fazia
+                // a opcao de alto trafego disparar para sempre apos 10 MB de uso.
+                if (previousTime == DateTime.MinValue || now <= previousTime || totalBytes < previousBytes)
+                    return 0;
+
+                double elapsedSeconds = (now - previousTime).TotalSeconds;
+                return (totalBytes - previousBytes) / elapsedSeconds / (1024d * 1024d);
             }
             catch { return 0; }
         }
 
-        private void ActivateUltraPerformanceMode()
+        private void ActivateUltraPerformanceMode(ProcessOptimizationManager optimizationManager, List<ProcessMonitorInfo> processes)
         {
             UpdateStatus("🚀 Ativando Ultra Desempenho (alta atividade de rede)", "#00FF88");
 
-            var networkProcesses = _processes.Where(p =>
+            var networkProcesses = processes.Where(p =>
                 p.Name.Contains("steam", StringComparison.OrdinalIgnoreCase) ||
                 p.Name.Contains("epic", StringComparison.OrdinalIgnoreCase) ||
                 p.Name.Contains("download", StringComparison.OrdinalIgnoreCase)).ToList();
 
             foreach (var process in networkProcesses)
             {
-                _optimizationManager.SetProcessPriority(process.Id, ProcessPriorityClass.High);
+                optimizationManager.SetProcessPriority(process.Id, ProcessPriorityClass.High);
             }
 
-            _optimizationManager.OptimizeNetworkForHighSpeed();
+            optimizationManager.OptimizeNetworkForHighSpeed();
         }
 
-        private void OptimizeGamingProcesses(List<ProcessMonitorInfo> processes, string platform)
+        private void OptimizeGamingProcesses(ProcessOptimizationManager optimizationManager, List<ProcessMonitorInfo> processes, string platform)
         {
             UpdateStatus($"🎮 Otimizando processos {platform}", "#00FF88");
 
@@ -408,9 +391,9 @@ namespace KitLugia.GUI.Pages
             {
                 try
                 {
-                    _optimizationManager.SetProcessPriority(process.Id, ProcessPriorityClass.High);
-                    _optimizationManager.OptimizeProcessMemory(process.Id);
-                    _optimizationManager.SetProcessAffinity(process.Id, (IntPtr)0xF);
+                    optimizationManager.SetProcessPriority(process.Id, ProcessPriorityClass.High);
+                    optimizationManager.OptimizeProcessMemory(process.Id);
+                    optimizationManager.SetProcessAffinity(process.Id, (IntPtr)0xF);
                 }
                 catch (Exception ex)
                 {
@@ -508,59 +491,88 @@ namespace KitLugia.GUI.Pages
             UpdateStatus("✅ Customizações aplicadas com sucesso!", "#00FF88");
         }
 
-        private Task RefreshProcessesAsync()
+        private async Task RefreshProcessesAsync()
         {
-            // Capture current filter on UI thread
-            int filterIndex = 0;
-            Dispatcher.Invoke(() => { filterIndex = CmbFilter?.SelectedIndex ?? 0; });
-
-            return Task.Run(() =>
+            // Compartilhado pelo timer, pelo botão Atualizar e pelos presets. Sem uma
+            // única guarda, o refresh inicial e os cliques manuais podiam sobrepor-se
+            // ao tick periódico e multiplicar enumerações completas de processos.
+            if (!_isLoaded || _refreshInProgress) return;
+            _refreshInProgress = true;
+            var cancellationToken = _lifetimeCts?.Token ?? CancellationToken.None;
+            try
             {
-                var processes = new List<ProcessMonitorInfo>();
-                var allProcs = Process.GetProcesses();
-                foreach (var proc in allProcs)
+                int filterIndex = CmbFilter?.SelectedIndex ?? 0;
+                var processes = await Task.Run(() =>
                 {
+                    var result = new List<ProcessMonitorInfo>();
+                    var allProcs = Process.GetProcesses();
                     try
                     {
-                        var info = SafeEnumerateProcess(proc);
-                        if (info != null)
-                            processes.Add(info);
+                        foreach (var proc in allProcs)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            try
+                            {
+                                var info = SafeEnumerateProcess(proc);
+                                if (info != null)
+                                    result.Add(info);
+                            }
+                            catch { }
+                        }
                     }
-                    catch { }
                     finally
                     {
-                        try { proc.Dispose(); } catch { }
+                        // Mesmo se o scan for cancelado, descarta tambem os Process
+                        // ainda nao visitados (Process.GetProcesses ja abriu os handles).
+                        foreach (var proc in allProcs)
+                        {
+                            try { proc.Dispose(); } catch { }
+                        }
                     }
-                }
 
-                // Apply filter
-                if (filterIndex == 1)
-                    processes = processes.Where(p => p.Category == ProcessCategory.UserApp).ToList();
-                else if (filterIndex == 2)
-                    processes = processes.Where(p => p.Category == ProcessCategory.Background).ToList();
-                else if (filterIndex == 3)
-                    processes = processes.Where(p => p.Category == ProcessCategory.WindowsSystem).ToList();
+                    if (filterIndex == 1)
+                        result = result.Where(p => p.Category == ProcessCategory.UserApp).ToList();
+                    else if (filterIndex == 2)
+                        result = result.Where(p => p.Category == ProcessCategory.Background).ToList();
+                    else if (filterIndex == 3)
+                        result = result.Where(p => p.Category == ProcessCategory.WindowsSystem).ToList();
 
-                processes = processes
-                    .OrderBy(p => p.Category)
-                    .ThenByDescending(p => p.CpuUsage)
-                    .ThenBy(p => p.Name)
-                    .Take(80)
-                    .ToList();
+                    return result
+                        .OrderBy(p => p.Category)
+                        .ThenByDescending(p => p.CpuUsage)
+                        .ThenBy(p => p.Name)
+                        .Take(80)
+                        .ToList();
+                }, cancellationToken);
 
-                Dispatcher.Invoke(() =>
-                {
-                    _processes.Clear();
-                    foreach (var p in processes) _processes.Add(p);
-                    ProcessCountText.Text = $"{_processes.Count} processos";
-                });
-            });
+                // Cleanup pode ter ocorrido enquanto a enumeração estava em andamento.
+                if (!_isLoaded || _processes == null) return;
+                _processes.Clear();
+                foreach (var process in processes) _processes.Add(process);
+                ProcessCountText.Text = $"{_processes.Count} processos";
+            }
+            catch (Exception ex)
+            {
+                if (ex is not OperationCanceledException)
+                    Debug.WriteLine($"Erro ao atualizar lista de processos: {ex.Message}");
+            }
+            finally
+            {
+                _refreshInProgress = false;
+            }
         }
 
         private void UpdateStatus(string message, string color)
         {
             try
             {
+                if (!Dispatcher.CheckAccess())
+                {
+                    if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                        Dispatcher.BeginInvoke(new Action(() => UpdateStatus(message, color)));
+                    return;
+                }
+
                 StatusText.Text = message;
                 StatusText.Foreground = new System.Windows.Media.SolidColorBrush(
                     (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
@@ -846,8 +858,17 @@ namespace KitLugia.GUI.Pages
             try
             {
                 var tempPath = Path.GetTempPath();
-                var tempFiles = Directory.GetFiles(tempPath, "*", SearchOption.AllDirectories)
-                    .Where(f => { try { return File.GetLastWriteTime(f) < DateTime.Now.AddDays(1); } catch { return false; } });
+                // Nunca varrer subdiretorios nem apagar arquivos recentes: instaladores,
+                // browsers e apps podem manter temporarios ativos por horas. A condicao
+                // antiga (< amanha) selecionava praticamente TUDO e apagava ate 100
+                // arquivos arbitrarios a cada aplicacao do preset.
+                var cutoffUtc = DateTime.UtcNow.AddDays(-7);
+                var tempFiles = Directory.EnumerateFiles(tempPath, "*", SearchOption.TopDirectoryOnly)
+                    .Where(f =>
+                    {
+                        try { return File.GetLastWriteTimeUtc(f) < cutoffUtc; }
+                        catch { return false; }
+                    });
 
                 int deleted = 0;
                 foreach (var file in tempFiles.Take(100))
@@ -855,7 +876,7 @@ namespace KitLugia.GUI.Pages
                     try { File.Delete(file); deleted++; } catch { }
                 }
 
-                StatusChanged?.Invoke($"🧹 Limpeza inteligente: {deleted} arquivos removidos", "#00FF88");
+                StatusChanged?.Invoke($"🧹 Limpeza inteligente: {deleted} temporários antigos removidos (mais de 7 dias)", "#00FF88");
             }
             catch (Exception ex) { StatusChanged?.Invoke($"⚠️ Erro: {ex.Message}", "#FF6B00"); }
         }

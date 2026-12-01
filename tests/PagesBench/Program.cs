@@ -136,9 +136,15 @@ internal static class Program
         var ok = medidas.Where(m => m.Erro.Length == 0).ToList();
         Console.WriteLine($"construção frio total (todas de uma vez): {ok.Sum(m => m.Ms1):F0} ms na UI thread");
         Console.WriteLine($"construção quente média:                 {ok.Average(m => m.Ms2):F1} ms/página");
-        Console.WriteLine($"layout médio:                            {ok.Where(m => m.LayoutMs > 0).Average(m => m.LayoutMs):F1} ms/página");
+        var comLayout = ok.Where(m => m.LayoutMs > 0).ToList();
+        Console.WriteLine($"layout médio:                            {(comLayout.Count > 0 ? comLayout.Average(m => m.LayoutMs) : 0):F1} ms/página");
         if (_comLoaded)
-            Console.WriteLine($"assentar (Loaded) pior caso:             {ok.Where(m => m.SettleMs >= 0).Max(m => m.SettleMs):F0} ms");
+        {
+            var settled = ok.Where(m => m.SettleMs >= 0).ToList();
+            Console.WriteLine(settled.Count > 0
+                ? $"assentar (Loaded) pior caso:             {settled.Max(m => m.SettleMs):F0} ms"
+                : "assentar (Loaded): nenhuma página assentou no cap (settle=-1; bombeio Background faminto de ApplicationIdle)");
+        }
         Console.WriteLine($"soma do retido por página:               {ok.Sum(m => m.RetidoKb) / 1024.0:F1} MB");
         Console.WriteLine($"working set: {wsInicial / (1024 * 1024)} MB -> {Environment.WorkingSet / (1024 * 1024)} MB");
 
@@ -474,7 +480,7 @@ internal static class Program
         }
         catch { }
 
-        Type tipo;
+        Type? tipo;
         ConstructorInfo? ctor;
         if (objetoPuro)
         {

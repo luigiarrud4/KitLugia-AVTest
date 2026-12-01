@@ -26,7 +26,7 @@ namespace KitLugia.GUI.Pages
 {
     public partial class GameBoostPage : Page
     {
-        private CancellationTokenSource _cts = new();
+        private bool _cleanedUp;
         private List<CustomMotorProfile> _customProfiles = new();
         private bool _isInitializing = true;
         private bool _isRestoring = false;
@@ -61,7 +61,6 @@ namespace KitLugia.GUI.Pages
         public GameBoostPage()
         {
             InitializeComponent();
-            _cts = new CancellationTokenSource();
 
             // IMPORTANTE: Inicialização começa como true (vai ser setado false depois)
             _isInitializing = true;
@@ -115,10 +114,8 @@ namespace KitLugia.GUI.Pages
         // CORREÇÃO: Cleanup público para ser chamado via reflection pelo MainWindow
         public void Cleanup()
         {
-            // Cancela todas as tasks em background
-            _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = null;
+            if (_cleanedUp) return;
+            _cleanedUp = true;
 
             // Limpa todas as listas e bindings
             _customProfiles?.Clear();
@@ -167,19 +164,6 @@ namespace KitLugia.GUI.Pages
                 return sb.ToString();
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return ""; }
-        }
-
-        private double GetCpuUsage(Process proc)
-        {
-            try
-            {
-                using var counter = new System.Diagnostics.PerformanceCounter("Process", "% Processor Time", proc.ProcessName, true);
-                counter.NextValue();
-                System.Threading.Thread.Sleep(100);
-                return counter.NextValue() / Environment.ProcessorCount;
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            return 0;
         }
 
         /// <summary>
@@ -558,7 +542,7 @@ namespace KitLugia.GUI.Pages
         private async void ChkStartWithWindows_Click(object sender, RoutedEventArgs e)
         {
             // PROTEÇÃO: Ignora eventos durante carregamento inicial
-            if (_isLoadingSettings) return;
+            if (_isLoadingSettings || _cleanedUp) return;
 
             try
             {
@@ -572,6 +556,7 @@ namespace KitLugia.GUI.Pages
                     // Atualizar estado real
                     Dispatcher.Invoke(() =>
                     {
+                        if (_cleanedUp || !IsLoaded) return;
                         bool actualState = Services.TrayIconService.IsAutoStartEnabled();
                         if (actualState != isChecked)
                         {
@@ -583,12 +568,12 @@ namespace KitLugia.GUI.Pages
                     });
                 });
 
-                ChkStartWithWindows.IsEnabled = true;
+                if (!_cleanedUp && IsLoaded) ChkStartWithWindows.IsEnabled = true;
             }
             catch (Exception ex)
             {
                 KitLugia.Core.Logger.Log($"⚠️ Erro ao configurar AutoStart: {ex.Message}");
-                ChkStartWithWindows.IsEnabled = true;
+                if (!_cleanedUp && IsLoaded) ChkStartWithWindows.IsEnabled = true;
             }
         }
 
@@ -596,7 +581,7 @@ namespace KitLugia.GUI.Pages
         private async void ChkUnparkCpu_Click(object sender, RoutedEventArgs e)
         {
             // PROTEÇÃO: Ignora eventos durante carregamento inicial
-            if (_isLoadingSettings) return;
+            if (_isLoadingSettings || _cleanedUp) return;
 
             try
             {
@@ -614,13 +599,13 @@ namespace KitLugia.GUI.Pages
                         if (result.Success)
                         {
                             KitLugia.Core.Logger.Log($"✔️ Unpark CPU: {result.Message}");
-                            Dispatcher.Invoke(() => SaveGameBoostSettings());
+                            Dispatcher.Invoke(() => { if (!_cleanedUp && IsLoaded) SaveGameBoostSettings(); });
                         }
                         else
                         {
                             KitLugia.Core.Logger.Log($"⚠️ Unpark CPU falhou: {result.Message}");
                             // Reverte toggle em caso de erro
-                            Dispatcher.Invoke(() => ChkUnparkCpu.IsChecked = false);
+                            Dispatcher.Invoke(() => { if (!_cleanedUp && IsLoaded) ChkUnparkCpu.IsChecked = false; });
                         }
                     }
                     else
@@ -630,7 +615,7 @@ namespace KitLugia.GUI.Pages
                         if (result.Success)
                         {
                             KitLugia.Core.Logger.Log($"✔️ Unpark CPU revertido: {result.Message}");
-                            Dispatcher.Invoke(() => SaveGameBoostSettings());
+                            Dispatcher.Invoke(() => { if (!_cleanedUp && IsLoaded) SaveGameBoostSettings(); });
                         }
                         else
                         {
@@ -640,18 +625,18 @@ namespace KitLugia.GUI.Pages
                 });
 
                 // NOVO: Reabilita toggle após operação
-                ChkUnparkCpu.IsEnabled = true;
+                if (!_cleanedUp && IsLoaded) ChkUnparkCpu.IsEnabled = true;
             }
             catch (Exception ex)
             {
                 KitLugia.Core.Logger.Log($"⚠️ Erro ao configurar Unpark CPU: {ex.Message}");
-                ChkUnparkCpu.IsEnabled = true;
+                if (!_cleanedUp && IsLoaded) ChkUnparkCpu.IsEnabled = true;
             }
         }
 
         private async void ChkProBalance_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoadingSettings) return;
+            if (_isLoadingSettings || _cleanedUp) return;
 
             try
             {
@@ -666,7 +651,7 @@ namespace KitLugia.GUI.Pages
                         trayService.ProBalance = newState;
                         trayService.SaveSettings();
 
-                        Dispatcher.Invoke(() => UpdateProBalanceStatusText(newState));
+                        Dispatcher.Invoke(() => { if (!_cleanedUp && IsLoaded) UpdateProBalanceStatusText(newState); });
 
                         if (!newState)
                         {
@@ -680,19 +665,19 @@ namespace KitLugia.GUI.Pages
                     }
                 });
 
-                ChkProBalance.IsEnabled = true;
+                if (!_cleanedUp && IsLoaded) ChkProBalance.IsEnabled = true;
             }
             catch (Exception ex)
             {
                 KitLugia.Core.Logger.Log($"⚠️ Erro ao configurar ProBalance: {ex.Message}");
-                ChkProBalance.IsEnabled = true;
+                if (!_cleanedUp && IsLoaded) ChkProBalance.IsEnabled = true;
             }
         }
 
         // NOVO: Toggle "Boost do App Ativo" - prioridade temporária do foreground com reversão
         private void TglForegroundBoost_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoadingSettings) return;
+            if (_isLoadingSettings || _cleanedUp) return;
 
             try
             {
@@ -902,6 +887,7 @@ namespace KitLugia.GUI.Pages
 
                 Dispatcher.Invoke(() =>
                 {
+                    if (_cleanedUp || !IsLoaded) return;
                     ChkGameBarPresenceWriter.IsEnabled = true;
                     SaveGameBoostSettings();
                 });
@@ -909,7 +895,7 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 KitLugia.Core.Logger.Log($"⚠️ Erro ao configurar GameBarPresenceWriter: {ex.Message}");
-                Dispatcher.Invoke(() => ChkGameBarPresenceWriter.IsEnabled = true);
+                if (!_cleanedUp && IsLoaded) ChkGameBarPresenceWriter.IsEnabled = true;
             }
         }
         
@@ -1120,7 +1106,7 @@ namespace KitLugia.GUI.Pages
                     // Força re-aplicação do boost com o novo motor (em background)
                     await Task.Run(() =>
                     {
-                        if (_cts?.IsCancellationRequested == true) return;
+                        if (_cleanedUp) return;
                         Services.TrayIconService.ForceReapplyBoost(foregroundPid);
                     });
 

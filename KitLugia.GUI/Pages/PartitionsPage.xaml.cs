@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -46,6 +47,13 @@ namespace KitLugia.GUI.Pages
         private DispatcherTimer? _realTimeMonitorTimer;
         private bool _isUpdatingDisks = false;
         private bool _isCriticalOperationInProgress = false;
+        private bool _pageCleanedUp;
+        private CancellationTokenSource? _loadDisksCts;
+        private CancellationTokenSource? _autoRefreshCts;
+        // RefreshUsage altera os mesmos objetos PartitionInfoEx. O timer e o monitor
+        // do overlay precisam compartilhar uma única seção crítica para não disputar
+        // consultas/atualizações dos mesmos volumes.
+        private readonly SemaphoreSlim _usageRefreshGate = new(1, 1);
 
         public PartitionsPage()
         {
@@ -73,17 +81,24 @@ namespace KitLugia.GUI.Pages
             _realTimeMonitorTimer?.Start();
 
             // Enumera discos no background DEPOIS do primeiro layout da pagina.
-            _ = Task.Run(() => LoadDisks());
+            LoadDisks();
         }
 
 
         public void Cleanup()
         {
+            if (_pageCleanedUp) return;
+            _pageCleanedUp = true;
+            _loadDisksCts?.Cancel();
+            _loadDisksCts = null;
+            var autoRefreshCts = _autoRefreshCts;
+            _autoRefreshCts = null;
+            autoRefreshCts?.Cancel();
             _realTimeMonitorTimer?.Stop();
             _realTimeMonitorTimer = null;
-            _usageMonitorCts?.Cancel();
-            _usageMonitorCts?.Dispose();
+            var usageMonitorCts = _usageMonitorCts;
             _usageMonitorCts = null;
+            usageMonitorCts?.Cancel();
             _isMonitoringUsage = false;
 
             this.Loaded -= PartitionsPage_Loaded;
@@ -108,11 +123,29 @@ namespace KitLugia.GUI.Pages
 
         private void LoadDisks()
         {
+            _ = LoadDisksAsync();
+        }
+
+        private Task LoadDisksAsync()
+        {
+            if (_pageCleanedUp) return Task.CompletedTask;
+            _loadDisksCts?.Cancel();
+            var cts = new CancellationTokenSource();
+            _loadDisksCts = cts;
+            return LoadDisksCoreAsync(cts);
+        }
+
+        private async Task LoadDisksCoreAsync(CancellationTokenSource cts)
+        {
+            var cancellationToken = cts.Token;
             try
             {
-                var disks = PartitionManager.GetAllDisks();
-                Dispatcher.Invoke(() =>
+                var disks = await Task.Run(PartitionManager.GetAllDisks, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                await Dispatcher.InvokeAsync(() =>
                 {
+                    if (cancellationToken.IsCancellationRequested || !IsLoaded || _pageCleanedUp) return;
                     _disks = disks;
                     if (CmbDisk != null)
                     {
@@ -126,9 +159,26 @@ namespace KitLugia.GUI.Pages
                     }
                 });
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch (Exception ex) 
             { 
-                Dispatcher.Invoke(() => ShowError("Falha ao carregar discos", ex.Message));
+                if (cancellationToken.IsCancellationRequested || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                try
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!cancellationToken.IsCancellationRequested && IsLoaded && !_pageCleanedUp)
+                            ShowError("Falha ao carregar discos", ex.Message);
+                    });
+                }
+                catch (InvalidOperationException) { }
+            }
+            finally
+            {
+                if (ReferenceEquals(_loadDisksCts, cts))
+                    _loadDisksCts = null;
+                // Cada operação é dona da própria CTS; só a descarta quando terminou.
+                cts.Dispose();
             }
         }
 
@@ -159,8 +209,10 @@ namespace KitLugia.GUI.Pages
 
         private void CmbDisk_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (CmbDisk?.SelectedIndex < 0 || CmbDisk?.SelectedIndex >= _disks?.Count) return;
-            var disk = _disks[CmbDisk.SelectedIndex];
+            var disks = _disks;
+            int index = CmbDisk?.SelectedIndex ?? -1;
+            if (disks == null || index < 0 || index >= disks.Count) return;
+            var disk = disks[index];
 
             decimal unalloc = disk.Partitions.Where(p => p.IsUnallocated).Sum(p => (decimal)p.Size);
             int parts = disk.Partitions.Count(p => !p.IsUnallocated);
@@ -305,7 +357,7 @@ namespace KitLugia.GUI.Pages
             if (part == null || part.IsUnallocated || string.IsNullOrEmpty(part.DriveLetter)) return;
             bool? dirty = await PartitionManager.IsVolumeDirtyAsync(part.DriveLetter);
             // O usuário pode ter trocado de seleção enquanto o fsutil rodava
-            if (dirty == null || part != _selectedPartition) return;
+            if (dirty == null || part != _selectedPartition || !IsLoaded || _pageCleanedUp) return;
             if (dirty == true)
             {
                 TxtDiskInfo.Text += $"\n⚠️ Volume {part.DriveLetter} está SUJO (dirty bit marcado) — rode 🛡️ VERIFICAR ERROS para reparar.";
@@ -342,7 +394,7 @@ namespace KitLugia.GUI.Pages
             try
             {
                 _isUpdatingDisks = true;
-                await Task.Run(() => LoadDisks());
+                await LoadDisksAsync();
                 Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, "Discos carregados com sucesso");
             }
             catch (Exception ex)
@@ -382,20 +434,51 @@ namespace KitLugia.GUI.Pages
             }
         }
 
-        private void RealTimeMonitorTimer_Tick(object? sender, EventArgs e)
+        private async void RealTimeMonitorTimer_Tick(object? sender, EventArgs e)
         {
-            if (ChkAutoRefresh?.IsChecked != true || _isCriticalOperationInProgress || _isUpdatingDisks) return;
+            if (_pageCleanedUp || ChkAutoRefresh?.IsChecked != true || _isCriticalOperationInProgress || _isUpdatingDisks) return;
+            var disks = _disks;
+            int index = CmbDisk?.SelectedIndex ?? -1;
+            if (disks == null || index < 0 || index >= disks.Count) return;
+            var selectedDisk = disks[index];
+            var selectedPartition = _selectedPartition;
+            var cts = new CancellationTokenSource();
+            _autoRefreshCts = cts;
+            var token = cts.Token;
+            _isUpdatingDisks = true;
             try
             {
-                _isUpdatingDisks = true;
-                if (CmbDisk?.SelectedIndex < 0 || CmbDisk?.SelectedIndex >= _disks?.Count) return;
-                var selectedDisk = _disks[CmbDisk.SelectedIndex];
-                foreach (var partition in selectedDisk.Partitions) PartitionManager.RefreshUsage(partition);
-                RenderPartitionBar(selectedDisk, null, _selectedPartition);
+                // RefreshUsage consulta informações dos volumes e pode fazer I/O.
+                // Executar no worker evita bloquear a thread WPF a cada tick do timer.
+                await _usageRefreshGate.WaitAsync(token);
+                try
+                {
+                    await Task.Run(() =>
+                    {
+                        foreach (var partition in selectedDisk.Partitions)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            PartitionManager.RefreshUsage(partition);
+                        }
+                    }, token);
+                }
+                finally
+                {
+                    _usageRefreshGate.Release();
+                }
+                token.ThrowIfCancellationRequested();
+                if (!IsLoaded || _pageCleanedUp || !ReferenceEquals(_disks, disks)) return;
+                RenderPartitionBar(selectedDisk, null, selectedPartition);
                 GridPartitions?.Items.Refresh();
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Erro timer: {ex.Message}"); }
-            finally { _isUpdatingDisks = false; }
+            finally
+            {
+                if (ReferenceEquals(_autoRefreshCts, cts)) _autoRefreshCts = null;
+                cts.Dispose();
+                _isUpdatingDisks = false;
+            }
         }
 
         private void ChkAutoRefresh_CheckedChanged(object sender, RoutedEventArgs e)
@@ -447,10 +530,9 @@ namespace KitLugia.GUI.Pages
 
             // sem esperar os 3 segundos do Task.Delay. Evita NullReferenceException quando
             // _disks é nulificado pelo Cleanup() enquanto o loop ainda está rodando.
-            _usageMonitorCts?.Cancel();
-            _usageMonitorCts?.Dispose();
-            _usageMonitorCts = new CancellationTokenSource();
-            var token = _usageMonitorCts.Token;
+            var cts = new CancellationTokenSource();
+            _usageMonitorCts = cts;
+            var token = cts.Token;
 
             Dispatcher.Invoke(() => BdrLiveBadge.Visibility = Visibility.Visible);
             try
@@ -459,11 +541,25 @@ namespace KitLugia.GUI.Pages
                 {
                     await Task.Delay(3000, token);
                     if (token.IsCancellationRequested) break;
-                    if (active != null) PartitionManager.RefreshUsage(active);
-                    if (target != null) PartitionManager.RefreshUsage(target);
-                    Dispatcher.Invoke(() =>
+                    await _usageRefreshGate.WaitAsync(token);
+                    try
                     {
-                        if (CmbDisk != null && CmbDisk.SelectedIndex >= 0 && _disks != null && CmbDisk.SelectedIndex < _disks.Count)
+                        await Task.Run(() =>
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (active != null) PartitionManager.RefreshUsage(active);
+                            token.ThrowIfCancellationRequested();
+                            if (target != null) PartitionManager.RefreshUsage(target);
+                        }, token);
+                    }
+                    finally
+                    {
+                        _usageRefreshGate.Release();
+                    }
+                    token.ThrowIfCancellationRequested();
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (IsLoaded && !_pageCleanedUp && CmbDisk != null && CmbDisk.SelectedIndex >= 0 && _disks != null && CmbDisk.SelectedIndex < _disks.Count)
                             RenderPartitionBar(_disks[CmbDisk.SelectedIndex], active, target);
                     });
                 }
@@ -474,20 +570,33 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                _isMonitoringUsage = false;
+                if (ReferenceEquals(_usageMonitorCts, cts))
+                {
+                    _usageMonitorCts = null;
+                    _isMonitoringUsage = false;
+                }
+                cts.Dispose();
             }
         }
 
         private void StopUsageMonitor()
         {
-            _usageMonitorCts?.Cancel();
+            var cts = _usageMonitorCts;
+            _usageMonitorCts = null;
+            cts?.Cancel();
             _isMonitoringUsage = false;
             Dispatcher.Invoke(() => BdrLiveBadge.Visibility = Visibility.Collapsed);
         }
 
         private void UpdateProgress(double pct, string? status = null)
         {
-            if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => UpdateProgress(pct, status)); return; }
+            if (!Dispatcher.CheckAccess())
+            {
+                // Callbacks de progresso vêm de operações de disco em workers. Enfileirar
+                // a atualização evita bloquear o worker esperando a thread da interface.
+                Dispatcher.BeginInvoke(new Action(() => UpdateProgress(pct, status)));
+                return;
+            }
             if (ProgOp == null) return;
             if (pct >= 0) { ProgOp.IsIndeterminate = false; ProgOp.Value = pct; }
             if (status != null) { TxtOpStatus.Text = status; TxtStatusBar.Text = status; }
@@ -529,7 +638,7 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnFormat_Click(object sender, RoutedEventArgs e)
         {
-            string taskId = null;
+            string? taskId = null;
             try
             {
                 if (_selectedPartition == null) return;
@@ -617,6 +726,8 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnConfirmShrink_Click(object sender, RoutedEventArgs e)
         {
+            var selected = _selectedPartition;
+            if (selected == null) { ShowError("Inválido", "Selecione uma partição antes de continuar."); return; }
             if (!int.TryParse(TxtShrinkMb.Text, out int shrinkMb) || shrinkMb <= 0) { ShowError("Inválido", "Digite um valor positivo em MB."); return; }
             if (ChkEmergencyPreBoot.IsChecked != true && shrinkMb > _maxShrinkMb) { ShowError("Inválido", $"Máximo para redução normal: {_maxShrinkMb} MB (use Emergency para bypass)."); return; }
             OverlayShrink.Visibility = Visibility.Collapsed;
@@ -629,7 +740,7 @@ namespace KitLugia.GUI.Pages
                     $"1. Modificar o Windows RE via DISM ({shrinkMb}MB de shrink)\n" +
                     $"2. Configurar boot automatico no WinRE\n" +
                     $"3. REINICIAR o sistema\n\n" +
-                    $"Apos o boot, o WinRE executara o diskpart, reduzira {_selectedPartition.DriveLetter}: em {shrinkMb}MB e criara a particao KITLUGIA.\n" +
+                    $"Apos o boot, o WinRE executara o diskpart, reduzira {selected.DriveLetter}: em {shrinkMb}MB e criara a particao KITLUGIA.\n" +
                     $"Quando terminar, o Windows reiniciara normalmente.\n\n" +
                     $"Deseja continuar?",
                     "Emergency Pre-Boot — KitLugia",
@@ -645,10 +756,10 @@ namespace KitLugia.GUI.Pages
                 try
                 {
                     (bool ok, string msg) = await EmergencyUEFIManager.DeployAsync(
-                        (int)_selectedPartition!.DiskIndex,
-                        (int)_selectedPartition.Index,
-                        (long)_selectedPartition.Size,
-                        _selectedPartition.DriveLetter,
+                        (int)selected.DiskIndex,
+                        (int)selected.Index,
+                        (long)selected.Size,
+                        selected.DriveLetter,
                         shrinkMb,
                         WinbootManager.WINBOOT_LABEL,
                         UpdateProgress
@@ -677,15 +788,15 @@ namespace KitLugia.GUI.Pages
 
             SetActionBusy(true, "Redimensionando...", active: _selectedPartition);
 
-            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Reduzindo {_selectedPartition.DriveLetter}", "Partitions");
+            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Reduzindo {selected.DriveLetter}", "Partitions");
 
             try
             {
-                bool ok = await PartitionManager.ShrinkPartition(_selectedPartition!.DiskIndex, _selectedPartition.Index, _selectedPartition.DriveLetter, shrinkMb, UpdateProgress);
+                bool ok = await PartitionManager.ShrinkPartition(selected.DiskIndex, selected.Index, selected.DriveLetter, shrinkMb, UpdateProgress);
                 SetActionBusy(false);
                 Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, ok, ok ? "Volume reduzido com sucesso" : "Falha ao reduzir volume");
                 if (ok) ShowSuccess("Sucesso", "Volume reduzido.");
-                else ShowOpError($"Não foi possível reduzir {_selectedPartition.DriveLetter} em {shrinkMb} MB.");
+                else ShowOpError($"Não foi possível reduzir {selected.DriveLetter} em {shrinkMb} MB.");
             }
             catch (Exception ex)
             {
@@ -807,16 +918,20 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnConfirmExtend_Click(object sender, RoutedEventArgs e)
         {
-            if (!int.TryParse(TxtExtendMb?.Text, out int extendMb)) return;
+            var selected = _selectedPartition;
+            if (selected == null) { ShowError("Inválido", "Selecione uma partição antes de continuar."); return; }
+            var neighbor = _neighborPartition;
+            if (neighbor == null && RadioNeighborRight.IsChecked == true) { ShowError("Inválido", "Selecione uma partição vizinha."); return; }
+            if (!int.TryParse(TxtExtendMb?.Text, out int extendMb) || extendMb <= 0) return;
             OverlayExtend.Visibility = Visibility.Collapsed;
             StartCriticalOperation();
-            string taskId = null;
+            string? taskId = null;
             try {
                 if (RadioUnallocatedRight.IsChecked == true)
                 {
                     SetActionBusy(true, "Estendendo volume...", target: _selectedPartition);
 
-                    taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Estendendo {_selectedPartition.DriveLetter}", "Partitions");
+                    taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Estendendo {selected.DriveLetter}", "Partitions");
 
                     // Escada do Core: Storage API -> IOCTL nativo -> diskpart (com verificação real).
                     // Task.Run OBRIGATÓRIO (03/10/2026): ExtendPartition é async, mas o caminho
@@ -825,15 +940,15 @@ namespace KitLugia.GUI.Pages
                     // executava inteiro na thread de UI -> [UI-FREEZE] de ~5,5 s e janela "Nao
                     // Respondendo". UpdateProgress ja e thread-safe (faz Dispatcher.Invoke).
                     bool ok = await Task.Run(() => PartitionManager.ExtendPartition(
-                        _selectedPartition!.DriveLetter, extendMb, UpdateProgress,
-                        _selectedPartition.DiskIndex, _selectedPartition.Index));
+                        selected.DriveLetter, extendMb, UpdateProgress,
+                        selected.DiskIndex, selected.Index));
 
                     if (!ok)
                     {
                         UpdateProgress(-1, "Extensão nativa recusou. Tentando modo atômico (wimlib: snapshot + recria)...");
                         ok = await Task.Run(() => PartitionManager.AtomicExtendDISM(
-                            _selectedPartition.DiskIndex, _selectedPartition.Index,
-                            _selectedPartition.DriveLetter, UpdateProgress));
+                            selected.DiskIndex, selected.Index,
+                            selected.DriveLetter, UpdateProgress));
                     }
 
                     SetActionBusy(false);
@@ -841,25 +956,25 @@ namespace KitLugia.GUI.Pages
                     Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, ok, ok ? "Volume estendido com sucesso" : "Falha ao estender volume");
 
                     if (ok) ShowSuccess("Sucesso", "Volume estendido com sucesso.");
-                    else ShowOpError($"Não foi possível estender {_selectedPartition.DriveLetter}:.");
+                    else ShowOpError($"Não foi possível estender {selected.DriveLetter}:.");
                 }
-                else if (RadioNeighborRight.IsChecked == true && _neighborPartition != null)
+                else if (RadioNeighborRight.IsChecked == true && neighbor != null)
                 {
                     if (ChkMergeMode.IsChecked == true)
                     {
                         if (!await ShowConfirm("MESCLAR VIZINHA",
-                            $"A partição {_neighborPartition.DriveLetter} será EXCLUÍDA e o conteúdo dela copiado para " +
-                            $"{_selectedPartition.DriveLetter}:\\Arquivos_Mesclados.\n\n" +
+                            $"A partição {neighbor.DriveLetter} será EXCLUÍDA e o conteúdo dela copiado para " +
+                            $"{selected.DriveLetter}:\\Arquivos_Mesclados.\n\n" +
                             "A Engine Atômica ignora o limite de redução do Windows, mas é mais lenta (imagem WIM temporária).\n" +
                             $"Deseja continuar?")) { EndCriticalOperation(); return; }
 
-                        SetActionBusy(true, "Mesclando (Engine Atômica)...", active: _neighborPartition, target: _selectedPartition);
+                        SetActionBusy(true, "Mesclando (Engine Atômica)...", active: neighbor, target: selected);
 
-                        taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Mesclando {_neighborPartition.DriveLetter}", "Partitions");
+                        taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Mesclando {neighbor.DriveLetter}", "Partitions");
 
                         bool mergeOk = await Task.Run(() => PartitionManager.AtomicMergeDISM(
-                            _neighborPartition.DiskIndex, _neighborPartition.Index,
-                            _neighborPartition.DriveLetter, _selectedPartition.DriveLetter, UpdateProgress));
+                            neighbor.DiskIndex, neighbor.Index,
+                            neighbor.DriveLetter, selected.DriveLetter, UpdateProgress));
 
                         SetActionBusy(false);
 
@@ -870,15 +985,15 @@ namespace KitLugia.GUI.Pages
                     }
                     else
                     {
-                        SetActionBusy(true, "Transferindo Espaço...", active: _neighborPartition);
+                        SetActionBusy(true, "Transferindo Espaço...", active: neighbor);
 
                         taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Transferindo Espaço", "Partitions");
 
-                        if (await Task.Run(() => PartitionManager.ShrinkPartition(_neighborPartition.DiskIndex, _neighborPartition.Index, _neighborPartition.DriveLetter, extendMb, UpdateProgress)))
+                        if (await Task.Run(() => PartitionManager.ShrinkPartition(neighbor.DiskIndex, neighbor.Index, neighbor.DriveLetter, extendMb, UpdateProgress)))
                         {
                             bool extOk = await Task.Run(() => PartitionManager.ExtendPartition(
-                                _selectedPartition!.DriveLetter, extendMb, UpdateProgress,
-                                _selectedPartition.DiskIndex, _selectedPartition.Index));
+                                selected.DriveLetter, extendMb, UpdateProgress,
+                                selected.DiskIndex, selected.Index));
                             SetActionBusy(false);
 
                             Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, extOk, extOk ? "Espaço transferido com sucesso" : "Falha ao estender partição principal");
@@ -893,7 +1008,7 @@ namespace KitLugia.GUI.Pages
 
                             Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, "Falha ao transferir espaço");
 
-                            ShowOpError($"Não foi possível reduzir {_neighborPartition.DriveLetter} em {extendMb} MB.");
+                            ShowOpError($"Não foi possível reduzir {neighbor.DriveLetter} em {extendMb} MB.");
                         }
                     }
                 }
@@ -962,8 +1077,10 @@ namespace KitLugia.GUI.Pages
             l = l.Trim().ToUpperInvariant().Replace(":", "");
             if (l.Length != 1 || l[0] < 'A' || l[0] > 'Z') { ShowError("Letra Inválida", "Digite uma única letra de A a Z."); return; }
             if (l == "C") { ShowError("Protegido", "C: é a partição do sistema. Não é possível reatribuí-la."); return; }
+            var selected = _selectedPartition;
+            if (selected == null) return;
             SetActionBusy(true, "Alterando...");
-            bool ok = await PartitionManager.ChangeDriveLetter(_selectedPartition.DriveLetter, l, _selectedPartition.DiskIndex, _selectedPartition.Index);
+            bool ok = await PartitionManager.ChangeDriveLetter(selected.DriveLetter, l, selected.DiskIndex, selected.Index);
             SetActionBusy(false);
             if (ok) ShowSuccess("Sucesso", $"Letra alterada para {l}:.");
             else ShowOpError($"Não foi possível alterar a letra de {_selectedPartition?.DriveLetter}.");
@@ -972,16 +1089,17 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnRename_Click(object sender, RoutedEventArgs e)
         {
-            if (_selectedPartition == null || string.IsNullOrEmpty(_selectedPartition.DriveLetter)) return;
-            string? newName = await ShowInputOverlay("RENOMEAR VOLUME", $"Novo nome do volume {_selectedPartition.DriveLetter}:", _selectedPartition.Label);
+            var selected = _selectedPartition;
+            if (selected == null || string.IsNullOrEmpty(selected.DriveLetter)) return;
+            string? newName = await ShowInputOverlay("RENOMEAR VOLUME", $"Novo nome do volume {selected.DriveLetter}:", selected.Label);
             if (string.IsNullOrWhiteSpace(newName)) return;
             newName = newName.Trim();
             if (newName.Length > 32) { ShowError("Nome Muito Longo", "O rótulo do volume aceita no máximo 32 caracteres."); return; }
             SetActionBusy(true, "Renomeando...");
-            bool ok = await PartitionManager.SetVolumeLabelAsync(_selectedPartition.DriveLetter, newName);
+            bool ok = await PartitionManager.SetVolumeLabelAsync(selected.DriveLetter, newName);
             SetActionBusy(false);
-            if (ok) { ShowSuccess("Sucesso", $"Volume {_selectedPartition.DriveLetter} renomeado para '{newName}'."); LoadDisks(); }
-            else ShowOpError($"Não foi possível renomear {_selectedPartition?.DriveLetter}.");
+            if (ok) { ShowSuccess("Sucesso", $"Volume {selected.DriveLetter} renomeado para '{newName}'."); LoadDisks(); }
+            else ShowOpError($"Não foi possível renomear {selected.DriveLetter}.");
         }
 
         private async void BtnCheckFS_Click(object sender, RoutedEventArgs e)
@@ -1003,12 +1121,15 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnCleanDisk_Click(object sender, RoutedEventArgs e)
         {
-            if (CmbDisk.SelectedIndex < 0) return;
+            if (CmbDisk?.SelectedIndex < 0) return;
             if (!await ShowConfirm("LIMPAR DISCO", "APAGAR TUDO?")) return;
             SetActionBusy(true, "Limpando...");
             try
             {
-                bool ok = await PartitionManager.CleanDisk(_disks[CmbDisk.SelectedIndex].Index);
+                var disks = _disks;
+                int index = CmbDisk?.SelectedIndex ?? -1;
+                if (disks == null || index < 0 || index >= disks.Count) return;
+                bool ok = await PartitionManager.CleanDisk(disks[index].Index);
                 if (ok) ShowSuccess("Limpo", "Disco limpo com sucesso.");
                 else ShowError("Erro", "Falha ao limpar o disco.");
             }
@@ -1025,13 +1146,15 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnConvert_Click(object sender, RoutedEventArgs e)
         {
-            if (CmbDisk.SelectedIndex < 0) return;
-            string t = _disks[CmbDisk.SelectedIndex].PartitionStyle == "GPT" ? "MBR" : "GPT";
+            var disks = _disks;
+            int index = CmbDisk?.SelectedIndex ?? -1;
+            if (disks == null || index < 0 || index >= disks.Count) return;
+            string t = disks[index].PartitionStyle == "GPT" ? "MBR" : "GPT";
             if (!await ShowConfirm("CONVERTER", $"Converter para {t}?")) return;
             SetActionBusy(true, "Convertendo...");
             try
             {
-                await PartitionManager.ConvertDiskStyle(_disks[CmbDisk.SelectedIndex].Index, t);
+                await PartitionManager.ConvertDiskStyle(disks[index].Index, t);
             }
             catch (Exception ex)
             {
@@ -1046,11 +1169,13 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnDiskDetail_Click(object sender, RoutedEventArgs e)
         {
-            if (CmbDisk.SelectedIndex < 0) return;
+            var disks = _disks;
+            int index = CmbDisk?.SelectedIndex ?? -1;
+            if (disks == null || index < 0 || index >= disks.Count) return;
             SetActionBusy(true, "Carregando detalhes...");
             try
             {
-                string d = await PartitionManager.GetDiskDetail(_disks[CmbDisk.SelectedIndex].Index);
+                string d = await PartitionManager.GetDiskDetail(disks[index].Index);
                 TxtOpTitle.Text = "📄 DETALHES DO DISCO";
                 TxtOpDesc.Text = d;
                 PanelProgress.Visibility = Visibility.Collapsed;

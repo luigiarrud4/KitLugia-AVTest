@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 
@@ -9,31 +9,39 @@ namespace KitLugia.Core
         // P/Invoke Constants & Enums
         private const int SystemFileCacheInformation = 21;
         private const int SystemMemoryListInformation = 80;
+        private const int SystemCombinePhysicalMemoryInformation = 130;
         
         // Commands for SystemMemoryListInformation
-        private const int MemoryCaptureAccessedBits = 0;
-        private const int MemoryCaptureAndResetAccessedBits = 1;
         private const int MemoryEmptyWorkingSets = 2;
         private const int MemoryFlushModifiedList = 3;
         private const int MemoryPurgeStandbyList = 4;
         private const int MemoryPurgeLowPriorityStandbyList = 5;
-        private const int MemoryCommandMax = 6;
 
         /// <summary>ERROR_NOT_ALL_ASSIGNED: AdjustTokenPrivileges devolveu TRUE mas o privilegio nao foi atribuido.</summary>
         private const int ERROR_NOT_ALL_ASSIGNED = 1300;
 
-        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        // SIZE_T deve acompanhar a arquitetura do processo (4 bytes em x86, 8 em x64).
+        // O alinhamento sequencial padrao reproduz o layout nativo do Windows.
+        [StructLayout(LayoutKind.Sequential)]
         private struct SYSTEM_FILECACHE_INFORMATION
         {
-            public long CurrentSize;
-            public long PeakSize;
-            public int PageFaultCount;
-            public long MinimumWorkingSet;
-            public long MaximumWorkingSet;
-            public long CurrentSizeIncludingTransitionInPages;
-            public long PeakSizeIncludingTransitionInPages;
-            public int TransitionRePurposedCount;
-            public int Flags;
+            public UIntPtr CurrentSize;
+            public UIntPtr PeakSize;
+            public uint PageFaultCount;
+            public UIntPtr MinimumWorkingSet;
+            public UIntPtr MaximumWorkingSet;
+            public UIntPtr CurrentSizeIncludingTransitionInPages;
+            public UIntPtr PeakSizeIncludingTransitionInPages;
+            public uint TransitionRePurposedCount;
+            public uint Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORY_COMBINE_INFORMATION_EX
+        {
+            public IntPtr Handle;
+            public UIntPtr PagesCombined;
+            public uint Flags;
         }
 
         [DllImport("ntdll.dll")]
@@ -85,7 +93,7 @@ namespace KitLugia.Core
         private static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out long lpLuid);
 
         [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+        private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, IntPtr NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
@@ -105,17 +113,15 @@ namespace KitLugia.Core
         private const int SE_PRIVILEGE_ENABLED = 0x00000002;
         private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
         private const uint TOKEN_QUERY = 0x0008;
+        private const int PREVIOUS_STATE_BUFFER_SIZE = 1024;
 
         public enum CleaningMode
         {
             Leve = 0,     // Barely noticeable
             Normal = 1,   // Standard (default)
-            Alta = 2,     // Slight freeze
-            Bruta = 3     // System freeze - maximum clean
+            Alta = 2,     // Purga da standby list
+            Bruta = 3     // Purga agressiva da standby; sem trim indiscriminado de processos
         }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 
         // -- TRIM DE WORKING SET POR PROCESSO ------------------------------------
         // Por que NAO usar SetProcessWorkingSetSize(-1,-1) para "limpar RAM" de UM
@@ -133,6 +139,7 @@ namespace KitLugia.Core
         private const uint PROCESS_VM_READ = 0x0010;
         private const int ERROR_ACCESS_DENIED = 5;
         private const int ERROR_INVALID_PARAMETER = 87;
+        private const int ERROR_INVALID_DATA = 13;
 
         /// <summary>
         /// O processo atual roda elevado (Administrador)? O KitLugia SEMPRE roda como
@@ -172,9 +179,6 @@ namespace KitLugia.Core
 
         [DllImport("psapi.dll", SetLastError = true)]
         private static extern bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS counters, uint cb);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize, uint dwFlags);
 
         // ATENCAO: em winnt.h os campos de memoria sao SIZE_T (8 bytes em x64), entao
         // a struct tem 72 bytes. Com 40 bytes a API responde ERROR_INSUFFICIENT_BUFFER
@@ -307,7 +311,7 @@ namespace KitLugia.Core
         /// </summary>
         public static bool TryGetStandbyListByPriorityMB(out long[] byPriorityMB)
         {
-            byPriorityMB = null;
+            byPriorityMB = null!;
             if (!TryGetMemoryListInfo(out var info)) return false;
 
             byPriorityMB = new[]
@@ -389,15 +393,18 @@ namespace KitLugia.Core
         {
             ntStatus = -1;
 
-            if (!EnablePrivilege("SeProfileSingleProcessPrivilege"))
+            if (!TryAcquirePrivilege("SeProfileSingleProcessPrivilege", out var privilege, out int privilegeError))
             {
                 Logger.LogWarning("Memory", "Purge de standby: SeProfileSingleProcessPrivilege ausente " +
-                    "(ERROR_NOT_ALL_ASSIGNED) — a operacao exige rodar como administrador.");
+                    $"ou nao habilitavel (Win32 {privilegeError}). O token elevado nao recebeu esse privilegio.");
                 return false;
             }
 
-            ntStatus = ExecuteMemoryCommand(MemoryPurgeStandbyList);
-            return ntStatus == 0;
+            using (privilege)
+            {
+                ntStatus = ExecuteMemoryCommand(MemoryPurgeStandbyList);
+                return ntStatus == 0;
+            }
         }
 
         /// <summary>Wrapper antigo: so o efeito, sem diagnostico.</summary>
@@ -408,28 +415,40 @@ namespace KitLugia.Core
 
         public static MemoryInfo GetMemoryStats()
         {
-            var m = new MEMORYSTATUSEX();
-            m.dwLength = (uint)Marshal.SizeOf(m);
-            GlobalMemoryStatusEx(ref m);
+            if (!TryGetMemoryStats(out var stats, out int error))
+                throw new InvalidOperationException($"GlobalMemoryStatusEx falhou (Win32 {error}).");
+            return stats;
+        }
+
+        public static bool TryGetMemoryStats(out MemoryInfo stats, out int win32Error)
+        {
+            stats = default;
+            win32Error = 0;
+            var m = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            if (!GlobalMemoryStatusEx(ref m))
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                return false;
+            }
+
+            if (m.ullTotalPhys == 0 || m.ullAvailPhys > m.ullTotalPhys)
+            {
+                win32Error = ERROR_INVALID_DATA;
+                return false;
+            }
 
             double total = m.ullTotalPhys;
-            double avail = m.ullAvailPhys;
-            double used = total - avail;
-            
-            // ðŸ”¥ CORREÃ‡ÃƒO: Usar dwMemoryLoad da API do Windows em vez de calcular manualmente
-            // dwMemoryLoad é o mesmo valor que o Windows Task Manager mostra
-            // Isso garante consistência entre TrayIcon e Task Manager
-            int percent = (int)m.dwMemoryLoad;
-
-            return new MemoryInfo
+            double available = m.ullAvailPhys;
+            stats = new MemoryInfo
             {
-                Percent = percent,
+                Percent = (int)Math.Clamp(m.dwMemoryLoad, 0u, 100u),
                 TotalBytes = m.ullTotalPhys,
                 AvailBytes = m.ullAvailPhys,
-                TotalGB = m.ullTotalPhys / (1024.0 * 1024.0 * 1024.0),
-                FreeGB = m.ullAvailPhys / (1024.0 * 1024.0 * 1024.0),
-                UsedGB = used / (1024.0 * 1024.0 * 1024.0)
+                TotalGB = total / (1024.0 * 1024.0 * 1024.0),
+                FreeGB = available / (1024.0 * 1024.0 * 1024.0),
+                UsedGB = (total - available) / (1024.0 * 1024.0 * 1024.0)
             };
+            return true;
         }
 
         /// <summary>
@@ -493,21 +512,15 @@ namespace KitLugia.Core
                 if (!EmptyWorkingSet(h))
                 {
                     int err = Marshal.GetLastWin32Error();
-                    // Fallback SUAVE: reduz o teto pela metade (nao libera tudo de uma
-                    // vez -- SetProcessWorkingSetSize(-1,-1) dispara page-fault storm).
-                    // So faz sentido se a medicao funcionou (before > 0).
-                    bool ok = false;
-                    if (before > 0)
-                    {
-                        long half = (long)(before * 1024 * 1024 * 0.5);
-                        ok = SetProcessWorkingSetSizeEx(h, (IntPtr)(-1), (IntPtr)half, 0);
-                    }
-                    if (!ok)
-                        return new ProcessTrimResult(false, "EmptyWorkingSet falhou (erro " + err + ")", before, before);
+                    // Nao tentar SetProcessWorkingSetSizeEx com Minimum=-1 e
+                    // Maximum=metade do working set: esse par e inconsistente
+                    // (minimo > maximo) e pode alterar limites sem efetuar trim.
+                    return new ProcessTrimResult(false, "EmptyWorkingSet falhou (erro " + err + ")", before, before);
                 }
 
                 double after = ReadWorkingSetMB(h);
-                return new ProcessTrimResult(true, "ok", before, after);
+                string message = before < 0 || after < 0 ? "trim concluido; medicao indisponivel" : "ok";
+                return new ProcessTrimResult(true, message, before, after);
             }
             finally
             {
@@ -543,92 +556,246 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) Optimize() => Optimize(CleaningMode.Normal);
 
-        public static (bool Success, string Message) Optimize(CleaningMode mode)
+        public sealed record AdvancedCleaningSettings(
+            bool WorkingSet = true,
+            bool SystemFileCache = true,
+            bool StandbyPriority0 = true,
+            bool StandbyList = false,
+            bool ModifiedList = false,
+            bool CombineLists = true);
+
+        private const string AdvancedSettingsKey = @"Software\KitLugia\AdvancedRamClean";
+
+        public static AdvancedCleaningSettings LoadAdvancedCleaningSettings()
         {
             try
             {
-                EnablePrivilege("SeProfileSingleProcessPrivilege");
-                EnablePrivilege("SeIncreaseQuotaPrivilege");
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AdvancedSettingsKey);
+                int Read(string name, int fallback) => Convert.ToInt32(key?.GetValue(name, fallback) ?? fallback);
+                return new AdvancedCleaningSettings(
+                    WorkingSet: Read("WorkingSet", 1) == 1,
+                    SystemFileCache: Read("SystemFileCache", 1) == 1,
+                    StandbyPriority0: Read("StandbyPriority0", 1) == 1,
+                    StandbyList: Read("StandbyList", 0) == 1,
+                    ModifiedList: Read("ModifiedList", 0) == 1,
+                    CombineLists: Read("CombineLists", 1) == 1);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("Memory", $"Nao foi possivel ler preferencias avancadas; usando padroes seguros: {ex.Message}");
+                return new AdvancedCleaningSettings();
+            }
+        }
 
-                // â”€â”€ LEVE: Just empty working sets (nem sente) â”€â”€
-                ExecuteMemoryCommand(MemoryEmptyWorkingSets);
+        public static (bool Success, string Message) Optimize(CleaningMode mode)
+            => Optimize(mode, LoadAdvancedCleaningSettings());
+
+        public static (bool Success, string Message) Optimize(CleaningMode mode, AdvancedCleaningSettings settings)
+        {
+            if (!Enum.IsDefined(mode))
+                return (false, "Modo de limpeza invalido.");
+            if (settings == null)
+                return (false, "Configuracoes de limpeza ausentes.");
+
+            var failures = new List<string>();
+            var completed = new List<string>();
+            using var privilegeScope = new PrivilegeScope();
+
+            bool RequirePrivilege(string name, string label)
+            {
+                if (privilegeScope.TryEnable(name, out int error)) return true;
+                string reason = error == ERROR_NOT_ALL_ASSIGNED
+                    ? "nao consta no token do administrador (ERROR_NOT_ALL_ASSIGNED)"
+                    : $"nao foi possivel habilitar (Win32 {error})";
+                failures.Add($"{label}: privilegio {name} {reason}.");
+                return false;
+            }
+
+            void RunMemoryCommand(int command, string label, string? privilege = null)
+            {
+                if (privilege != null && !RequirePrivilege(privilege, label)) return;
+                int status = ExecuteMemoryCommand(command);
+                if (status == 0) completed.Add(label);
+                else failures.Add($"{label}: NTSTATUS 0x{unchecked((uint)status):X8}.");
+            }
+
+            try
+            {
+                // Leve: o comando global do Windows esvazia working sets. Opcao explicita.
+                if (settings.WorkingSet)
+                    RunMemoryCommand(MemoryEmptyWorkingSets, "Working Sets", "SeProfileSingleProcessPrivilege");
 
                 if (mode >= CleaningMode.Normal)
                 {
-                    // â”€â”€ NORMAL: + Flush modified list + System file cache â”€â”€
-                    var cacheInfo = new SYSTEM_FILECACHE_INFORMATION
+                    if (settings.SystemFileCache && RequirePrivilege("SeIncreaseQuotaPrivilege", "System File Cache"))
                     {
-                        MinimumWorkingSet = -1,
-                        MaximumWorkingSet = -1
-                    };
+                        var cacheInfo = new SYSTEM_FILECACHE_INFORMATION
+                        {
+                            MinimumWorkingSet = UIntPtr.Size == 8 ? new UIntPtr(ulong.MaxValue) : new UIntPtr(uint.MaxValue),
+                            MaximumWorkingSet = UIntPtr.Size == 8 ? new UIntPtr(ulong.MaxValue) : new UIntPtr(uint.MaxValue)
+                        };
+                        int size = Marshal.SizeOf<SYSTEM_FILECACHE_INFORMATION>();
+                        IntPtr buffer = Marshal.AllocHGlobal(size);
+                        try
+                        {
+                            Marshal.StructureToPtr(cacheInfo, buffer, false);
+                            int status = NtSetSystemInformation(SystemFileCacheInformation, buffer, size);
+                            if (status == 0) completed.Add("System File Cache");
+                            else failures.Add($"System File Cache: NTSTATUS 0x{unchecked((uint)status):X8}.");
+                        }
+                        finally { Marshal.FreeHGlobal(buffer); }
+                    }
 
-                    int size = Marshal.SizeOf(cacheInfo);
-                    IntPtr pCacheInfo = Marshal.AllocHGlobal(size);
-                    Marshal.StructureToPtr(cacheInfo, pCacheInfo, true);
-                    try { NtSetSystemInformation(SystemFileCacheInformation, pCacheInfo, size); }
-                    finally { Marshal.FreeHGlobal(pCacheInfo); }
+                    if (settings.ModifiedList)
+                        RunMemoryCommand(MemoryFlushModifiedList, "Modified Page List");
 
-                    ExecuteMemoryCommand(MemoryFlushModifiedList);
+                    if (settings.CombineLists)
+                    {
+                        if (!RequirePrivilege("SeProfileSingleProcessPrivilege", "Combine Memory Lists"))
+                        {
+                            // O motivo detalhado ja foi registrado por RequirePrivilege.
+                        }
+                        else
+                        {
+                            var combine = new MEMORY_COMBINE_INFORMATION_EX();
+                            int combineSize = Marshal.SizeOf<MEMORY_COMBINE_INFORMATION_EX>();
+                            IntPtr combineBuffer = Marshal.AllocHGlobal(combineSize);
+                            try
+                            {
+                                Marshal.StructureToPtr(combine, combineBuffer, false);
+                                int status = NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, combineBuffer, combineSize);
+                                combine = Marshal.PtrToStructure<MEMORY_COMBINE_INFORMATION_EX>(combineBuffer);
+                                if (status == 0) completed.Add($"Combine Memory Lists ({combine.PagesCombined.ToUInt64()} paginas)");
+                                else failures.Add($"Combine Memory Lists: NTSTATUS 0x{unchecked((uint)status):X8}.");
+                            }
+                            finally { Marshal.FreeHGlobal(combineBuffer); }
+                        }
+                    }
                 }
 
                 if (mode >= CleaningMode.Alta)
                 {
-                    // â”€â”€ ALTA: + Purge standby list (leve travada) â”€â”€
-                    ExecuteMemoryCommand(MemoryPurgeStandbyList);
+                    if (settings.StandbyList)
+                        RunMemoryCommand(MemoryPurgeStandbyList, "Standby List", "SeProfileSingleProcessPrivilege");
+                    else if (settings.StandbyPriority0)
+                        RunMemoryCommand(MemoryPurgeLowPriorityStandbyList, "Low-priority Standby List", "SeProfileSingleProcessPrivilege");
                 }
 
-                if (mode >= CleaningMode.Bruta)
-                {
-                    // â”€â”€ BRUTA: + Low priority standby + shrink all processes â”€â”€
-                    ExecuteMemoryCommand(MemoryPurgeLowPriorityStandbyList);
-
-                    // Shrink working sets of all accessible processes
-                    try
-                    {
-                        foreach (var proc in Process.GetProcesses())
-                        {
-                            try
-                            {
-                                SetProcessWorkingSetSize(proc.Handle, (IntPtr)(-1), (IntPtr)(-1));
-                            }
-                            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                            finally { proc.Dispose(); }
-                        }
-                    }
-                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                }
-
-                string[] modeNames = { "Leve", "Normal", "Alta", "Bruta" };
-                return (true, $"Memória otimizada ({modeNames[(int)mode]})");
+                // MemoryPurgeStandbyList (4) ja inclui as prioridades baixas;
+                // repetir o comando 5 no modo Bruta nao libera paginas adicionais.
             }
             catch (Exception ex)
             {
-                return (false, $"Erro na otimização: {ex.Message}");
+                failures.Add(ex.Message);
             }
+
+            string summary = completed.Count > 0 ? "Concluido: " + string.Join(", ", completed) : "Nenhuma operacao foi concluida";
+            if (failures.Count > 0)
+            {
+                string message = summary + ". Falhas: " + string.Join(" | ", failures);
+                Logger.LogWarning("Memory", message);
+                return (false, message);
+            }
+
+            if (completed.Count == 0)
+                return (false, "Nenhuma operacao habilitada para este modo. Verifique as preferencias avancadas.");
+
+            return (true, $"Memoria otimizada ({mode}): {summary}.");
         }
 
         /// <summary>
-        /// Habilita um privilegio no token do processo.
-        ///
-        /// Retorna <c>false</c> quando o privilegio NAO foi atribuido.
-        /// Isso importa porque <c>AdjustTokenPrivileges</c> devolve TRUE mesmo
-        /// nesse caso: quem denuncia e <c>GetLastError()</c> == 1300
-        /// (ERROR_NOT_ALL_ASSIGNED). A versao anterior ignorava os dois e devolvia
-        /// void, entao a falha so aparecia depois, como STATUS_PRIVILEGE_NOT_HELD
-        /// na API errada — exatamente o mesmo modo de falha que a analise do ISLC
-        /// encontrou nele (docs/ISLC_VS_KITLUGIA_COMPARISON.md secao 1.2).
+        /// Habilita um privilegio no token elevado e preserva o estado anterior.
+        /// AdjustTokenPrivileges pode retornar TRUE com ERROR_NOT_ALL_ASSIGNED;
+        /// nesse caso o privilegio nao existe no token e nao ha como inventa-lo.
+        /// Quando habilitado, o estado anterior e restaurado ao descartar o lease.
         /// </summary>
-        private static bool EnablePrivilege(string privilegeName)
+        private sealed class PrivilegeLease : IDisposable
         {
-            IntPtr hToken;
-            if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hToken))
-                return false;
+            private IntPtr _token;
+            private IntPtr _previousState;
+            private readonly uint _previousStateLength;
 
+            internal PrivilegeLease(IntPtr token, IntPtr previousState, uint previousStateLength)
+            {
+                _token = token;
+                _previousState = previousState;
+                _previousStateLength = previousStateLength;
+            }
+
+            public void Dispose()
+            {
+                if (_token == IntPtr.Zero) return;
+                try
+                {
+                    if (_previousState != IntPtr.Zero && _previousStateLength >= sizeof(int) &&
+                        Marshal.ReadInt32(_previousState) > 0)
+                    {
+                        Marshal.SetLastPInvokeError(0);
+                        if (!AdjustTokenPrivileges(_token, false, _previousState, 0,
+                                IntPtr.Zero, IntPtr.Zero))
+                            Logger.LogWarning("Memory", $"Nao foi possivel restaurar o estado anterior de um privilegio (Win32 {Marshal.GetLastWin32Error()}).");
+                        else if (Marshal.GetLastWin32Error() == ERROR_NOT_ALL_ASSIGNED)
+                            Logger.LogWarning("Memory", "O Windows nao restaurou integralmente o estado anterior de um privilegio (ERROR_NOT_ALL_ASSIGNED).");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning("Memory", $"Falha ao restaurar privilegio: {ex.Message}");
+                }
+                finally
+                {
+                    if (_previousState != IntPtr.Zero) Marshal.FreeHGlobal(_previousState);
+                    CloseHandle(_token);
+                    _previousState = IntPtr.Zero;
+                    _token = IntPtr.Zero;
+                }
+            }
+        }
+
+        /// <summary>Escopo de privilégios: habilita cada privilégio uma vez e restaura todos no Dispose.</summary>
+        private sealed class PrivilegeScope : IDisposable
+        {
+            private readonly Dictionary<string, PrivilegeLease> _leases = new(StringComparer.OrdinalIgnoreCase);
+
+            public bool TryEnable(string privilegeName, out int error)
+            {
+                if (_leases.ContainsKey(privilegeName))
+                {
+                    error = 0;
+                    return true;
+                }
+                if (!TryAcquirePrivilege(privilegeName, out var lease, out error)) return false;
+                _leases.Add(privilegeName, lease!);
+                return true;
+            }
+
+            public void Dispose()
+            {
+                foreach (var lease in _leases.Values.Reverse()) lease.Dispose();
+                _leases.Clear();
+            }
+        }
+
+        private static bool TryAcquirePrivilege(string privilegeName, out PrivilegeLease? lease, out int error)
+        {
+            lease = null;
+            error = 0;
+            if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out IntPtr token))
+            {
+                error = Marshal.GetLastWin32Error();
+                return false;
+            }
+
+            IntPtr newState = IntPtr.Zero;
+            IntPtr previousState = IntPtr.Zero;
+            IntPtr returnLength = IntPtr.Zero;
             try
             {
-                long luid;
-                if (!LookupPrivilegeValue(string.Empty, privilegeName, out luid))
+                if (!LookupPrivilegeValue(string.Empty, privilegeName, out long luid))
+                {
+                    error = Marshal.GetLastWin32Error();
                     return false;
+                }
 
                 var tp = new TOKEN_PRIVILEGES
                 {
@@ -636,22 +803,50 @@ namespace KitLugia.Core
                     Luid = luid,
                     Attributes = SE_PRIVILEGE_ENABLED
                 };
-
-                if (!AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero))
+                int stateSize = Marshal.SizeOf<TOKEN_PRIVILEGES>();
+                newState = Marshal.AllocHGlobal(stateSize);
+                previousState = Marshal.AllocHGlobal(PREVIOUS_STATE_BUFFER_SIZE);
+                returnLength = Marshal.AllocHGlobal(sizeof(uint));
+                Marshal.WriteInt32(returnLength, 0);
+                Marshal.StructureToPtr(tp, newState, false);
+                Marshal.SetLastPInvokeError(0);
+                bool adjusted = AdjustTokenPrivileges(token, false, newState, PREVIOUS_STATE_BUFFER_SIZE,
+                    previousState, returnLength);
+                error = Marshal.GetLastWin32Error();
+                uint previousLength = unchecked((uint)Marshal.ReadInt32(returnLength));
+                if (previousLength > PREVIOUS_STATE_BUFFER_SIZE)
+                {
+                    error = ERROR_INVALID_DATA;
                     return false;
+                }
+                if (!adjusted || error == ERROR_NOT_ALL_ASSIGNED)
+                {
+                    // Se o Windows aplicou parcialmente a alteração, desfaz antes de sair.
+                    if (adjusted && previousLength > 0)
+                    {
+                        using var rollback = new PrivilegeLease(token, previousState, previousLength);
+                        token = IntPtr.Zero;
+                        previousState = IntPtr.Zero;
+                    }
+                    return false;
+                }
 
-                // TRUE nao significa sucesso: 1300 = privilegio nao atribuido.
-                return Marshal.GetLastWin32Error() != ERROR_NOT_ALL_ASSIGNED;
+                lease = new PrivilegeLease(token, previousState, previousLength);
+                token = IntPtr.Zero;
+                previousState = IntPtr.Zero;
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
+                error = ex.HResult;
                 return false;
             }
             finally
             {
-                // OpenProcessToken NAO e pseudo-handle: fechar sempre (vazava 1
-                // token por chamada - rodava 2x por limpeza de RAM no tray).
-                CloseHandle(hToken);
+                if (newState != IntPtr.Zero) Marshal.FreeHGlobal(newState);
+                if (previousState != IntPtr.Zero) Marshal.FreeHGlobal(previousState);
+                if (returnLength != IntPtr.Zero) Marshal.FreeHGlobal(returnLength);
+                if (token != IntPtr.Zero) CloseHandle(token);
             }
         }
 

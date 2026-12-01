@@ -60,6 +60,8 @@ unsafe extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn ReadFile(h: isize, buf: *mut u8, bytes: u32, read: *mut u32, ov: *mut u8) -> i32;
     fn SetFilePointerEx(h: isize, dist: i64, new_pos: *mut i64, method: u32) -> i32;
+    #[cfg(test)]
+    pub(super) fn GetLastError() -> u32;
 }
 
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -382,7 +384,15 @@ fn parse_record(buf: &[u8], pool: &mut Vec<u16>) -> Option<(u32, u64, u64, u16, 
                     }
                     let parent_u32 = (parent & 0x0000_0000_FFFF_FFFF) as u32;
                     best_rank = rank;
-                    best = Some((parent_u32, size, last_write, fl, name_off, nlen as u16, rank));
+                    best = Some((
+                        parent_u32,
+                        size,
+                        last_write,
+                        fl,
+                        name_off,
+                        nlen as u16,
+                        rank,
+                    ));
                 }
             }
         }
@@ -651,11 +661,15 @@ fn read_table(device: &str) -> Result<Volume, i32> {
     let rec0_ref: &[u8] = rec0;
     let mut pos = le16(rec0_ref, 0x14).unwrap_or(0) as usize;
     while pos + 16 <= rec0_ref.len() {
-        let Some(kind) = le32(rec0_ref, pos) else { break };
+        let Some(kind) = le32(rec0_ref, pos) else {
+            break;
+        };
         if kind == ATTR_END {
             break;
         }
-        let Some(length) = le32(rec0_ref, pos + 4) else { break };
+        let Some(length) = le32(rec0_ref, pos + 4) else {
+            break;
+        };
         let length = length as usize;
         if length < 16 || pos + length > rec0_ref.len() {
             break;
@@ -855,9 +869,7 @@ pub(crate) fn scan_volume_data(root: &str, progress: ProgressFn) -> Result<Volum
                             if !read_aligned(h, offset, bytes, &mut buffer) {
                                 return Err(-6);
                             }
-                            for (index, record) in buffer[..bytes]
-                                .chunks_exact_mut(bpr)
-                                .enumerate()
+                            for (index, record) in buffer[..bytes].chunks_exact_mut(bpr).enumerate()
                             {
                                 if !fixup_record(record) {
                                     continue;
@@ -872,8 +884,15 @@ pub(crate) fn scan_volume_data(root: &str, progress: ProgressFn) -> Result<Volum
                                     }
                                     continue;
                                 }
-                                if let Some((parent, size, last_write, flags, name_off, name_len, rank)) =
-                                    parse_record(record, &mut part.names)
+                                if let Some((
+                                    parent,
+                                    size,
+                                    last_write,
+                                    flags,
+                                    name_off,
+                                    name_len,
+                                    rank,
+                                )) = parse_record(record, &mut part.names)
                                 {
                                     part.entries.push(Entry {
                                         rec,
@@ -938,8 +957,7 @@ pub(crate) fn scan_volume_data(root: &str, progress: ProgressFn) -> Result<Volum
     // and size to their base record. Only the base records the
     // extensions point at are located, so no table-sized map is built.
     if !extensions.is_empty() {
-        let wanted: std::collections::HashSet<u32> =
-            extensions.iter().map(|x| x.base).collect();
+        let wanted: std::collections::HashSet<u32> = extensions.iter().map(|x| x.base).collect();
         let mut base_pos: std::collections::HashMap<u32, usize> =
             std::collections::HashMap::with_capacity(wanted.len());
         for (i, e) in entries.iter().enumerate() {
@@ -1064,6 +1082,61 @@ pub(crate) fn resolve_prefix_recs(data: &VolumeData, prefixes: &[Vec<u16>]) -> V
         prefix_recs.push(if ok { cur } else { PREFIX_NOT_FOUND });
     }
     prefix_recs
+}
+
+/// Calcula o tamanho recursivo de cada prefixo sem materializar entradas no
+/// processo .NET. Reparse points sao ignorados para nao seguir junctions e
+/// duplicar arvores; cada record e visitado no maximo uma vez por prefixo.
+pub(crate) fn folder_sizes(data: &VolumeData, prefixes: &[Vec<u16>]) -> Vec<i64> {
+    let roots = resolve_prefix_recs(data, prefixes);
+    let mut results = Vec::with_capacity(roots.len());
+    let mut stack = Vec::<u32>::new();
+
+    for root in roots {
+        if root == PREFIX_NOT_FOUND || root as usize >= data.record_count {
+            results.push(-1);
+            continue;
+        }
+
+        // So' diretorios realmente visitados entram no set. Zerar um vetor
+        // do tamanho de toda a MFT para cada pasta-alvo tornava N alvos em
+        // O(N * record_count), mesmo quando cada arvore era pequena.
+        let mut visited = std::collections::HashSet::<u32>::new();
+        stack.clear();
+        stack.push(root);
+        visited.insert(root);
+        let mut total = 0u64;
+
+        while let Some(parent) = stack.pop() {
+            let Some(start) = data.start.get(parent as usize + 1).copied() else {
+                continue;
+            };
+            let Some(end) = data.start.get(parent as usize + 2).copied() else {
+                continue;
+            };
+            let begin = start as usize;
+            let end = (end as usize).min(data.entries.len());
+            if begin > end {
+                continue;
+            }
+
+            for child in &data.entries[begin..end] {
+                if child.flags & 0x2 != 0 {
+                    continue; // F_REPARSE
+                }
+                if child.flags & 0x1 != 0 {
+                    if (child.rec as usize) < data.record_count && visited.insert(child.rec) {
+                        stack.push(child.rec);
+                    }
+                } else {
+                    total = total.saturating_add(child.size);
+                }
+            }
+        }
+
+        results.push(total.min(i64::MAX as u64) as i64);
+    }
+    results
 }
 
 // Resolve prefixos, faz BFS e emite o blob — opera sobre um VolumeData ja
@@ -1195,7 +1268,14 @@ pub unsafe extern "C" fn mft_scan_ffi_ex(
     progress: Option<unsafe extern "C" fn(u32, u64, u64)>,
 ) -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        mft_scan_impl(volume_root, prefixes, out_buf, out_capacity, progress, false)
+        mft_scan_impl(
+            volume_root,
+            prefixes,
+            out_buf,
+            out_capacity,
+            progress,
+            false,
+        )
     })) {
         Ok(v) => v,
         Err(_) => -1000,
@@ -1218,6 +1298,70 @@ pub unsafe extern "C" fn mft_scan_index_ffi(
         mft_scan_impl(volume_root, prefixes, out_buf, out_capacity, progress, true)
     })) {
         Ok(v) => v,
+        Err(_) => -1000,
+    }
+}
+
+/// Calcula tamanhos de pastas diretamente no Rust. O buffer de saida e um
+/// array de i64 com um valor por prefixo; -1 indica prefixo nao localizado.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mft_folder_sizes_ffi(
+    volume_root: *const u16,
+    prefixes: *const u16,
+    out_buf: *mut i64,
+    out_count: i32,
+    progress: Option<unsafe extern "C" fn(u32, u64, u64)>,
+) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        if volume_root.is_null()
+            || prefixes.is_null()
+            || out_count < 0
+            || (out_count > 0 && out_buf.is_null())
+        {
+            return -1;
+        }
+        let root = match read_wide(volume_root).and_then(|v| String::from_utf16(&v).ok()) {
+            Some(v) => v,
+            None => return -1,
+        };
+        let all = match read_wide(prefixes) {
+            Some(v) => v,
+            None => return -1,
+        };
+        let mut parts = Vec::new();
+        for raw in split_wide(&all, b';' as u16) {
+            let mut comps = Vec::new();
+            for c in split_wide(raw, b'/' as u16) {
+                if !c.is_empty() {
+                    comps.extend_from_slice(c);
+                    comps.push(b'/' as u16);
+                }
+            }
+            if !comps.is_empty() {
+                comps.pop();
+            }
+            parts.push(comps);
+        }
+        if parts.is_empty() {
+            parts.push(Vec::new());
+        }
+        if parts.len() != out_count as usize {
+            return -1;
+        }
+
+        let sizes = crate::mft_index::scan_folder_sizes_indexed(&root, &parts, progress);
+        match sizes {
+            Ok(values) if values.len() == parts.len() => {
+                if !values.is_empty() {
+                    std::ptr::copy_nonoverlapping(values.as_ptr(), out_buf, values.len());
+                }
+                values.len() as i32
+            }
+            Ok(_) => -1,
+            Err(code) => code,
+        }
+    })) {
+        Ok(value) => value,
         Err(_) => -1000,
     }
 }
@@ -1289,6 +1433,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "le o $MFT real do C: e exige acesso ao volume bruto (execute em sessão elevada)"]
     fn scan_real_c() {
         let root: Vec<u16> = "C:".encode_utf16().chain(std::iter::once(0)).collect();
         let pre: Vec<u16> = "Users/Lugia;Program Files;Windows/System32/config"
@@ -1296,7 +1441,14 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         let mut buf = vec![0u8; 512 * 1024 * 1024];
-        let rc = unsafe { mft_scan_ffi(root.as_ptr(), pre.as_ptr(), buf.as_mut_ptr(), buf.len() as i32) };
+        let rc = unsafe {
+            mft_scan_ffi(
+                root.as_ptr(),
+                pre.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+            )
+        };
         assert!(rc > 0, "rc={}", rc);
         let cnt = u32::from_le_bytes(buf[..4].try_into().unwrap());
         assert_eq!(cnt, 3);
@@ -1317,10 +1469,15 @@ mod tests {
             }
         }
         println!("entries={} dirs={} reparse={} bytes={}", n, dirs, reps, rc);
-        assert!(n > 1000, "expected many entries under the prefixes, got {}", n);
+        assert!(
+            n > 1000,
+            "expected many entries under the prefixes, got {}",
+            n
+        );
     }
 
     #[test]
+    #[ignore = "usa o volume bruto C: para medir o tamanho do buffer (execute em sessão elevada)"]
     fn buffer_too_small() {
         let root: Vec<u16> = "C:".encode_utf16().chain(std::iter::once(0)).collect();
         let pre: Vec<u16> = "Users".encode_utf16().chain(std::iter::once(0)).collect();
@@ -1337,7 +1494,14 @@ mod tests {
         let root: Vec<u16> = "Q:".encode_utf16().chain(std::iter::once(0)).collect();
         let pre: Vec<u16> = "Users".encode_utf16().chain(std::iter::once(0)).collect();
         let mut buf = vec![0u8; 1024 * 1024];
-        let rc = unsafe { mft_scan_ffi(root.as_ptr(), pre.as_ptr(), buf.as_mut_ptr(), buf.len() as i32) };
+        let rc = unsafe {
+            mft_scan_ffi(
+                root.as_ptr(),
+                pre.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+            )
+        };
         assert!(rc < 0 && rc > -1000, "rc={}", rc);
         println!("rc={}", rc);
     }

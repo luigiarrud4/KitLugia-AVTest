@@ -18,6 +18,7 @@ namespace KitLugia.GUI.Pages
     {
         private string _currentQuery = "";
         private CancellationTokenSource? _cts;
+        private bool _cleanedUp;
 
         // Filtro por tipo (Tudo/Páginas/Tweaks/Ações/Serviços) + debounce da barra da página.
         private string _typeFilter = "all";
@@ -42,9 +43,10 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
             _typingTimer?.Stop();
             _cts?.Cancel();
-            _cts?.Dispose();
             _cts = null;
             this.Unloaded -= GlobalSearchPage_Unloaded;
             this.DataContext = null;
@@ -57,6 +59,7 @@ namespace KitLugia.GUI.Pages
 
         public void UpdateSearch(string query)
         {
+            if (_cleanedUp) return;
             _currentQuery = query ?? string.Empty;
 
             // A barra lateral do MainWindow chama UpdateSearch a cada debounce: espelha o
@@ -67,9 +70,8 @@ namespace KitLugia.GUI.Pages
             _updatingBox = false;
 
             _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = new CancellationTokenSource();
-            var token = _cts.Token;
+            var cts = new CancellationTokenSource();
+            _cts = cts;
 
             // Busca sincrona no indice em memoria (<2ms p/ ~700 itens), SEM teto:
             // a lista e virtualizada (so materializa o visivel) e os estados vao
@@ -83,7 +85,7 @@ namespace KitLugia.GUI.Pages
             UpdateChipCounts();
             ApplyTypeFilter();
 
-            LoadToggleStates(token);
+            _ = LoadToggleStatesAsync(cts);
         }
 
         /// <summary>Contagem por tipo nos chips (Tudo/Páginas/Tweaks/Ações/Serviços).</summary>
@@ -179,33 +181,47 @@ namespace KitLugia.GUI.Pages
         /// Batch: 1 passada de estados com TTL p/ todos os toggles (nunca 1 scan Guardian
         /// por item/tecla como antes).
         /// </summary>
-        private void LoadToggleStates(CancellationToken token)
+        private async Task LoadToggleStatesAsync(CancellationTokenSource cts)
         {
             var toggleItems = _allResults.Where(r => r.IsToggle).ToList();
-            if (toggleItems.Count == 0) return;
-
-            _ = Task.Run(() =>
+            try
             {
-                try
+                if (toggleItems.Count == 0) return;
+                var token = cts.Token;
+                var states = await Task.Run(() =>
                 {
-                    var states = SearchEngine.GetStates();
-
+                    var results = new List<(GlobalSearchResult Item, bool Active)>();
+                    var snapshot = SearchEngine.GetStates();
                     foreach (var item in toggleItems)
                     {
-                        if (token.IsCancellationRequested) break;
-
+                        token.ThrowIfCancellationRequested();
                         try
                         {
-                            if (!string.IsNullOrEmpty(item.StateKey) && states.TryGetValue(item.StateKey, out bool s))
-                                item.IsActive = s;
+                            if (!string.IsNullOrEmpty(item.StateKey) && snapshot.TryGetValue(item.StateKey, out bool s))
+                                results.Add((item, s));
                             else if (item.CheckState != null)
-                                item.IsActive = item.CheckState.Invoke();
+                                results.Add((item, item.CheckState.Invoke()));
                         }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                        catch (Exception ex) { Logger.LogWarning("GlobalSearch.State", ex.Message); }
                     }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            }, token);
+                    return results;
+                }, token);
+
+                if (token.IsCancellationRequested || _cleanedUp) return;
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (_cleanedUp || token.IsCancellationRequested || !ReferenceEquals(_cts, cts)) return;
+                    foreach (var (item, active) in states)
+                        item.IsActive = active;
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Logger.LogError("GlobalSearch.LoadToggleStates", ex.ToString()); }
+            finally
+            {
+                if (ReferenceEquals(_cts, cts)) _cts = null;
+                cts.Dispose();
+            }
         }
 
         private async void BtnExecute_Click(object sender, RoutedEventArgs e)

@@ -40,6 +40,9 @@ namespace KitLugia.GUI.Pages
         private readonly List<string> _logLines = new();
         private Process? _tunnelProcess;
         private PlayitTunnelAdapter? _playitAdapter;
+        private Action<string>? _playitLogHandler;
+        private Action<string>? _playitTunnelHandler;
+        private bool _pageCleanedUp;
 
         public ServerPage()
         {
@@ -74,6 +77,7 @@ namespace KitLugia.GUI.Pages
                 {
                     string output = await proc.StandardOutput.ReadToEndAsync();
                     await proc.WaitForExitAsync();
+                    if (_pageCleanedUp || !IsLoaded) return;
 
                     ports = await Task.Run(() =>
                     {
@@ -101,6 +105,7 @@ namespace KitLugia.GUI.Pages
                         }
                         return result;
                     });
+                    if (_pageCleanedUp || !IsLoaded) return;
                 }
 
                 // Prioriza portas do Minecraft (javaw, minecraft)
@@ -212,10 +217,12 @@ namespace KitLugia.GUI.Pages
                 {
                     // Criar tunnel automático primeiro
                     await CreateTunnelAsync();
+                    if (_pageCleanedUp || !IsLoaded) return;
                     
                     // Testar automaticamente se o servidor está funcionando
                     Log("🧪 Testando automaticamente se o servidor está acessível...");
                     bool autoTest = await TestConnectionAsync("localhost", _minecraftPort, 3000);
+                    if (_pageCleanedUp || !IsLoaded) return;
                     
                     if (autoTest)
                     {
@@ -235,6 +242,7 @@ namespace KitLugia.GUI.Pages
                 }
                 catch (Exception ex)
                 {
+                    if (_pageCleanedUp || !IsLoaded) return;
                     Log($"❌ Erro ao iniciar: {ex.Message}");
                     
                     _isRunning = false;
@@ -254,20 +262,41 @@ namespace KitLugia.GUI.Pages
 
         private async Task CreateTunnelAsync()
         {
+            var playitAdapter = new PlayitTunnelAdapter();
             try
             {
                 Log("🚀 Iniciando túnel Playit.gg (foco em um método só)...");
                 
                 // Usar apenas Playit.gg - sem fallbacks
-                var playitAdapter = new PlayitTunnelAdapter();
-                playitAdapter.OnLogMessage += (msg) => Log(msg);
-                playitAdapter.OnTunnelCreated += (url) => {
-                    _currentEndpoint = url;
-                    if (TxtEndpoint != null) TxtEndpoint.Text = _currentEndpoint;
+                _playitLogHandler = msg => { if (!_pageCleanedUp) Log(msg); };
+                _playitTunnelHandler = url =>
+                {
+                    if (_pageCleanedUp) return;
+                    void ApplyEndpoint()
+                    {
+                        if (_pageCleanedUp || !IsLoaded) return;
+                        _currentEndpoint = url;
+                        if (TxtEndpoint != null) TxtEndpoint.Text = _currentEndpoint;
+                    }
+
+                    if (Dispatcher.CheckAccess()) ApplyEndpoint();
+                    else if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                        Dispatcher.BeginInvoke(new Action(ApplyEndpoint));
                 };
+                playitAdapter.OnLogMessage += _playitLogHandler;
+                playitAdapter.OnTunnelCreated += _playitTunnelHandler;
                 
                 // Iniciar túnel Playit.gg
                 var tunnelResult = await playitAdapter.CreatePlayitTunnelAsync(_minecraftPort);
+                // A página pode ser descarregada enquanto o adaptador procura/baixa
+                // o executável ou aguarda a URL. Não ressuscitar um túnel após Cleanup.
+                if (_pageCleanedUp)
+                {
+                    playitAdapter.OnLogMessage -= _playitLogHandler;
+                    playitAdapter.OnTunnelCreated -= _playitTunnelHandler;
+                    playitAdapter.Dispose();
+                    return;
+                }
                 if (!tunnelResult.Success)
                 {
                     Log($"❌ Playit.gg falhou: {tunnelResult.Message}");
@@ -289,11 +318,24 @@ namespace KitLugia.GUI.Pages
                 Log($"🎮 Seus amigos conectarão usando: {_currentEndpoint}");
                 Log($"💡 Foco em Playit.gg - método único!");
                 
-                // Guardar referência para cleanup
+                // Substituir túnel anterior sem deixar handlers/recursos vivos.
+                if (_playitAdapter != null)
+                {
+                    if (_playitLogHandler != null) _playitAdapter.OnLogMessage -= _playitLogHandler;
+                    if (_playitTunnelHandler != null) _playitAdapter.OnTunnelCreated -= _playitTunnelHandler;
+                    _playitAdapter.StopTunnel();
+                    _playitAdapter.Dispose();
+                }
                 _playitAdapter = playitAdapter;
             }
             catch (Exception ex)
             {
+                if (_pageCleanedUp)
+                {
+                    playitAdapter.Dispose();
+                    return;
+                }
+                playitAdapter.Dispose();
                 Log($"❌ Erro ao criar túnel Playit.gg: {ex.Message}");
                 throw new Exception($"Falha ao configurar servidor: {ex.Message}");
             }
@@ -327,6 +369,7 @@ namespace KitLugia.GUI.Pages
         private async Task CreateDirectIpEndpointAsync()
         {
             var publicIp = await GetPublicIPAsync();
+            if (_pageCleanedUp || !IsLoaded) return;
             if (!string.IsNullOrEmpty(publicIp))
             {
                 _currentEndpoint = $"{publicIp}:{_minecraftPort}";
@@ -371,11 +414,14 @@ namespace KitLugia.GUI.Pages
 
                 // Verificar se localtunnel está instalado
                 string? localtunnelPath = await FindLocaltunnelPathAsync();
+                if (_pageCleanedUp || !IsLoaded) return;
                 if (string.IsNullOrEmpty(localtunnelPath))
                 {
                     Log("❌ localtunnel não encontrado. Instalando automaticamente...");
                     await InstallLocaltunnelAsync();
+                    if (_pageCleanedUp || !IsLoaded) return;
                     localtunnelPath = await FindLocaltunnelPathAsync();
+                    if (_pageCleanedUp || !IsLoaded) return;
                     
                     if (string.IsNullOrEmpty(localtunnelPath))
                     {
@@ -405,47 +451,23 @@ namespace KitLugia.GUI.Pages
 
                 _tunnelProcess = Process.Start(startInfo);
                 
-                if (_tunnelProcess != null)
+                if (_tunnelProcess is { } tunnelProcess)
                 {
                     Log($"🚀 Tunnel iniciado na porta {_minecraftPort}");
                     
-                    // Ler output para encontrar URL
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            string output = await _tunnelProcess.StandardOutput.ReadToEndAsync();
-                            string error = await _tunnelProcess.StandardError.ReadToEndAsync();
-                            
-                            // Procurar URL no output
-                            var urlMatch = System.Text.RegularExpressions.Regex.Match(output, @"https?://([a-zA-Z0-9.-]+\.loca\.lt)");
-                            if (urlMatch.Success)
-                            {
-                                string tunnelHost = urlMatch.Groups[1].Value; // Pega só o host sem https://
-                                _currentEndpoint = $"{tunnelHost}:{_minecraftPort}";
-                                
-                                Dispatcher.Invoke(() =>
-                                {
-                                    if (TxtEndpoint != null) TxtEndpoint.Text = _currentEndpoint;
-                                    Log($"✅ Tunnel criado: {_currentEndpoint}");
-                                    Log($"📋 Envie para seus amigos: {_currentEndpoint}");
-                                    Log($"🎮 Seus amigos conectarão usando: {_currentEndpoint}");
-                                });
-                            }
-                            else
-                            {
-                                Dispatcher.Invoke(() => Log("⚠️ Aguardando URL do tunnel..."));
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Dispatcher.Invoke(() => Log($"❌ Erro ao ler tunnel: {ex.Message}"));
-                        }
-                    });
+                    // O processo permanece ativo enquanto o tunnel funciona; ReadToEnd
+                    // só retorna no encerramento. Ler linhas publica a URL assim que aparece.
+                    tunnelProcess.OutputDataReceived += (_, args) => HandleTunnelOutput(tunnelProcess, args.Data, isError: false);
+                    tunnelProcess.ErrorDataReceived += (_, args) => HandleTunnelOutput(tunnelProcess, args.Data, isError: true);
+                    tunnelProcess.BeginOutputReadLine();
+                    tunnelProcess.BeginErrorReadLine();
+                    _ = ObserveTunnelExitAsync(tunnelProcess);
                 }
             }
             catch (Exception ex)
             {
+                StopTunnel();
+                if (_pageCleanedUp || !IsLoaded) return;
                 Log($"❌ Erro ao iniciar tunnel: {ex.Message}");
                 MessageBox.Show(
                     $"Erro ao iniciar tunnel:\n{ex.Message}",
@@ -461,9 +483,13 @@ namespace KitLugia.GUI.Pages
             {
                 var psi = new ProcessStartInfo
                 {
-                    FileName = "cmd.exe",
-                    Arguments = "/c npm root -g",
+                    // `npm root -g` retorna a pasta node_modules global, que não
+                    // contém o nome do pacote e portanto nunca detectava localtunnel.
+                    // `where lt` verifica o shim executável realmente invocável.
+                    FileName = "where.exe",
+                    Arguments = "lt",
                     RedirectStandardOutput = true,
+                    RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
@@ -472,12 +498,15 @@ namespace KitLugia.GUI.Pages
                 if (proc != null)
                 {
                     string output = await proc.StandardOutput.ReadToEndAsync();
+                    string error = await proc.StandardError.ReadToEndAsync();
                     await proc.WaitForExitAsync();
-                    
-                    if (output.Contains("localtunnel"))
+
+                    if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(output))
                     {
-                        return "localtunnel";
+                        return output.Trim().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
                     }
+                    if (!string.IsNullOrWhiteSpace(error))
+                        Logger.Log($"[ServerPage] where lt: {error.Trim()}");
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -502,9 +531,13 @@ namespace KitLugia.GUI.Pages
                 using var proc = Process.Start(psi);
                 if (proc != null)
                 {
-                    string output = await proc.StandardOutput.ReadToEndAsync();
-                    string error = await proc.StandardError.ReadToEndAsync();
+                    // Ler ambos os pipes simultaneamente evita que npm bloqueie ao
+                    // preencher stderr enquanto a GUI ainda aguarda stdout.
+                    Task<string> outputTask = proc.StandardOutput.ReadToEndAsync();
+                    Task<string> errorTask = proc.StandardError.ReadToEndAsync();
                     await proc.WaitForExitAsync();
+                    string output = await outputTask;
+                    string error = await errorTask;
                     
                     Log($"📦 Instalação: {output}");
                     if (!string.IsNullOrEmpty(error))
@@ -521,17 +554,79 @@ namespace KitLugia.GUI.Pages
 
         private void StopTunnel()
         {
+            var process = _tunnelProcess;
+            _tunnelProcess = null;
+            if (process == null) return;
+
             try
             {
-                if (_tunnelProcess != null && !_tunnelProcess.HasExited)
+                if (!process.HasExited)
                 {
-                    _tunnelProcess.Kill();
-                    _tunnelProcess.Dispose();
-                    _tunnelProcess = null;
+                    process.Kill(entireProcessTree: true);
                     Log("⏹️ Tunnel parado.");
                 }
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"[ServerPage] Falha ao encerrar tunnel: {ex.Message}"); }
+            finally { process.Dispose(); }
+        }
+
+        private void HandleTunnelOutput(Process process, string? line, bool isError)
+        {
+            if (string.IsNullOrWhiteSpace(line) || _pageCleanedUp || !ReferenceEquals(_tunnelProcess, process))
+                return;
+
+            var urlMatch = System.Text.RegularExpressions.Regex.Match(
+                line, @"https?://([a-zA-Z0-9.-]+\.loca\.lt)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (urlMatch.Success)
+            {
+                string endpoint = $"{urlMatch.Groups[1].Value}:{_minecraftPort}";
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (_pageCleanedUp || !IsLoaded || !ReferenceEquals(_tunnelProcess, process)) return;
+                        _currentEndpoint = endpoint;
+                        if (TxtEndpoint != null) TxtEndpoint.Text = endpoint;
+                        Log($"✅ Tunnel criado: {endpoint}");
+                        Log($"📋 Envie para seus amigos: {endpoint}");
+                        Log($"🎮 Seus amigos conectarão usando: {endpoint}");
+                    }));
+                }
+                catch (InvalidOperationException) { }
+                return;
+            }
+
+            if (isError || line.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("warning", StringComparison.OrdinalIgnoreCase))
+                Log($"Tunnel: {line}");
+        }
+
+        private async Task ObserveTunnelExitAsync(Process process)
+        {
+            try
+            {
+                await process.WaitForExitAsync();
+                int exitCode = process.ExitCode;
+                if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!ReferenceEquals(_tunnelProcess, process)) return;
+                    _tunnelProcess = null;
+                    if (!_pageCleanedUp && IsLoaded)
+                        Log($"⚠️ Tunnel encerrou (código {exitCode}).");
+                });
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            catch (Exception ex)
+            {
+                if (!_pageCleanedUp) Log($"Falha ao monitorar o processo do tunnel: {ex.Message}");
+            }
+            finally
+            {
+                process.Dispose();
+            }
         }
 
         // ─── Testar Conexão ───────────────────────────────────────────────
@@ -555,9 +650,11 @@ namespace KitLugia.GUI.Pages
                 
                 // Teste 1: Conexão local (localhost)
                 bool localTest = await TestConnectionAsync("localhost", _minecraftPort, 3000);
+                if (_pageCleanedUp || !IsLoaded) return;
                 
                 // Teste 2: Conexão IP público
                 var publicIp = await GetPublicIPAsync();
+                if (_pageCleanedUp || !IsLoaded) return;
                 bool publicTest = false;
                 if (!string.IsNullOrEmpty(publicIp))
                 {
@@ -592,6 +689,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
+                if (_pageCleanedUp || !IsLoaded) return;
                 Log($"❌ Erro no teste: {ex.Message}");
                 MessageBox.Show(
                     $"Erro durante o teste:\n{ex.Message}",
@@ -616,7 +714,7 @@ namespace KitLugia.GUI.Pages
 
         // ─── Copiar Endereço ────────────────────────────────────────────────
 
-        private void BtnCopy_Click(object sender, RoutedEventArgs e)
+        private async void BtnCopy_Click(object sender, RoutedEventArgs e)
         {
             if (string.IsNullOrEmpty(_currentEndpoint))
             {
@@ -631,8 +729,9 @@ namespace KitLugia.GUI.Pages
             if (BtnCopy != null)
             {
                 BtnCopy.Content = "✅ Copiado!";
-                _ = Task.Delay(1500).ContinueWith(_ =>
-                    Dispatcher.Invoke(() => BtnCopy.Content = orig));
+                await Task.Delay(1500);
+                if (!_pageCleanedUp && IsLoaded && BtnCopy != null)
+                    BtnCopy.Content = orig;
             }
         }
 
@@ -656,23 +755,25 @@ namespace KitLugia.GUI.Pages
         {
             try
             {
+                if (_pageCleanedUp) return;
+                if (!Dispatcher.CheckAccess())
+                {
+                    if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                        Dispatcher.BeginInvoke(new Action(() => Log(message)));
+                    return;
+                }
+
                 string ts = DateTime.Now.ToString("HH:mm:ss");
                 string entry = $"[{ts}] {message}";
 
-                lock (_logLines)
-                {
-                    _logLines.Add(entry);
-                    if (_logLines.Count > MaxLogLines)
-                        _logLines.RemoveRange(0, _logLines.Count - MaxLogLines);
-                }
+                _logLines.Add(entry);
+                if (_logLines.Count > MaxLogLines)
+                    _logLines.RemoveRange(0, _logLines.Count - MaxLogLines);
 
-                Dispatcher.Invoke(() =>
-                {
-                    if (TxtLog == null) return;
-                    TxtLog.Text += "\n" + entry;
-                    if (TxtLogCount != null) TxtLogCount.Text = _logLines.Count.ToString();
-                    LogScroller?.ScrollToEnd();
-                });
+                if (TxtLog == null) return;
+                TxtLog.Text += "\n" + entry;
+                if (TxtLogCount != null) TxtLogCount.Text = _logLines.Count.ToString();
+                LogScroller?.ScrollToEnd();
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -717,15 +818,21 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_pageCleanedUp) return;
+            _pageCleanedUp = true;
             StopTunnel();
             
             // Parar Playit.gg se estiver ativo
             if (_playitAdapter != null)
             {
+                if (_playitLogHandler != null) _playitAdapter.OnLogMessage -= _playitLogHandler;
+                if (_playitTunnelHandler != null) _playitAdapter.OnTunnelCreated -= _playitTunnelHandler;
                 _playitAdapter.StopTunnel();
                 _playitAdapter.Dispose();
                 _playitAdapter = null;
             }
+            _playitLogHandler = null;
+            _playitTunnelHandler = null;
             
             _currentEndpoint = "";
             _minecraftPort = 0;

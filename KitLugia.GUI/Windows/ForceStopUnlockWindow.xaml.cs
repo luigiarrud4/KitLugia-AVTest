@@ -76,7 +76,7 @@ namespace KitLugia.GUI.Windows
         {
             if (_isAnalyzing) return;
 
-            string path = TxtPath.Text?.Trim();
+            string? path = TxtPath.Text?.Trim();
             if (string.IsNullOrEmpty(path)) return;
 
             _isAnalyzing = true;
@@ -203,7 +203,7 @@ namespace KitLugia.GUI.Windows
 
         private async Task ReAnalyze()
         {
-            string path = TxtPath.Text?.Trim();
+            string? path = TxtPath.Text?.Trim();
             if (string.IsNullOrEmpty(path)) return;
 
             try

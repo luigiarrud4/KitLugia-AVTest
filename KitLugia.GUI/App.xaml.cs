@@ -216,13 +216,18 @@ namespace KitLugia.GUI
                     if (!KitLugia.GUI.Services.DotNetDirectInstaller.IsDesktopRuntimeInstalled("10") &&
                         !KitLugia.GUI.Services.DotNetDirectInstaller.IsDesktopRuntimeInstalled("8"))
                     {
-                        await Dispatcher.InvokeAsync(async () =>
-                        {
-                            await KitLugia.GUI.Services.DotNetDirectInstaller.PromptAndInstallDirectAsync(Current.MainWindow);
-                        });
+                        // InvokeAsync(Func<Task>) retorna uma operação cujo resultado
+                        // também é uma Task. Aguardar só a operação externa deixa a
+                        // instalação em andamento sem observação pelo chamador.
+                        Task installTask = await Dispatcher.InvokeAsync(
+                            () => KitLugia.GUI.Services.DotNetDirectInstaller.PromptAndInstallDirectAsync());
+                        await installTask;
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    KitLugia.Core.Logger.LogError("Startup .NET Runtime check", ex.ToString());
+                }
             });
 
             // Garante o auto-start em TODOS os métodos (Registry Run + pasta Startup + Task

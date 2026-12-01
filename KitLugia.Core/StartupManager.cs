@@ -1430,7 +1430,7 @@ namespace KitLugia.Core
                         }
                         else
                         {
-                            string fallbackName = GetFileNameFromCommandLine(startupApp.FullCommand);
+                            string fallbackName = GetFileNameFromCommandLine(startupApp.FullCommand ?? "");
                             key.SetValue(fallbackName, valueToSet, RegistryValueKind.Binary);
                             actionsTaken.Add($"StartupApproved[{fallbackName}]");
                             // Also try appName.lnk variant
@@ -1440,6 +1440,7 @@ namespace KitLugia.Core
                             }
                         }
                     }
+                    anyActionTaken = true;
 
                     // Also write to HKLM variant (in case the app has both)
                     if (resolvedRegHive == "HKCU")
@@ -1455,7 +1456,6 @@ namespace KitLugia.Core
                         catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                     }
 
-                    anyActionTaken = true;
                 }
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
@@ -1481,6 +1481,7 @@ namespace KitLugia.Core
 
                                 runKey.DeleteValue(resolvedValueName, throwOnMissingValue: false);
                                 actionsTaken.Add($"Run value salvo em backup e deletado");
+                                anyActionTaken = true;
                             }
                         }
                     }
@@ -1509,6 +1510,7 @@ namespace KitLugia.Core
                                 using var restoreKey = restoreBase.OpenSubKey(savedPath, writable: true) ?? restoreBase.CreateSubKey(savedPath);
                                 restoreKey.SetValue(savedValueName, savedCommand, RegistryValueKind.String);
                                 actionsTaken.Add($"Run value restaurado do backup: {savedHive}\\{savedPath}\\{savedValueName}");
+                                anyActionTaken = true;
 
                                 // Remove os valores de backup após restaurar
                                 backupKey.DeleteValue(appName + "__RunCommand", false);
@@ -2666,23 +2668,23 @@ namespace KitLugia.Core
                     string pkg = packageFamilyName.Replace("'", "''");
                     string cmd = $"$p = Get-AppxPackage -PackageTypeFilter All | Where-Object {{ $_.PackageFamilyName -eq '{pkg}' }}; if ($p) {{ $p.InstallLocation -join '|' }}";
 
-                    var psi = new ProcessStartInfo
+                    // ProcessRunner drena stdout/stderr em paralelo e aplica timeout
+                    // também ao processo filho. ReadToEnd sequencial aqui podia bloquear
+                    // antes de WaitForExit se PowerShell enchesse o pipe de stderr.
+                    var (exitCode, outText, errText) = ProcessRunner.Run(
+                        "powershell.exe",
+                        $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{cmd}\"",
+                        PackageQueryTimeoutMs);
+                    if (exitCode == 0)
                     {
-                        FileName = "powershell.exe",
-                        Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{cmd}\"",
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-
-                    using var p = Process.Start(psi);
-                    if (p == null) return list;
-                    string? outText = p.StandardOutput.ReadToEnd();
-                    string? errText = p.StandardError.ReadToEnd();
-                    if (!p.WaitForExit(PackageQueryTimeoutMs)) { try { p.Kill(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); } }
-                    joined = (outText ?? "").Trim();
-                    if (string.IsNullOrWhiteSpace(joined)) joined = null;
+                        joined = outText.Trim();
+                        if (string.IsNullOrWhiteSpace(joined)) joined = null;
+                    }
+                    else
+                    {
+                        Logger.LogWarning("GetAllPackagedAppInstallLocations",
+                            $"PowerShell terminou com código {exitCode}: {(string.IsNullOrWhiteSpace(errText) ? outText : errText)}");
+                    }
                 }
                 catch { Logger.LogWarning("Unknown", "GetAllPackagedAppInstallLocations failed"); }
 

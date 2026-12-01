@@ -526,7 +526,7 @@ namespace KitLugia.Core.UninstallTools
                         if (NormalizeFolderKey(nome) != alvo) continue;
 
                         // A pasta precisa SER do app: contem um executavel na raiz.
-                        string exe = FindExecutableIn(pasta);
+                        string? exe = FindExecutableIn(pasta);
                         if (exe == null) continue;
 
                         program.InstallLocation = pasta;

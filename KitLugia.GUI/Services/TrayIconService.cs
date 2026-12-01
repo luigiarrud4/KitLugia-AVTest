@@ -27,12 +27,12 @@ namespace KitLugia.GUI.Services
             catch (Exception ex) { LogOnce(key, ex); }
         }
 
-        public static void LogOnce(string key, Exception ex)
+        public static void LogOnce(string key, Exception? ex)
         {
             if (!_lastFailed.TryGetValue(key, out bool lastFailed) || !lastFailed)
             {
                 _lastFailed[key] = true;
-                KitLugia.Core.Logger.Log($"⚠️ {key}: {ex.GetType().Name} — {ex.Message}");
+                KitLugia.Core.Logger.Log($"⚠️ {key}: {ex?.GetType().Name ?? "Falha"} — {ex?.Message ?? "sem detalhes"}");
             }
         }
 
@@ -88,11 +88,26 @@ namespace KitLugia.GUI.Services
         public const string ExplorerWindowClass = "CabinetWClass";
 
         // --- Invisibilidade temporária de janela (Turbo Explorer sem pular a tela) ---
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+        // Get/SetWindowLongPtr sao aliases de Get/SetWindowLong em Win32.
+        // Importar literalmente *Ptr falha em processos x86 porque esse export
+        // nao existe nessa arquitetura.
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW", ExactSpelling = true, SetLastError = true)]
+        private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", ExactSpelling = true, SetLastError = true)]
+        private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        public static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex)
+            => IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : new IntPtr(GetWindowLong32(hWnd, nIndex));
+
+        public static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong)
+            => IntPtr.Size == 8 ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong) : new IntPtr(SetWindowLong32(hWnd, nIndex, dwNewLong.ToInt32()));
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -120,7 +135,7 @@ namespace KitLugia.GUI.Services
                 if (Environment.OSVersion.Version.Build < 22000) return false;
                 uint size = 0;
                 GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref size);
-                if (size == 0) return false;
+                if (size < 8 || size > int.MaxValue) return false;
                 IntPtr buffer = Marshal.AllocHGlobal((int)size);
                 try
                 {
@@ -130,8 +145,10 @@ namespace KitLugia.GUI.Services
                     uint remaining = size;
                     while (remaining > 0)
                     {
+                    if (remaining < 8) return false;
                         int relationship = Marshal.ReadInt32(ptr);
                         uint entrySize = (uint)Marshal.ReadInt32(ptr, 4);
+                    if (entrySize < 8 || entrySize > remaining) return false;
                         if (relationship == RelationProcessorCore)
                         {
                             byte efficiencyClass = Marshal.ReadByte(ptr, 9);
@@ -790,15 +807,15 @@ namespace KitLugia.GUI.Services
         [StructLayout(LayoutKind.Sequential)]
         public struct PROCESSOR_NUMBER { public ushort Group; public byte Number; public byte Reserved; }
 
-        public static HashSet<int> GetECoreProcessorNumbers()
+        public static HashSet<(ushort Group, byte Number)> GetECoreProcessorNumbers()
         {
-            var result = new HashSet<int>();
+            var result = new HashSet<(ushort Group, byte Number)>();
             try
             {
                 if (Environment.OSVersion.Version.Build < 22000) return result;
                 uint size = 0;
                 GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref size);
-                if (size == 0) return result;
+                if (size < 8 || size > int.MaxValue) return result;
                 IntPtr buffer = Marshal.AllocHGlobal((int)size);
                 try
                 {
@@ -807,15 +824,31 @@ namespace KitLugia.GUI.Services
                     uint remaining = size;
                     while (remaining > 0)
                     {
+                        if (remaining < 8) break;
                         int relationship = Marshal.ReadInt32(ptr);
                         uint entrySize = (uint)Marshal.ReadInt32(ptr, 4);
+                        if (entrySize < 8 || entrySize > remaining) break;
                         if (relationship == RelationProcessorCore)
                         {
                             byte efficiencyClass = Marshal.ReadByte(ptr, 9);
                             if (efficiencyClass > 0)
                             {
-                                ulong mask = (ulong)Marshal.ReadIntPtr(ptr + 32);
-                                for (int i = 0; i < 64; i++) { if ((mask & (1UL << i)) != 0) result.Add(i); }
+                                ushort groupCount = unchecked((ushort)Marshal.ReadInt16(ptr, 30));
+                                int groupMaskSize = IntPtr.Size == 8 ? 16 : 12;
+                                int masksOffset = 32;
+                                if (groupCount == 0 || masksOffset + (long)groupCount * groupMaskSize > entrySize)
+                                    break;
+                                for (int groupIndex = 0; groupIndex < groupCount; groupIndex++)
+                                {
+                                    IntPtr groupMask = ptr + masksOffset + groupIndex * groupMaskSize;
+                                    ulong mask = unchecked((ulong)Marshal.ReadIntPtr(groupMask).ToInt64());
+                                    ushort group = unchecked((ushort)Marshal.ReadInt16(groupMask, IntPtr.Size));
+                                    for (byte number = 0; number < 64; number++)
+                                    {
+                                        if ((mask & (1UL << number)) != 0)
+                                            result.Add((group, number));
+                                    }
+                                }
                             }
                         }
                         remaining -= entrySize;
@@ -847,7 +880,7 @@ namespace KitLugia.GUI.Services
                         {
                             IntPtr hThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID);
                             if (hThread == IntPtr.Zero) continue;
-                            try { if (GetThreadIdealProcessorEx(hThread, out var procNum) && eCores.Contains(procNum.Number)) count++; }
+                            try { if (GetThreadIdealProcessorEx(hThread, out var procNum) && eCores.Contains((procNum.Group, procNum.Number))) count++; }
                             finally { CloseHandle(hThread); }
                         }
                     }
@@ -884,6 +917,8 @@ namespace KitLugia.GUI.Services
 
     public class TrayIconService : IDisposable
     {
+        private int _disposeStarted;
+        private bool _sessionEndingSubscribed;
         private NotifyIcon? _trayIcon;
         private DispatcherTimer _monitorTimer;
         private Icon? _currentIcon;
@@ -1082,6 +1117,22 @@ namespace KitLugia.GUI.Services
         // Settings
         public bool AutoCleanEnabled { get; set; } = false;
         public int AutoCleanThresholdPercent { get; set; } = 80;
+
+        public void SetAutoCleanThresholdPercent(int value)
+        {
+            AutoCleanThresholdPercent = Math.Clamp(value, 50, 95);
+            try
+            {
+                using var key = Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\AdvancedRamClean");
+                key?.SetValue("AutoReductLimit", AutoCleanThresholdPercent);
+            }
+            catch (Exception ex) { Logger.LogWarning("Memory", $"Nao foi possivel persistir o limite de auto-limpeza: {ex.Message}"); }
+            SaveSettings();
+        }
+        public int AutoCleanMinIntervalSeconds { get; private set; } = 30;
+        public int MemoryWarningLevel { get; private set; } = 70;
+        public int MemoryDangerLevel { get; private set; } = 90;
+        private DateTime _lastAutoCleanUtc = DateTime.MinValue;
         private int _monitorIntervalSeconds = 60;
         public int MonitorIntervalSeconds
         {
@@ -2101,7 +2152,7 @@ namespace KitLugia.GUI.Services
 
                     ApplyGameBoostMenuState(itemGameBoost);
                 }
-                catch (Exception ex) { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                catch (Exception) { Logger.LogWarning("Unknown", "Exception suppressed"); }
             };
 
             return menu;
@@ -2182,7 +2233,7 @@ namespace KitLugia.GUI.Services
                 var st = KitLugia.Core.MemoryOptimizer.GetMemoryStats();
                 return $"RAM {st.UsedGB:0.0}/{st.TotalGB:0.0} GB · {st.Percent}%";
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 Logger.LogWarning("Unknown", "Exception suppressed");
                 return "—";
@@ -2242,9 +2293,12 @@ namespace KitLugia.GUI.Services
                         Attributes = Win32Api.SE_PRIVILEGE_ENABLED
                     };
 
-                    if (!Win32Api.AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero))
+                    Marshal.SetLastPInvokeError(0);
+                    bool adjusted = Win32Api.AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                    int privilegeError = Marshal.GetLastWin32Error();
+                    if (!adjusted || privilegeError == 1300)
                     {
-                        KitLugia.Core.Logger.Log("⚠️ Falha ao ajustar privilégio SeDebugPrivilege");
+                        KitLugia.Core.Logger.Log($"⚠️ SeDebugPrivilege não habilitado (ok={adjusted}, erro={privilegeError}{(privilegeError == 1300 ? ", ERROR_NOT_ALL_ASSIGNED" : "")})");
                     }
                     else
                     {
@@ -2275,6 +2329,7 @@ namespace KitLugia.GUI.Services
 
         public void Initialize()
         {
+            if (System.Threading.Volatile.Read(ref _disposeStarted) != 0) return;
             // GUARDA DE IDEMPOTÊNCIA: Initialize() só pode produzir UM NotifyIcon, UM
             // watchdog e UM _monitorTimer. Sem esta trava, um segundo start da página
             // (ou a recuperação de health check) criava um ícone fantasma na bandeja
@@ -2352,10 +2407,14 @@ namespace KitLugia.GUI.Services
 
             // Context Menu — build after icon is visible
             var menu = BuildTrayContextMenu();
-            _trayIcon.ContextMenuStrip = menu;
+            if (_trayIcon != null)
+            {
+                _trayIcon.ContextMenuStrip = menu;
 
-            // Double-click to open main window
-            _trayIcon.DoubleClick += (s, e) => OnOpenMainWindow?.Invoke();if (_trayIcon != null)
+                // Double-click to open main window
+                _trayIcon.DoubleClick += (s, e) => OnOpenMainWindow?.Invoke();
+            }
+            if (_trayIcon != null)
                 {
                     if (_trayIcon.Visible)
                     {
@@ -2396,7 +2455,8 @@ namespace KitLugia.GUI.Services
             }
 
             // Register for Shutdown events
-            Microsoft.Win32.SystemEvents.SessionEnding += (s, e) => ShutdownTurboCharge();
+            Microsoft.Win32.SystemEvents.SessionEnding += SystemEvents_SessionEnding;
+            _sessionEndingSubscribed = true;
 
 
             if (GamePriorityEnabled)
@@ -2948,10 +3008,39 @@ namespace KitLugia.GUI.Services
             catch (Exception ex) { KitLugia.Core.Logger.Log($"[FORCE STOP] AutoFix menu: {ex.Message}"); }
         }
 
+        private void LoadAdvancedRamSettings()
+        {
+            try
+            {
+                using var ramKey = Registry.CurrentUser.OpenSubKey(@"Software\KitLugia\AdvancedRamClean");
+                if (ramKey == null) return;
+                AutoCleanThresholdPercent = Math.Clamp(Convert.ToInt32(ramKey.GetValue("AutoReductLimit", AutoCleanThresholdPercent)), 50, 95);
+                AutoCleanMinIntervalSeconds = Math.Clamp(Convert.ToInt32(ramKey.GetValue("AutoReductInterval", 30)), 5, 120);
+                MemoryWarningLevel = Math.Clamp(Convert.ToInt32(ramKey.GetValue("WarningLevel", 70)), 50, 85);
+                MemoryDangerLevel = Math.Clamp(Convert.ToInt32(ramKey.GetValue("DangerLevel", 90)), MemoryWarningLevel + 1, 95);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("Memory", $"Configuracoes avancadas de RAM invalidas; usando padroes: {ex.Message}");
+                AutoCleanThresholdPercent = 90;
+                AutoCleanMinIntervalSeconds = 30;
+                MemoryWarningLevel = 70;
+                MemoryDangerLevel = 90;
+            }
+        }
+
+        public void ReloadAdvancedRamSettings()
+        {
+            LoadAdvancedRamSettings();
+            SaveSettings();
+            UpdateTrayIcon(GetMemoryUsagePercent());
+        }
+
         public void LoadSettings()
         {
             try
             {
+                LoadAdvancedRamSettings();
                 using var key = Registry.CurrentUser.OpenSubKey(@"Software\KitLugia\TraySettings");
                 if (key == null)
                 {
@@ -2974,6 +3063,7 @@ namespace KitLugia.GUI.Services
                 AutoCleanEnabled = ReadBoolSetting(key, "AutoCleanEnabled", false);
                 AutoCleanThresholdPercent = ReadIntSetting(key, "Threshold", 80);
                 MonitorIntervalSeconds = ReadIntSetting(key, "Interval", 30);
+                LoadAdvancedRamSettings();
                 SelectedCleaningMode = (MemoryOptimizer.CleaningMode)ReadIntSetting(key, "CleaningMode", (int)MemoryOptimizer.CleaningMode.Normal);
                 GamePriorityEnabled = ReadBoolSetting(key, "GamePriority", false);
                 ForegroundBoostEnabled = ReadBoolSetting(key, "ForegroundBoost", true);
@@ -3293,8 +3383,10 @@ namespace KitLugia.GUI.Services
                 });
 
                 // 2. Auto-clean logic (Manual/Threshold)
-                if (AutoCleanEnabled && usedPercent >= AutoCleanThresholdPercent)
+                if (AutoCleanEnabled && usedPercent >= AutoCleanThresholdPercent &&
+                    DateTime.UtcNow - _lastAutoCleanUtc >= TimeSpan.FromSeconds(AutoCleanMinIntervalSeconds))
                 {
+                    _lastAutoCleanUtc = DateTime.UtcNow;
                     CleanRamNow();
                 }
 
@@ -6145,8 +6237,8 @@ private static void RescueOrphanedBoostState()
 
                 // Determine color based on usage
                 Color bgColor;
-                if (percent >= 90) bgColor = Color.FromArgb(220, 53, 69);      // Red
-                else if (percent >= 70) bgColor = Color.FromArgb(255, 193, 7);  // Yellow
+                if (percent >= MemoryDangerLevel) bgColor = Color.FromArgb(220, 53, 69);      // Red
+                else if (percent >= MemoryWarningLevel) bgColor = Color.FromArgb(255, 193, 7);  // Yellow
                 else bgColor = Color.FromArgb(40, 167, 69);                     // Green
 
                 // Create a 16x16 icon with the percentage text
@@ -6301,6 +6393,7 @@ private static void RescueOrphanedBoostState()
 
         public void Dispose()
         {
+            if (System.Threading.Interlocked.Exchange(ref _disposeStarted, 1) != 0) return;
             if (Application.Current?.Dispatcher != null && !Application.Current.Dispatcher.HasShutdownFinished)
             {
                 Application.Current.Dispatcher.Invoke(() => DisposeCore());
@@ -6311,6 +6404,12 @@ private static void RescueOrphanedBoostState()
 
         private void DisposeCore()
         {
+            if (_sessionEndingSubscribed)
+            {
+                Microsoft.Win32.SystemEvents.SessionEnding -= SystemEvents_SessionEnding;
+                _sessionEndingSubscribed = false;
+            }
+
             _explorerWatchTimer?.Dispose();
             _explorerWatchTimer = null;
 
@@ -6352,6 +6451,12 @@ private static void RescueOrphanedBoostState()
                 try { Win32Api.DestroyIcon(_currentIcon.Handle); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 _currentIcon = null;
             }
+        }
+
+        private void SystemEvents_SessionEnding(object? sender, Microsoft.Win32.SessionEndingEventArgs e)
+        {
+            try { ShutdownTurboCharge(); }
+            catch (Exception ex) { KitLugia.Core.Logger.LogError("Tray.SessionEnding", ex.Message); }
         }
 
         // =========================================================
@@ -7715,7 +7820,12 @@ private static void RescueOrphanedBoostState()
             {
                 // CORREÇÃO: Usar GlobalMemoryStatusEx para RAM total REAL do sistema
                 var memStatus = new Win32Api.MEMORYSTATUSEX();
-                Win32Api.GlobalMemoryStatusEx(memStatus);
+                if (!Win32Api.GlobalMemoryStatusEx(memStatus) || memStatus.ullTotalPhys == 0 ||
+                    memStatus.ullAvailPhys > memStatus.ullTotalPhys)
+                {
+                    Logger.LogWarning("Memory", "GlobalMemoryStatusEx falhou ao atualizar estatisticas do sistema; mantendo a ultima leitura valida.");
+                    return;
+                }
                 _totalSystemRamMB = (long)(memStatus.ullTotalPhys / (1024 * 1024));
                 _availableRamMB = (long)(memStatus.ullAvailPhys / (1024 * 1024));
                 

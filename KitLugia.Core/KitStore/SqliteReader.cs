@@ -18,7 +18,7 @@ namespace KitLugia.Core.KitStore
             using var fs = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
 
             var header = new byte[100];
-            fs.Read(header, 0, 100);
+            fs.ReadExactly(header, 0, 100);
             if (Encoding.ASCII.GetString(header, 0, 16) != "SQLite format 3\u0000")
                 throw new InvalidDataException("Não é um arquivo SQLite válido");
 
@@ -243,7 +243,7 @@ namespace KitLugia.Core.KitStore
             for (int i = 0; i < 9; i++)
             {
                 byte b = data[pos + i];
-                v = (v << 7) | (ulong)(b & 0x7F);
+                v = (v << 7) | ((ulong)b & 0x7F);
                 if ((b & 0x80) == 0)
                 {
                     value = v;

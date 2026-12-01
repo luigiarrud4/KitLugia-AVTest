@@ -24,16 +24,16 @@
         </StackPanel>
 
         <!-- Main Content -->
-        <Border Grid.Row="1" Background="{DynamicResource CardBackground}" CornerRadius="10" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Style="{StaticResource CardStyle}">
+        <Border x:Name="PainelPrincipal" Grid.Row="1" Background="{DynamicResource CardBackground}" CornerRadius="10" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" Style="{StaticResource CardStyle}">
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <Grid Margin="30">
+                <Grid x:Name="GridInterno" Margin="30">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
                     <!-- COLUNA ESQUERDA: VERS&#xC3;O ATUAL -->
-                    <Border Grid.Column="0" Background="#2B2B2B" CornerRadius="8" Margin="0,0,10,0" Padding="20" BorderBrush="#444444" BorderThickness="1">
+                    <Border x:Name="CardEsquerda" Grid.Column="0" Background="#2B2B2B" CornerRadius="8" Margin="0,0,10,0" Padding="20" BorderBrush="#444444" BorderThickness="1">
                         <StackPanel>
                             <TextBlock Text="&#x1F4E6; VERS&#xC3;O ATUAL" FontSize="16" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,15"/>
                             
@@ -61,7 +61,7 @@
                     </Border>
 
                     <!-- COLUNDA DIREITA: VERS&#xC3;O MAIS RECENTE -->
-                    <Border Grid.Column="1" Background="#2B2B2B" CornerRadius="8" Margin="10,0,0,0" Padding="20" BorderBrush="#444444" BorderThickness="1">
+                    <Border x:Name="CardDireita" Grid.Column="1" Background="#2B2B2B" CornerRadius="8" Margin="10,0,0,0" Padding="20" BorderBrush="#444444" BorderThickness="1">
                         <StackPanel>
                             <TextBlock Text="&#x1F680; VERS&#xC3;O MAIS RECENTE" FontSize="16" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,15"/>
                             
@@ -84,7 +84,8 @@
                             <TextBlock Text="&#x26A0;&#xFE0F; STATUS" FontSize="13" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,15,0,10"/>
                             <Border x:Name="StatusBorder" Background="#FFA726" CornerRadius="6" Padding="10">
                                 <TextBlock x:Name="StatusText" Text="&#x1F50D; Verificando atualiza&#xE7;&#xF5;es..." 
-                                           FontSize="12" FontWeight="Medium" Foreground="#FFFFFF"/>
+                                           FontSize="12" FontWeight="Medium" Foreground="#FFFFFF"
+                                           TextWrapping="Wrap" LineHeight="17" LineStackingStrategy="BlockLineHeight"/>
                             </Border>
 
                             <!-- Botão Reinstalar (visível apenas quando já está na mesma versão) -->

@@ -104,25 +104,33 @@ namespace KitLugia.GUI.Services
         /// <summary>Retorna quantos ms o dispatcher levou para executar um probe de prioridade Send.</summary>
         private static long MeasureDispatcherDelay(Dispatcher dispatcher)
         {
-            var done = new ManualResetEventSlim(false);
             var sw = Stopwatch.StartNew();
+            DispatcherOperation operation;
 
             try
             {
-                dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() =>
-                {
-                    sw.Stop();
-                    done.Set();
-                }));
+                operation = dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() => sw.Stop()));
             }
             catch
             {
                 return 0; // dispatcher em shutdown: nao e travamento
             }
 
-            // Espera generosa: se estourar, a UI esta travada de verdade (o probe ainda roda depois)
-            bool executed = done.Wait(TimeSpan.FromSeconds(20));
-            return executed ? sw.ElapsedMilliseconds : 20000;
+            // DispatcherOperation.Wait nao cria um WaitHandle por probe. O uso anterior
+            // de ManualResetEventSlim nunca descartava o handle nativo alocado por Wait(),
+            // vazando um handle a cada amostragem (duas por segundo).
+            try
+            {
+                var status = operation.Wait(TimeSpan.FromSeconds(20));
+                return status == DispatcherOperationStatus.Completed
+                    ? sw.ElapsedMilliseconds
+                    : (long)Math.Min(sw.ElapsedMilliseconds, 20000);
+            }
+            catch (InvalidOperationException)
+            {
+                // A operação pode ser abortada quando o Dispatcher inicia o shutdown.
+                return 0;
+            }
         }
     }
 }

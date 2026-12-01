@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace KitLugia.Core;
@@ -15,6 +16,9 @@ public sealed class PlayitTunnelAdapter : IDisposable
     private Process? _playitProcess;
     private string? _publicUrl;
     private bool _isRunning = false;
+    private TaskCompletionSource<string>? _tunnelUrlCompletion;
+    private readonly object _outputLock = new();
+    private readonly StringBuilder _stderrOutput = new();
 
     public event Action<string>? OnLogMessage;
     public event Action<string>? OnTunnelCreated;
@@ -208,7 +212,7 @@ public sealed class PlayitTunnelAdapter : IDisposable
     /// <summary>
     /// Inicia processo do Playit.gg
     /// </summary>
-    private async Task<(bool Success, string Message)> StartPlayitTunnelAsync(string playitPath, int port)
+    private Task<(bool Success, string Message)> StartPlayitTunnelAsync(string playitPath, int port)
     {
         try
         {
@@ -228,19 +232,62 @@ public sealed class PlayitTunnelAdapter : IDisposable
             _playitProcess = Process.Start(startInfo);
             if (_playitProcess == null)
             {
-                return (false, "Não foi possível iniciar o processo");
+                return Task.FromResult((false, "Não foi possível iniciar o processo"));
             }
+
+            _tunnelUrlCompletion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_outputLock) _stderrOutput.Clear();
+            _playitProcess.OutputDataReceived += PlayitProcess_OutputDataReceived;
+            _playitProcess.ErrorDataReceived += PlayitProcess_ErrorDataReceived;
+            // Drenar os dois pipes desde o início. ReadToEndAsync em um processo
+            // persistente nunca conclui até o processo sair e pode travar o pipe.
+            _playitProcess.BeginOutputReadLine();
+            _playitProcess.BeginErrorReadLine();
 
             _isRunning = true;
             OnLogMessage?.Invoke("✅ Processo Playit.gg iniciado");
 
-            return (true, "Processo iniciado com sucesso");
+            return Task.FromResult((true, "Processo iniciado com sucesso"));
         }
         catch (Exception ex)
         {
             OnLogMessage?.Invoke($"❌ Erro ao iniciar Playit.gg: {ex.Message}");
-            return (false, $"Erro ao iniciar: {ex.Message}");
+            return Task.FromResult((false, $"Erro ao iniciar: {ex.Message}"));
         }
+    }
+
+    private void PlayitProcess_OutputDataReceived(object sender, DataReceivedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(e.Data)) return;
+        OnLogMessage?.Invoke($"📄 Playit.gg: {e.Data}");
+
+        var urlMatch = System.Text.RegularExpressions.Regex.Match(e.Data, @"https?://[^\s""'<>]+");
+        string? url = urlMatch.Success ? urlMatch.Value.TrimEnd('.', ',', ';', ')', ']') : null;
+        if (string.IsNullOrEmpty(url))
+        {
+            var playitMatch = System.Text.RegularExpressions.Regex.Match(e.Data, @"playit\.gg/[^\s""'<>]+");
+            if (playitMatch.Success) url = $"https://{playitMatch.Value.TrimEnd('.', ',', ';', ')', ']')}";
+        }
+
+        if (!string.IsNullOrEmpty(url))
+            _tunnelUrlCompletion?.TrySetResult(url);
+    }
+
+    private void PlayitProcess_ErrorDataReceived(object sender, DataReceivedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(e.Data)) return;
+        lock (_outputLock)
+        {
+            _stderrOutput.AppendLine(e.Data);
+            if (_stderrOutput.Length > 8192)
+                _stderrOutput.Remove(0, _stderrOutput.Length - 8192);
+        }
+        OnLogMessage?.Invoke($"⚠️ Playit.gg: {e.Data}");
+
+        // Algumas versões imprimem o endereço no stderr.
+        var urlMatch = System.Text.RegularExpressions.Regex.Match(e.Data, @"https?://[^\s""'<>]+");
+        if (urlMatch.Success)
+            _tunnelUrlCompletion?.TrySetResult(urlMatch.Value.TrimEnd('.', ',', ';', ')', ']'));
     }
 
     /// <summary>
@@ -248,41 +295,28 @@ public sealed class PlayitTunnelAdapter : IDisposable
     /// </summary>
     private async Task<string?> WaitForTunnelUrlAsync()
     {
-        if (_playitProcess == null) return null;
+        var process = _playitProcess;
+        var urlCompletion = _tunnelUrlCompletion;
+        if (process == null || urlCompletion == null) return null;
 
         try
         {
-            var timeout = TimeSpan.FromSeconds(60);
-            var startTime = DateTime.Now;
+            Task exitTask = process.WaitForExitAsync();
+            using var timeoutCts = new System.Threading.CancellationTokenSource();
+            Task timeoutTask = Task.Delay(TimeSpan.FromSeconds(60), timeoutCts.Token);
+            Task completed = await Task.WhenAny(urlCompletion.Task, exitTask, timeoutTask);
+            timeoutCts.Cancel();
 
-            while (DateTime.Now - startTime < timeout)
+            if (completed == urlCompletion.Task)
+                return await urlCompletion.Task;
+
+            if (completed == exitTask)
             {
-                if (_playitProcess.HasExited)
-                {
-                    var error = await _playitProcess.StandardError.ReadToEndAsync();
-                    OnLogMessage?.Invoke($"❌ Processo encerrou: {error}");
-                    return null;
-                }
-
-                // Ler output
-                var output = await _playitProcess.StandardOutput.ReadToEndAsync();
-                OnLogMessage?.Invoke($"📄 Output Playit.gg: {output}");
-
-                // Procurar por URL no output
-                var urlMatch = System.Text.RegularExpressions.Regex.Match(output, @"https?://[^\s]+");
-                if (urlMatch.Success)
-                {
-                    return urlMatch.Value;
-                }
-
-                // Procurar por padrão específico do Playit.gg
-                var playitMatch = System.Text.RegularExpressions.Regex.Match(output, @"playit\.gg/[^\s]+");
-                if (playitMatch.Success)
-                {
-                    return $"https://{playitMatch.Value}";
-                }
-
-                await Task.Delay(2000); // Esperar 2 segundos
+                await exitTask;
+                string error;
+                lock (_outputLock) error = _stderrOutput.ToString();
+                OnLogMessage?.Invoke($"❌ Processo encerrou antes de fornecer URL. {error}");
+                return null;
             }
 
             OnLogMessage?.Invoke("⏰ Timeout ao aguardar URL");
@@ -300,19 +334,26 @@ public sealed class PlayitTunnelAdapter : IDisposable
     /// </summary>
     public void StopTunnel()
     {
+        var process = _playitProcess;
+        _playitProcess = null;
+        _tunnelUrlCompletion?.TrySetCanceled();
+        _tunnelUrlCompletion = null;
+
         try
         {
-            if (_playitProcess != null && !_playitProcess.HasExited)
+            if (process != null)
             {
-                _playitProcess.Kill();
-                _playitProcess.Dispose();
-                _playitProcess = null;
-                OnLogMessage?.Invoke("⏹️ Túnel Playit.gg parado");
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    OnLogMessage?.Invoke("⏹️ Túnel Playit.gg parado");
+                }
             }
             _isRunning = false;
             _publicUrl = null;
         }
-        catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+        catch (Exception ex) { Logger.Log($"[PlayitTunnelAdapter] Falha ao encerrar processo: {ex.Message}"); }
+        finally { process?.Dispose(); }
     }
 
     /// <summary>

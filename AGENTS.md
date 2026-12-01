@@ -12905,3 +12905,40 @@ dia houver tema claro, TM acompanha).
 
 **Sobre tema claro**: kit e' dark-only; DynamicResource+tokens sao o
 pre-requisito, mas o tema claro exige 2a paleta + toggle - fase separada.
+
+### Sessao 18/11 - RAM idle: investigacao (NAO ha vazamento) + gate 140 mantido
+
+Pedido: "RAM idle ~87MB fica subindo ao clicar; docs diziam que mantinha ~66MB".
+Depois: "pode manter o gate 140; o que aumentou foi o uso padrao em idle".
+
+**Veredito: sem vazamento.** Kit vivo amostrado (Get-Process em loop, 120s / 4 ciclos
+MonitorTick=30s): PrivateBytes PLANO ~104MB, handles ~905 constantes, threads ~24.
+Idle puro nao cresce. Descartado por inspecao: ConsoleManager.Logs/LogStore._ring
+capped 20k linhas (~3MB); _processProfiles podado (Count>60, cutoff 60 ticks); os 5
+loops GetCachedProcesses() todos com finally{proc.Dispose()}; LogStats grava CSV
+rotacionado em disco; NotificationHistory capped 50.
+
+**Por que "sobe ao clicar" + baseline maior:** (1) o "66MB" lembrado era o WorkingSet
+LOGO APOS um trim (EmptyWorkingSet derruba WS a ~66); o commit real (PrivateBytes
+~104) e' estavel e maior que na era 66 porque rodam mais subsistemas de fundo hoje
+(GameBoost engine/DownloadBoost/Firemin/ProBalance/monitor rede). (2) Clicar constroi
+pagina nova (SEM cache de paginas) + carrega dados -> WS transiente (AppsPage
+Programas +~60MB WS); gate 140 so devolve acima de 140. PrivateBytes nao cresce.
+
+**Gate `UiPerformance.PostNavTrimThresholdMb`:** testou-se 70 (mirar ~66) mas o
+usuario decidiu MANTER 140. Estado final 140 (revertido); comentario registra a
+decisao. NAO adicionar trim periodico sem gate de idle (usuario rejeitou CPU constante).
+
+**Mudancas:** ProgramIconHelper.GetGenericIcon() cacheia _genericIcon estatico (evita
+~1100 bitmaps iguais); PagesBench crash linha 141 (.Max em seq vazia quando todas
+assenta=-1) corrigido; harnesses novos tests/AppsLoadSim (LoadPrograms real via
+reflexao + amostra managed/WS/CPU) e tests/IdleTrimFloor (piso de WS pos-trim + se gate
+dispara no idle). AppsLoadSim: 1116 apps, pico managed 17.4MB / WS 151MB / CPU 264%
+de 1 core (~3s); pos-Cleanup managed 4.7MB. Bench 53 paginas: soma retido 12.3MB,
+nenhum leak (StoreRemake 3.6MB confirmado NAO-leak pelo --root).
+
+**Doc completo: docs/RAM_IDLE_INVESTIGATION_18-11.md** (medicoes, descartes, como
+reproduzir, ressalvas). Build GUI+Core 0/0; AnimCheck 44/0; style SAIDA 0; autoclean
+35/0; RecycleBinAudit 18/0. Exe bin/Release ficou locked pela instancia elevada de
+medicao (PID 39744, nao matavel de shell nao-elevado) - source esta 140; fechar o kit
+e rebuildar para o bin voltar a 140 (compile verificado com -o temp, 0/0).

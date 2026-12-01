@@ -54,6 +54,16 @@ internal static class Program
             { _w = w; _h = h; }
         }
 
+        // --text Nome=valor : preenche um TextBox da página depois de criada,
+        // para fotografar estados como "busca sem resultado" (estado vazio).
+        int iText = Array.IndexOf(args, "--text");
+        string? textAlvo = iText >= 0 && iText + 1 < args.Length ? args[iText + 1] : null;
+
+        // --click Nome : dispara o Click de um Button (ex.: BtnVerify) para fotografar
+        // estados que só aparecem depois de uma ação.
+        int iClick = Array.IndexOf(args, "--click");
+        string? clickAlvo = iClick >= 0 && iClick + 1 < args.Length ? args[iClick + 1] : null;
+
         if (args.Contains("--selfcheck"))
         {
             var appCheck = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -145,6 +155,37 @@ internal static class Program
 
                 janela.Show();
                 Pump(_pumpMs);
+
+                // Estado opcional via --text (ex.: filtrar a lista para ver o estado vazio)
+                if (!string.IsNullOrWhiteSpace(textAlvo))
+                {
+                    var par = textAlvo!.Split('=', 2);
+                    if (par.Length == 2 && pagina.FindName(par[0]) is TextBox tb)
+                    {
+                        tb.Text = par[1];
+                        Console.WriteLine($"TEXT {par[0]} = '{par[1]}'");
+                        Pump(Math.Min(_pumpMs, 2500));
+                    }
+                    else
+                    {
+                        Console.WriteLine($"TEXT ignorado: '{par[0]}' nao e TextBox desta pagina");
+                    }
+                }
+
+                // Estado opcional via --click (ex.: BtnVerify -> selos de verificação)
+                if (!string.IsNullOrWhiteSpace(clickAlvo))
+                {
+                    if (pagina.FindName(clickAlvo!) is Button bt)
+                    {
+                        bt.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Console.WriteLine($"CLICK {clickAlvo}");
+                        Pump(3000);
+                    }
+                    else
+                    {
+                        Console.WriteLine($"CLICK ignorado: '{clickAlvo}' nao e Button desta pagina");
+                    }
+                }
 
                 var bmp = Render(pagina);
                 SalvarPng(bmp, png);

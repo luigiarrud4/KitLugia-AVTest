@@ -105,19 +105,23 @@ namespace KitLugia.Core
 
         public static async Task<string> RunExternalProcessAsync(string fileName, string arguments, bool hidden = false, bool waitForExit = true, bool runAs = false)
         {
+            // Verb=runas é incompatível com UseShellExecute=false (necessário para
+            // redirecionar stdout/stderr). Se já estamos elevados, não há motivo
+            // para solicitar outra elevação; caso contrário, executar sem captura.
+            bool needsElevation = runAs && !IsRunningAsAdministrator();
             var psi = new ProcessStartInfo(fileName, arguments)
             {
                 CreateNoWindow = hidden,
-                WindowStyle = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal
+                WindowStyle = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal,
+                UseShellExecute = needsElevation || !waitForExit
             };
 
-            // Apenas usar Verb = "runas" quando explicitamente solicitado
-            if (runAs)
+            if (needsElevation)
             {
                 psi.Verb = "runas";
             }
 
-            if (waitForExit)
+            if (waitForExit && !needsElevation)
             {
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
@@ -137,19 +141,38 @@ namespace KitLugia.Core
                 if (process == null) return string.Empty;
                 if (waitForExit)
                 {
+                    if (needsElevation)
+                    {
+                        try
+                        {
+                            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(120000)).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                            try { process.Kill(entireProcessTree: true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                            await Task.WhenAny(process.WaitForExitAsync(), Task.Delay(5000)).ConfigureAwait(false);
+                            return "[TIMEOUT] Processo elevado excedeu 120 segundos.";
+                        }
+                        return process.ExitCode == 0 ? string.Empty : $"[EXITCODE {process.ExitCode}] Processo elevado terminou com erro.";
+                    }
+
                     var outputTask = process.StandardOutput.ReadToEndAsync();
                     var errorTask = process.StandardError.ReadToEndAsync();
-                    
+                    var streamsTask = Task.WhenAll(outputTask, errorTask);
                     var exitTask = process.WaitForExitAsync();
                     if (await Task.WhenAny(exitTask, Task.Delay(120000)).ConfigureAwait(false) != exitTask)
                     {
                         try { process.Kill(entireProcessTree: true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                        await Task.WhenAny(process.WaitForExitAsync(), Task.Delay(5000)).ConfigureAwait(false);
+                        await Task.WhenAny(streamsTask, Task.Delay(2000)).ConfigureAwait(false);
                         return "[TIMEOUT] Processo excedeu 120 segundos.";
                     }
-                    
+
+                    if (await Task.WhenAny(streamsTask, Task.Delay(2000)).ConfigureAwait(false) != streamsTask)
+                        return "[STREAMS] Processo terminou, mas stdout/stderr permaneceram abertos.";
                     string output = await outputTask.ConfigureAwait(false);
                     string error = await errorTask.ConfigureAwait(false);
-                    
+
                     if (!string.IsNullOrEmpty(error))
                     {
                         return string.IsNullOrEmpty(output) ? error : $"{output}\n{error}";
@@ -174,15 +197,17 @@ namespace KitLugia.Core
         // pipe) - sem Task/GetAwaiter, eliminando o sync-over-async.
         public static string RunExternalProcess(string fileName, string arguments, bool hidden = false, bool waitForExit = true, bool runAs = false)
         {
+            bool needsElevation = runAs && !IsRunningAsAdministrator();
             ProcessStartInfo psi = new(fileName, arguments)
             {
                 CreateNoWindow = hidden,
-                WindowStyle = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal
+                WindowStyle = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal,
+                UseShellExecute = needsElevation || !waitForExit
             };
 
-            if (runAs) psi.Verb = "runas";
+            if (needsElevation) psi.Verb = "runas";
 
-            if (waitForExit)
+            if (waitForExit && !needsElevation)
             {
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
@@ -202,6 +227,16 @@ namespace KitLugia.Core
                 if (process == null) return string.Empty;
                 if (waitForExit)
                 {
+                    if (needsElevation)
+                    {
+                        if (!process.WaitForExit(120000))
+                        {
+                            try { process.Kill(entireProcessTree: true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                            process.WaitForExit(5000);
+                            return "[TIMEOUT] Processo elevado excedeu 120 segundos.";
+                        }
+                        return process.ExitCode == 0 ? string.Empty : $"[EXITCODE {process.ExitCode}] Processo elevado terminou com erro.";
+                    }
                     var (exitCode, output) = ReadProcessOutputSync(process, 120000);
                     if (exitCode < 0) return "[TIMEOUT] Processo excedeu 120 segundos.";
                     return output;
@@ -243,8 +278,14 @@ namespace KitLugia.Core
                 return (-1, string.Empty);
             }
 
-            readOut.Join(10000);
-            readErr.Join(10000);
+            bool stdoutFinished = readOut.Join(2000);
+            bool stderrFinished = readErr.Join(2000);
+            if (!stdoutFinished || !stderrFinished)
+            {
+                try { process.StandardOutput.Close(); } catch { }
+                try { process.StandardError.Close(); } catch { }
+                return (process.ExitCode, $"{output}\n[STREAMS] Processo terminou, mas stdout/stderr permaneceram abertos.");
+            }
 
             if (!string.IsNullOrEmpty(error))
                 return (process.ExitCode, string.IsNullOrEmpty(output) ? error : $"{output}\n{error}");

@@ -106,8 +106,7 @@ namespace KitLugia.Core
             {
                 try
                 {
-                    while (!p.StandardOutput.EndOfStream)
-                        await p.StandardOutput.ReadLineAsync(ct);
+                    while (await p.StandardOutput.ReadLineAsync(ct) != null) { }
                 }
                 catch { }
             }, ct);

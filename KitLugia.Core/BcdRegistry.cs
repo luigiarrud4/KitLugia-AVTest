@@ -100,7 +100,7 @@ namespace KitLugia.Core
                 {
                     // Subchaves são os objetos da BCD: "{9dea862c-...}". Alguns builds
                     // projetam sem as chaves; normalizamos para o formato canônico.
-                    string canonical = NormalizeGuid(guidName);
+                    string? canonical = NormalizeGuid(guidName);
                     if (canonical == null) continue;
 
                     if (ObjectContainsText(root, guidName, mustContain))

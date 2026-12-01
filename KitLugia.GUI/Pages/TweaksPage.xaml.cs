@@ -94,7 +94,7 @@ namespace KitLugia.GUI.Pages
                 int cacheKb = cacheVal != null ? Convert.ToInt32(cacheVal) : 0;
 
                 var gpuNames = SystemTweaks.GetAllGpuNames();
-                string firstGpuRegPath = gpuNames.Count > 0 ? SystemTweaks.FindGpuRegistryPathByDescription(gpuNames[0]) : null;
+                string? firstGpuRegPath = gpuNames.Count > 0 ? SystemTweaks.FindGpuRegistryPathByDescription(gpuNames[0]) : null;
 
                 bool frameQueue = SystemTweaks.IsFrameQueueModeSet();
                 bool preemption = SystemTweaks.IsPreemptionEnabled();
@@ -647,6 +647,7 @@ namespace KitLugia.GUI.Pages
             {
                 SystemTweaks.ApplyBingTweak();
                 UpdateLabel(StatusBing, true, "Limpo", "Padrão");
+                RecordTweak("Bing", true);
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowSuccess("PESQUISA OTIMIZADA", "Sugestões do Bing na busca foram desativadas.");
             }
@@ -654,6 +655,7 @@ namespace KitLugia.GUI.Pages
             {
                 SystemTweaks.RevertRegistryValue(@"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions");
                 UpdateLabel(StatusBing, false, "Padrão", "Limpo");
+                RecordTweak("Bing", false);
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowInfo("PESQUISA RESTAURADA", "Sugestões do Bing na busca foram reativadas.");
             }
@@ -1387,7 +1389,7 @@ namespace KitLugia.GUI.Pages
                     Text = $"VRAM: {statusPart}  |  RAM: {totalRam:F1} GB  |  Recomendado: {recommended} MB{regPart}",
                     FontSize = 11,
                     Foreground = hasRegPath
-                        ? (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#A0A0A0")
+                        ? (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#A0A0A0")!
                         : new SolidColorBrush(Color.FromRgb(255, 193, 7)),
                     Margin = new Thickness(0, 2, 0, 0)
                 };
@@ -1401,8 +1403,8 @@ namespace KitLugia.GUI.Pages
                     VerticalAlignment = VerticalAlignment.Center,
                     Padding = new Thickness(8, 3, 8, 3),
                     CornerRadius = new CornerRadius(4),
-                    Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#0A2838"),
-                    BorderBrush = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#1A6B80"),
+                    Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#0A2838")!,
+                    BorderBrush = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#1A6B80")!,
                     BorderThickness = new Thickness(1),
                     Margin = new Thickness(0, 0, 15, 0)
                 };
@@ -1437,7 +1439,7 @@ namespace KitLugia.GUI.Pages
                 {
                     VramContainer.Children.Add(new Separator
                     {
-                        Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#1A5568"),
+                        Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#1A5568")!,
                         Opacity = 0.4,
                         Margin = new Thickness(20, 0, 20, 0)
                     });
@@ -1456,72 +1458,80 @@ namespace KitLugia.GUI.Pages
                 try
                 {
                     bool targetActive = toggle.IsChecked == true;
-                    string gpuName = "";
+                    string gpuName = regPath.StartsWith("CREATE:", StringComparison.Ordinal)
+                        ? regPath.Substring(7)
+                        : (toggle.Parent is Grid parentGrid && parentGrid.Children.Count > 1
+                           && parentGrid.Children[1] is StackPanel sp && sp.Children.Count > 0
+                           && sp.Children[0] is TextBlock nameTb ? nameTb.Text.TrimEnd('.') : "GPU");
 
-                    // Extrai o nome da GPU do StackPanel na mesma linha
-                    if (toggle.Parent is Grid parentGrid && parentGrid.Children.Count > 1
-                        && parentGrid.Children[1] is StackPanel sp && sp.Children.Count > 0
-                        && sp.Children[0] is TextBlock nameTb)
-                    {
-                        gpuName = nameTb.Text.TrimEnd('.');
-                    }
-
-                    await Task.Run(() =>
+                    var result = await Task.Run(() =>
                     {
                         string effectivePath = regPath;
-                        // Força criação se caminho não existia (CREATE:GPU Name)
+                        // Drivers que não expõem DeviceInstance/MatchingDeviceId precisam
+                        // de uma chave sintética. Reencontramos pelo DriverDesc exato e
+                        // nunca reutilizamos 0000 quando não há slot livre.
                         if (effectivePath.StartsWith("CREATE:", StringComparison.Ordinal))
                         {
                             string gpuDesc = effectivePath.Substring(7);
                             effectivePath = SystemTweaks.FindGpuRegistryPathByDescription(gpuDesc) ?? "";
                             if (string.IsNullOrEmpty(effectivePath))
                             {
-                                // Cria subchave nova em 0000-0009 livre (força criação igual Dashboard)
-                                string baseGuid = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+                                const string baseGuid = "{4d36e968-e325-11ce-bfc1-08002be10318}";
                                 string basePath = $@"SYSTEM\CurrentControlSet\Control\Class\{baseGuid}";
                                 using var baseKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(basePath);
+                                if (baseKey == null) return (Success: false, Path: "", Message: "A chave da classe de vídeo não está acessível.");
+
                                 string? freeSlot = null;
-                                if (baseKey != null)
+                                for (int i = 0; i < 10000; i++)
                                 {
-                                    for (int i = 0; i < 16; i++)
-                                    {
-                                        string slot = i.ToString("D4");
-                                        if (baseKey.OpenSubKey(slot) == null) { freeSlot = slot; break; }
-                                    }
+                                    string slot = i.ToString("D4");
+                                    using var existing = baseKey.OpenSubKey(slot);
+                                    if (existing == null) { freeSlot = slot; break; }
                                 }
-                                freeSlot ??= "0000";
+                                if (freeSlot == null) return (Success: false, Path: "", Message: "Não há slot livre para registrar esta GPU.");
+
                                 effectivePath = $@"HKEY_LOCAL_MACHINE\{basePath}\{freeSlot}";
                                 try
                                 {
-                                    using var k = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($@"{basePath}\{freeSlot}", true);
-                                    k?.SetValue("DriverDesc", gpuDesc, Microsoft.Win32.RegistryValueKind.String);
+                                    using var created = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($@"{basePath}\{freeSlot}", true);
+                                    if (created == null) return (Success: false, Path: "", Message: "Não foi possível criar a chave de configuração da GPU.");
+                                    created.SetValue("DriverDesc", gpuDesc, Microsoft.Win32.RegistryValueKind.String);
                                 }
-                                catch { }
+                                catch (Exception ex) { return (Success: false, Path: "", Message: ex.Message); }
                             }
-                            // Atualiza tag para próximos toggles
-                            toggle.Dispatcher.Invoke(() => toggle.Tag = effectivePath);
                         }
 
+                        bool success;
                         if (targetActive)
                         {
-                            if (!string.IsNullOrEmpty(effectivePath))
-                            {
-                                double totalRam = SystemUtils.GetTotalSystemRamGB();
-                                int sizeToSet = SystemTweaks.GetRecommendedVramMb(totalRam);
-                                SystemTweaks.ApplyGpuVramTweak(effectivePath, sizeToSet);
-                            }
+                            int sizeToSet = SystemTweaks.GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
+                            success = SystemTweaks.ApplyGpuVramTweak(effectivePath, sizeToSet);
                         }
                         else
                         {
-                            if (!string.IsNullOrEmpty(effectivePath) && !effectivePath.StartsWith("CREATE:"))
-                                SystemTweaks.RevertRegistryValue(effectivePath, "DedicatedSegmentSize");
+                            success = SystemTweaks.ApplyGpuVramTweak(effectivePath, 0);
                         }
+
+                        return success
+                            ? (Success: true, Path: effectivePath, Message: "")
+                            : (Success: false, Path: effectivePath, Message: "O Windows não confirmou a gravação de DedicatedSegmentSize.");
                     });
 
-                    // A UI e atualizada na hora com os dados REAIS do registro
+                    if (result.Success)
+                    {
+                        toggle.Tag = result.Path;
+                        RecordTweak("Vram", targetActive);
+                    }
+                    else
+                    {
+                        toggle.IsChecked = !targetActive;
+                        if (Application.Current.MainWindow is MainWindow errorWindow)
+                            errorWindow.ShowError("VRAM", result.Message);
+                    }
+
                     await RefreshGpuSectionAsync();
 
-                    if (Application.Current.MainWindow is MainWindow mw)
+                    if (result.Success && Application.Current.MainWindow is MainWindow mw)
                         mw.ShowInfo("VRAM", targetActive
                             ? $"VRAM ajustada em {gpuName}"
                             : $"VRAM removida de {gpuName}");
@@ -2278,20 +2288,27 @@ namespace KitLugia.GUI.Pages
                     SystemTweaks.ResetSavedFolderViews();
                 });
 
-                // 3. Cache de miniaturas/ícones corrompido: explorer PRECISA estar
-                //    morto para os .db não estarem em uso.
-                SystemUtils.RunExternalProcess("taskkill", "/f /im explorer.exe", true);
-                System.Threading.Thread.Sleep(800);
-                int cachesDeleted = SystemTweaks.ClearThumbnailAndIconCache();
-                System.Threading.Thread.Sleep(500);
-                SystemUtils.RunExternalProcess("cmd.exe", "/c start explorer.exe", true, false);
+                // 3. Cache de miniaturas/ícones corrompido: a sequência encerra e
+                // reinicia Explorer, limpa cache e aguarda o shell. Antes, os 3,1 s
+                // de Thread.Sleep + processos síncronos eram executados na UI thread.
+                var (cachesDeleted, dirty) = await Task.Run(() =>
+                {
+                    SystemUtils.RunExternalProcess("taskkill", "/f /im explorer.exe", true);
+                    System.Threading.Thread.Sleep(800);
+                    int deleted = SystemTweaks.ClearThumbnailAndIconCache();
+                    System.Threading.Thread.Sleep(500);
+                    SystemUtils.RunExternalProcess("cmd.exe", "/c start explorer.exe", true, false);
 
-                System.Threading.Thread.Sleep(800);
-                SystemUtils.RunExternalProcess("taskkill", "/f /im explorer.exe", true);
-                System.Threading.Thread.Sleep(1000);
-                SystemUtils.RunExternalProcess("cmd.exe", "/c start explorer.exe", true, false);
+                    System.Threading.Thread.Sleep(800);
+                    SystemUtils.RunExternalProcess("taskkill", "/f /im explorer.exe", true);
+                    System.Threading.Thread.Sleep(1000);
+                    SystemUtils.RunExternalProcess("cmd.exe", "/c start explorer.exe", true, false);
 
-                bool dirty = SystemTweaks.IsExplorerFolderDiscoveryDisabled() || SystemTweaks.IsExplorerThumbnailsDisabled() || SystemTweaks.IsThumbnailCacheDisabled();
+                    bool stillDirty = SystemTweaks.IsExplorerFolderDiscoveryDisabled() ||
+                        SystemTweaks.IsExplorerThumbnailsDisabled() || SystemTweaks.IsThumbnailCacheDisabled();
+                    return (deleted, stillDirty);
+                });
+
                 UpdateExplorerHealth(dirty);
                 BtnRestoreExplorerVisual.Content = "✔ REPARADO";
                 if (dirty) Logger.LogWarning("Explorer", "Reparo executado mas valores de tweak ainda detectados — outra ferramenta pode tê-los regravado.");
@@ -2421,6 +2438,7 @@ namespace KitLugia.GUI.Pages
                 if (ok)
                 {
                     UpdateLabel(StatusReserveStorage, disable, "Liberado", "Reservado");
+                    RecordTweak("Reserved Storage", disable);
                     if (Application.Current.MainWindow is MainWindow mw) mw.ShowInfo("RESERVED STORAGE", msg);
                 }
                 else

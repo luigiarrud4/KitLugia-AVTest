@@ -130,7 +130,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Modified Page List (0x10)" FontWeight="SemiBold" FontSize="13" Foreground="#D32F2F"/>
-                            <TextBlock Text="&#x26A0;&#xFE0F; P&#xE1;ginas modificadas aguardando grava&#xE7;&#xE3;o em disco. PERIGOSO - pode causar travamentos e perda de dados." FontSize="11" Foreground="#D32F2F" TextWrapping="Wrap"/>
+                            <TextBlock Text="&#x26A0;&#xFE0F; P&#xE1;ginas modificadas aguardando grava&#xE7;&#xE3;o. A limpeza solicita ao Windows que grave os dados no disco; pode gerar atividade de I/O." FontSize="11" Foreground="#D32F2F" TextWrapping="Wrap"/>
                         </StackPanel>
                         <CheckBox x:Name="ChkModifiedList" Grid.Column="1" Style="{StaticResource AdvancedToggle}" IsChecked="False"/>
                     </Grid>
@@ -154,7 +154,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Registry Cache (0x40)" FontWeight="SemiBold" FontSize="13" Foreground="White"/>
-                            <TextBlock Text="Cache do registro do Windows. Limpar pode liberar mem&#xF3;ria mas pode desacelerar opera&#xE7;&#xF5;es do registro." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
+                            <TextBlock Text="Limpeza isolada n&#xE3;o suportada por uma API est&#xE1;vel do Windows. Op&#xE7;&#xE3;o desativada." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
                         </StackPanel>
                         <CheckBox x:Name="ChkRegistryCache" Grid.Column="1" Style="{StaticResource AdvancedToggle}" IsChecked="True"/>
                     </Grid>
@@ -166,7 +166,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Modified File Cache (0x80)" FontWeight="SemiBold" FontSize="13" Foreground="White"/>
-                            <TextBlock Text="Cache de arquivos modificados. Limpar libera mem&#xF3;ria mas pode desacelerar grava&#xE7;&#xF5;es futuras." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
+                            <TextBlock Text="N&#xE3;o h&#xE1; comando suportado para limpar esta lista isoladamente. Op&#xE7;&#xE3;o desativada." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
                         </StackPanel>
                         <CheckBox x:Name="ChkModifiedFileCache" Grid.Column="1" Style="{StaticResource AdvancedToggle}" IsChecked="True"/>
                     </Grid>

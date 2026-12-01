@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,6 +22,13 @@ namespace KitLugia.GUI.Pages
     {
         private GitHubUpdater.ReleaseInfo? _latestRelease;
         private bool _isUpdateOperation;
+        private readonly CancellationTokenSource _lifetimeCts = new();
+        private bool _initialLoadStarted;
+        private bool _cleanedUp;
+        private bool? _empilhado;   // null = layout ainda não ajustado
+
+        /// <summary>Largura mínima para manter os dois cartões lado a lado.</summary>
+        private const double LarguraMinimaDuasColunas = 960;
 
         public UpdatePage()
         {
@@ -29,21 +37,9 @@ namespace KitLugia.GUI.Pages
 
             Unloaded += UpdatePage_Unloaded;
 
-            // ✅. Carregar informações após inicialização completa
-            Dispatcher.BeginInvoke(async () =>
-            {
-                try
-                {
-                    // Antes só carregava as infos locais e NUNCA verificava: a coluna da direita
-                    // ficava eternamente em "Verificando..." até o usuário clicar em "Verificar Agora".
-                    // Agora a verificação roda sozinha ao abrir a página (usa o cache de 1 h, custo baixo).
-                    await Task.WhenAll(LoadCurrentVersionInfoAsync(), RunCheckAsync(forceRefresh: false));
-                }
-                catch (Exception ex)
-                {
-                    KitLugia.Core.Logger.Log($"UpdatePage: Error loading version info: {ex.Message}");
-                }
-            });
+            // Layout responsivo: em janelas estreitas os dois cartões ficam com ~340 px cada e o
+            // texto espreme. Abaixo do limite, eles empilham em uma coluna.
+            SizeChanged += (_, e) => AjustarColunas(e.NewSize.Width);
 
             // NOTA: aqui rodava Task.Run(() => Confidence.Benchmark()) a cada abertura da pagina.
             // Aquele benchmark executa 10.000 iteracoes x 25 pares x 2 implementacoes
@@ -53,8 +49,56 @@ namespace KitLugia.GUI.Pages
         }
 
 
+        /// <summary>
+        /// Duas colunas quando há espaço; uma coluna (empilhada) em janelas estreitas.
+        /// O limite considera o padding externo + margem interna do cartão (~60 px) e o vão de 20 px.
+        /// </summary>
+        private void AjustarColunas(double larguraPagina)
+        {
+            if (larguraPagina <= 0) return;
+
+            bool empilhado = larguraPagina < LarguraMinimaDuasColunas;
+            if (_empilhado == empilhado) return;   // já está nesse layout (evita reflow a cada pixel)
+            _empilhado = empilhado;
+
+            GridInterno.ColumnDefinitions.Clear();
+            GridInterno.RowDefinitions.Clear();
+
+            if (empilhado)
+            {
+                GridInterno.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                GridInterno.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                GridInterno.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                Grid.SetColumn(CardEsquerda, 0);
+                Grid.SetRow(CardEsquerda, 0);
+                CardEsquerda.Margin = new Thickness(0);
+
+                Grid.SetColumn(CardDireita, 0);
+                Grid.SetRow(CardDireita, 1);
+                CardDireita.Margin = new Thickness(0, 15, 0, 0);
+            }
+            else
+            {
+                GridInterno.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                GridInterno.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                GridInterno.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                Grid.SetColumn(CardEsquerda, 0);
+                Grid.SetRow(CardEsquerda, 0);
+                CardEsquerda.Margin = new Thickness(0, 0, 10, 0);
+
+                Grid.SetColumn(CardDireita, 1);
+                Grid.SetRow(CardDireita, 0);
+                CardDireita.Margin = new Thickness(10, 0, 0, 0);
+            }
+        }
+
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+            _lifetimeCts.Cancel();
             // Limpar panel de info e desregistrar eventos
             CurrentInfoPanel?.Children?.Clear();
             Loaded -= UpdatePage_Loaded;
@@ -70,7 +114,26 @@ namespace KitLugia.GUI.Pages
 
         private void UpdatePage_Loaded(object sender, RoutedEventArgs e)
         {
-            // Event handler vazio - apenas para garantir que Loaded seja disparado
+            if (_initialLoadStarted || _cleanedUp) return;
+            _initialLoadStarted = true;
+            _ = InitializePageAsync(_lifetimeCts.Token);
+        }
+
+        private async Task InitializePageAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                // A consulta começa somente quando a página está realmente visível.
+                // O token evita que a continuação atualize controles depois da navegação.
+                await Task.WhenAll(
+                    LoadCurrentVersionInfoAsync(cancellationToken),
+                    RunCheckAsync(forceRefresh: false, cancellationToken: cancellationToken));
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                KitLugia.Core.Logger.Log($"UpdatePage: Error loading version info: {ex.Message}");
+            }
         }
 
         private void UpdatePage_Unloaded(object sender, RoutedEventArgs e)
@@ -78,10 +141,11 @@ namespace KitLugia.GUI.Pages
             Cleanup();
         }
 
-        private async Task LoadCurrentVersionInfoAsync()
+        private async Task LoadCurrentVersionInfoAsync(CancellationToken cancellationToken)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 // ✅. Mostrar status de carregamento
                 CurrentVersionText.Text = "🔄 Carregando...";
                 
@@ -92,17 +156,24 @@ namespace KitLugia.GUI.Pages
                 // Timeout de 10 s REAL: WaitAsync interrompe a espera; o token passado ao Task.Run
                 // só cancelava antes de iniciar e não limitava a requisição HTTP.
                 var versionInfo = await KitLugia.Core.SmartVersionDetector.GetVersionInfoAsync()
-                    .WaitAsync(TimeSpan.FromSeconds(10));
+                    .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 
-                var localBuildDate = DateTimeOffset.Now; // Data/hora atual com timezone do usuário
+                var buildLocal = GetLocalBuildDate();
                 var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "";
 
+                // A versão exibida vem do assembly DESTA página (o app), não do
+                // RealVersion do SmartVersionDetector: lá ele usa GetEntryAssembly(), que
+                // devolve 1.0.0 quando o processo não é o exe do kit (host/harness). A caixa
+                // "Versão Atual" chegava a mostrar v1.0.0 enquanto o banner dizia 2.0.62.
+                var versaoExibida = GetCurrentVersion();
+                CurrentVersionText.Text = $"v{KitLugia.Core.UpdateDecision.Normalizar(versaoExibida).ToString(3)}";
 
-                CurrentVersionText.Text = $"v{versionInfo.RealVersion}";
-                
 
                 CurrentBuildDateText.Text = $"📅 Versão: {assemblyVersion}";
-                CurrentNowDateText.Text = $"🕐 Agora: {localBuildDate:dd/MM/yyyy HH:mm}";
+                CurrentNowDateText.Text = buildLocal.HasValue
+                    ? $"🕐 Build: {buildLocal.Value:dd/MM/yyyy HH:mm}"
+                    : "🕐 Build: não disponível";
                 
                 // Informações do sistema
                 var runtimeVersion = Environment.Version.ToString();
@@ -126,10 +197,11 @@ namespace KitLugia.GUI.Pages
                 CurrentInfoPanel.Children.Add(new TextBlock { Text = versionInfo.TotalReleases > 0 ? $"📦 Releases Online: {versionInfo.TotalReleases}" : "📦 Releases Online: indisponível (sem conexão)", FontSize = 12, Foreground = Brushes.Gray, Margin = new Thickness(0, 2, 0, 2) });
                 
 
-                KitLugia.Core.Logger.Log($"📦 Versão DIN,MICA: Real={versionInfo.RealVersion}, Assembly={assemblyVersion}, Método={versionInfo.DetectionMethod}, Total={versionInfo.TotalReleases}");
+                KitLugia.Core.Logger.Log($"📦 Versão DIN,MICA: Real={versionInfo.RealVersion}, Assembly={assemblyVersion}, Exibida={versaoExibida}, Build={buildLocal:dd/MM/yyyy HH:mm}, Método={versionInfo.DetectionMethod}, Total={versionInfo.TotalReleases}");
             }
             catch (UnauthorizedAccessException ex)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 // ✅. Erro de permissão - mostrar fallback
                 CurrentVersionText.Text = $"v{KitLugia.Core.SmartVersionDetector.GetCurrentAssemblyVersion()}";
                 CurrentBuildDateText.Text = $"📅 Compilado: {DateTime.Now:dd/MM/yyyy HH:mm}";
@@ -145,6 +217,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex) when (ex is OperationCanceledException || ex is TimeoutException)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 // ✅. Timeout - mostrar fallback
                 CurrentVersionText.Text = $"v{KitLugia.Core.SmartVersionDetector.GetCurrentAssemblyVersion()}";
                 CurrentBuildDateText.Text = $"📅 Compilado: {DateTime.Now:dd/MM/yyyy HH:mm}";
@@ -159,6 +232,7 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 // ✅. Erro - mostrar fallback
                 CurrentVersionText.Text = $"v{KitLugia.Core.SmartVersionDetector.GetCurrentAssemblyVersion()}";
                 CurrentBuildDateText.Text = $"📅 Compilado: {DateTime.Now:dd/MM/yyyy HH:mm}";
@@ -182,10 +256,11 @@ namespace KitLugia.GUI.Pages
 #endif
         }
 
-        private async Task CheckForUpdatesAsync(bool forceRefresh = false)
+        private async Task CheckForUpdatesAsync(bool forceRefresh, CancellationToken cancellationToken)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 StatusText.Text = "Verificando atualizações...";
                 StatusBorder.Background = new SolidColorBrush(Color.FromRgb(255, 167, 38)); // Laranja forte
                 StatusText.Foreground = Brushes.White;
@@ -193,7 +268,8 @@ namespace KitLugia.GUI.Pages
                 UpdateButton.IsEnabled = false;
 
 
-                await GetReleaseDetails(forceRefresh);
+                await GetReleaseDetails(forceRefresh, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 
                 if (_latestRelease == null)
                 {
@@ -206,45 +282,50 @@ namespace KitLugia.GUI.Pages
                 }
                 else
                 {
-
                     var currentVersion = GetCurrentVersion();
-                    var latestVersion = ParseVersion(_latestRelease.TagName);
-                    
-                    KitLugia.Core.Logger.Log($"📦 Versão atual: {currentVersion}");
-                    KitLugia.Core.Logger.Log($"📦 Versão latest: {latestVersion}");
-                    
+                    var buildLocal = GetLocalBuildDate();
+                    var releaseDate = _latestRelease.PublishedAt == DateTime.MinValue
+                        ? (DateTime?)null
+                        : _latestRelease.PublishedAt.ToLocalTime();
 
-                    var hasUpdate = (_latestRelease.TagName == "Update" && currentVersion.Major == 1) || latestVersion > currentVersion;
-                    
-                    if (hasUpdate)
+                    // Toda a regra vive em KitLugia.Core.UpdateDecision (pura e testada em
+                    // tests/UpdateProbe). Aqui só traduzimos o estado para cores/botões.
+                    var decisao = KitLugia.Core.UpdateDecision.Avaliar(
+                        currentVersion, _latestRelease.TagName, buildLocal, releaseDate, _latestRelease.Name);
+
+                    KitLugia.Core.Logger.Log($"📦 Versão atual: {currentVersion} | tag '{_latestRelease.TagName}' | estado {decisao.Estado}");
+                    KitLugia.Core.Logger.Log($"📦 Build local: {buildLocal?.ToString("dd/MM/yyyy HH:mm") ?? "?"} | Release: {releaseDate?.ToString("dd/MM/yyyy HH:mm") ?? "?"}");
+
+                    StatusText.Text = decisao.Mensagem;
+                    UpdateButton.IsEnabled = decisao.HabilitaAtualizar;
+                    ReinstallButton.IsEnabled = true;
+                    ReinstallButton.Visibility = decisao.HabilitaReinstalar ? Visibility.Visible : Visibility.Collapsed;
+                    ManualDownloadLink.Visibility = decisao.MostraLinkManual ? Visibility.Visible : Visibility.Collapsed;
+
+                    switch (decisao.Estado)
                     {
-                        StatusText.Text = "✅. Nova versão disponível!";
-                        StatusBorder.Background = new SolidColorBrush(Color.FromRgb(255, 215, 0)); // Dourado KitLugia
-                        StatusText.Foreground = Brushes.Black;
-                        UpdateButton.IsEnabled = true;
-                        
-                        StatusText.Text = $"🚀 Atualização disponível: {_latestRelease.Name}";
-                        ManualDownloadLink.Visibility = Visibility.Visible;
-                    }
-                    else
-                    {
-                        StatusText.Text = "✅. KitLugia está atualizado!";
-                        StatusBorder.Background = new SolidColorBrush(Color.FromRgb(67, 160, 71)); // Verde forte
-                        StatusText.Foreground = Brushes.White;
-                        UpdateButton.IsEnabled = false;
-                        ManualDownloadLink.Visibility = Visibility.Collapsed;
-                        ReinstallButton.Visibility = Visibility.Visible;
-                        ReinstallButton.IsEnabled = true;
-                        
-                        LatestVersionText.Text = GetCurrentVersion().ToString();
-                        LatestDateText.Text = "Você já está na versão mais recente";
-                        LatestSizeText.Text = "N/A";
-                        ReleaseNotesText.Text = "Nenhuma atualização disponível no momento.";
+                        case KitLugia.Core.UpdateState.Atualizar:
+                            StatusBorder.Background = new SolidColorBrush(Color.FromRgb(255, 215, 0)); // Dourado KitLugia
+                            StatusText.Foreground = Brushes.Black;
+                            break;
+                        case KitLugia.Core.UpdateState.Atualizado:
+                            StatusBorder.Background = new SolidColorBrush(Color.FromRgb(67, 160, 71)); // Verde
+                            StatusText.Foreground = Brushes.White;
+                            break;
+                        case KitLugia.Core.UpdateState.LocalMaisNovo:
+                            StatusBorder.Background = new SolidColorBrush(Color.FromRgb(69, 90, 100)); // Cinza-azulado
+                            StatusText.Foreground = Brushes.White;
+                            break;
+                        default: // TagIlegivel / ReleasePosteriorAoBuild = algo exige atenção
+                            StatusBorder.Background = new SolidColorBrush(Color.FromRgb(255, 167, 38)); // Laranja
+                            StatusText.Foreground = Brushes.Black;
+                            break;
                     }
                 }
             }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 StatusText.Text = $"❌ Erro: {ex.Message}";
                 StatusBorder.Background = new SolidColorBrush(Color.FromRgb(229, 57, 53)); // Vermelho forte
                 StatusText.Foreground = Brushes.White;
@@ -252,11 +333,12 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                CheckButton.IsEnabled = true;
+                if (!cancellationToken.IsCancellationRequested && !_cleanedUp)
+                    CheckButton.IsEnabled = true;
             }
         }
 
-        private void OpenDownloadLink_Click(object sender, RoutedEventArgs e)
+        private void OpenDownloadLink_Click(object sender, RoutedEventArgs? e)
         {
             try
             {
@@ -285,13 +367,15 @@ namespace KitLugia.GUI.Pages
             }
         }
 
-        private async Task GetReleaseDetails(bool forceRefresh = false)
+        private async Task GetReleaseDetails(bool forceRefresh, CancellationToken cancellationToken)
         {
             try
             {
                 KitLugia.Core.Logger.Log("Buscando detalhes do release GitHub...");
 
-                _latestRelease = await GitHubUpdater.GetLatestReleaseAsync(forceRefresh);
+                _latestRelease = await GitHubUpdater.GetLatestReleaseAsync(forceRefresh)
+                    .WaitAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 
                 if (_latestRelease != null)
                 {
@@ -342,12 +426,31 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested) return;
                 KitLugia.Core.Logger.Log($"✅ Erro ao buscar detalhes do release: {ex.Message}");
                 LatestVersionText.Text = "Erro";
                 LatestDateText.Text = "--/--/---- --:--";
                 LatestSizeText.Text = "N/A";
                 ReleaseNotesText.Text = $"Erro ao carregar informações: {ex.Message}";
             }
+        }
+
+        /// <summary>
+        /// Data do build que está rodando, tirada do LastWriteTime do próprio exe (o zip da
+        /// release preserva as datas dos arquivos, então isto reflete QUANDO o build foi gerado).
+        /// Null quando o caminho não está disponível (ex.: rodando em memória).
+        /// </summary>
+        private static DateTime? GetLocalBuildDate()
+        {
+            try
+            {
+                var caminho = Environment.ProcessPath;
+                if (string.IsNullOrEmpty(caminho))
+                    caminho = Assembly.GetExecutingAssembly().Location;
+                if (string.IsNullOrEmpty(caminho) || !System.IO.File.Exists(caminho)) return null;
+                return System.IO.File.GetLastWriteTime(caminho);
+            }
+            catch { return null; }
         }
 
         private System.Version GetCurrentVersion()
@@ -361,93 +464,22 @@ namespace KitLugia.GUI.Pages
             }
             catch (Exception ex)
             {
-                KitLugia.Core.Logger.Log($"✅ Erro ao obter versão atual: {ex.Message}");
+                KitLugia.Core.Logger.Log($"❌ Erro ao obter versão atual: {ex.Message}");
                 return new System.Version("2.0.5"); // Fallback seguro
             }
         }
 
-        private System.Version ParseVersion(string tag)
-        {
-            try
-            {
-                KitLugia.Core.Logger.Log($"ParseVersion input: '{tag}'");
-                
-
-                var cleanTag = tag;
-                
-                // Remove "KitLugia" e prefixos conhecidos
-                if (cleanTag.StartsWith("KitLugia "))
-                {
-                    cleanTag = cleanTag.Substring(9); // Remove "KitLugia "
-                }
-                if (cleanTag.StartsWith("Release v"))
-                {
-                    cleanTag = cleanTag.Substring(9); // Remove "Release v"
-                }
-                else if (cleanTag.StartsWith("v"))
-                {
-                    cleanTag = cleanTag.Substring(1); // Remove "v"
-                }
-                
-                // Remove sufixos conhecidos
-                var suffixes = new[] { " Bugfix", " Release", " Beta", " Alpha", " Stable", " -", " " };
-                foreach (var suffix in suffixes)
-                {
-                    var index = cleanTag.IndexOf(suffix);
-                    if (index > 0)
-                    {
-                        cleanTag = cleanTag.Substring(0, index);
-                        KitLugia.Core.Logger.Log($"Removido sufixo '{suffix}': '{cleanTag}'");
-                    }
-                }
-                
-                cleanTag = cleanTag.Trim();
-                
-
-                var versionMatch = System.Text.RegularExpressions.Regex.Match(cleanTag, @"^\d+\.\d+\.\d+");
-                if (versionMatch.Success)
-                {
-                    var versionString = versionMatch.Value;
-                    KitLugia.Core.Logger.Log($"YZ ParseVersion success: '{tag}' -> '{versionString}'");
-                    return new System.Version(versionString);
-                }
-                
-                // Se não encontrar pattern X.Y.Z, tenta X.Y
-                versionMatch = System.Text.RegularExpressions.Regex.Match(cleanTag, @"^\d+\.\d+");
-                if (versionMatch.Success)
-                {
-                    var versionString = versionMatch.Value + ".0"; // Adiciona .0 para completar
-                    KitLugia.Core.Logger.Log($"YZ ParseVersion X.Y: '{tag}' -> '{versionString}'");
-                    return new System.Version(versionString);
-                }
-                
-                // Se não encontrou nada, tenta parse direto
-                if (System.Version.TryParse(cleanTag, out var directVersion))
-                {
-                    KitLugia.Core.Logger.Log($"YZ ParseVersion direct: '{tag}' -> '{directVersion}'");
-                    return directVersion;
-                }
-                
-                KitLugia.Core.Logger.Log($"✅ ParseVersion failed: '{tag}' -> no version pattern found");
-                return new System.Version("1.0.0");
-            }
-            catch (Exception ex)
-            {
-                KitLugia.Core.Logger.Log($"✅ ParseVersion error: '{tag}' -> {ex.Message}");
-                return new System.Version("1.0.0");
-            }
-        }
 
         /// <summary>
         /// Executa a verificação com guarda anti-reentrância (clique duplo / abertura + clique).
         /// </summary>
-        private async Task RunCheckAsync(bool forceRefresh)
+        private async Task RunCheckAsync(bool forceRefresh, CancellationToken cancellationToken)
         {
-            if (_isUpdateOperation) return;
+            if (_isUpdateOperation || cancellationToken.IsCancellationRequested) return;
             _isUpdateOperation = true;
             try
             {
-                await CheckForUpdatesAsync(forceRefresh);
+                await CheckForUpdatesAsync(forceRefresh, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -462,7 +494,7 @@ namespace KitLugia.GUI.Pages
         // "Verificar Agora" ignora o cache de 1 h: o usuário quer saber se saiu release nova AGORA.
         private async void CheckButton_Click(object sender, RoutedEventArgs e)
         {
-            await RunCheckAsync(forceRefresh: true);
+            await RunCheckAsync(forceRefresh: true, cancellationToken: _lifetimeCts.Token);
         }
 
         private void BtnOpenRepo_Click(object sender, RoutedEventArgs e)

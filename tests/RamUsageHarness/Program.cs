@@ -61,6 +61,35 @@ internal static class Program
         // ─────────────────────────────────────────────────────────────────
         // 2) INTERFACE REAL: janela WPF, aba Desempenho, card de Memória
         // ─────────────────────────────────────────────────────────────────
+        Console.WriteLine("\n== 1.1) MemoryOptimizer: validacao de leitura e ABI ==");
+        bool okCoreStats = KitLugia.Core.MemoryOptimizer.TryGetMemoryStats(out var coreStats, out int coreError);
+        Check(okCoreStats, $"MemoryOptimizer.TryGetMemoryStats responde (Win32 {coreError})");
+        if (okCoreStats)
+        {
+            Check(coreStats.TotalBytes > 0, "MemoryOptimizer informa RAM total maior que zero");
+            Check(coreStats.AvailBytes <= coreStats.TotalBytes, "RAM disponivel nao ultrapassa o total");
+            Check(coreStats.UsedGB > 0 && coreStats.UsedGB <= coreStats.TotalGB, "RAM usada esta dentro do total");
+        }
+        if (okCoreStats)
+        {
+            var throwingWrapperStats = KitLugia.Core.MemoryOptimizer.GetMemoryStats();
+            Check(throwingWrapperStats.TotalBytes == coreStats.TotalBytes,
+                  "GetMemoryStats retorna a mesma medicao validada do TryGetMemoryStats");
+        }
+        var invalidModeResult = KitLugia.Core.MemoryOptimizer.Optimize((KitLugia.Core.MemoryOptimizer.CleaningMode)99,
+            new KitLugia.Core.MemoryOptimizer.AdvancedCleaningSettings());
+        Check(!invalidModeResult.Success, "modo de limpeza fora do enum e rejeitado sem executar comandos");
+        var disabledOptionsResult = KitLugia.Core.MemoryOptimizer.Optimize(
+            KitLugia.Core.MemoryOptimizer.CleaningMode.Leve,
+            new KitLugia.Core.MemoryOptimizer.AdvancedCleaningSettings(WorkingSet: false));
+        Check(!disabledOptionsResult.Success, "nenhuma operacao habilitada retorna falha explicita (sem falso sucesso)");
+        var cacheInfoType = typeof(KitLugia.Core.MemoryOptimizer).GetNestedType("SYSTEM_FILECACHE_INFORMATION", BindingFlags.NonPublic);
+        Check(cacheInfoType != null && System.Runtime.InteropServices.Marshal.SizeOf(cacheInfoType) == (IntPtr.Size == 8 ? 64 : 36),
+              "SYSTEM_FILECACHE_INFORMATION respeita SIZE_T/alinhamento nativo da arquitetura");
+        var combineInfoType = typeof(KitLugia.Core.MemoryOptimizer).GetNestedType("MEMORY_COMBINE_INFORMATION_EX", BindingFlags.NonPublic);
+        Check(combineInfoType != null && System.Runtime.InteropServices.Marshal.SizeOf(combineInfoType) == (IntPtr.Size == 8 ? 24 : 12),
+              "MEMORY_COMBINE_INFORMATION_EX respeita HANDLE/SIZE_T/alinhamento nativo");
+
         Console.WriteLine("\n== 2) Janela real (aba Desempenho) ==");
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         try

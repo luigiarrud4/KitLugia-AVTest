@@ -280,7 +280,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                 {
                     TxtTakeOwnResult.Text = $"📋 {info.Name} — dono atual: {info.Owner}";
                     TxtTakeOwnResult.Foreground = new SolidColorBrush(Color.FromRgb(255, 215, 0));
-                    TxtTakeOwnDetail.Text = info.Detail + "\n\nClique em 'Assumir' para tornar-se dono (Administradores + FullControl).";
+                    TxtTakeOwnDetail.Text = info.Detail + "\n\nClique em 'Assumir' para alterar o proprietário e aplicar as permissões solicitadas. ACLs que não puderem ser lidas serão preservadas; o Kit informará se o acesso continuar bloqueado.";
                 }
                 else
                 {
@@ -333,8 +333,8 @@ namespace KitLugia.GUI.Pages.WindowsSettings
 
             try
             {
-                // Pipeline garantido: privilégios → ownership (com fallback takeown/icacls) →
-                // verificação de acesso. Se o Kit não estiver elevado, roda num worker elevado.
+                // Pipeline garantido: privilégios → ownership com preservação da DACL →
+                // verificação de acesso. Fallback recursivo icacls não é automático.
                 var result = await RunGuaranteedAsync(path, KitLugia.Core.GuaranteedAction.TakeOwnership,
                     recursive, grantFullControl, msg =>
                     {
@@ -399,7 +399,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                     return (true,
                         Path.GetFileName(path.TrimEnd('\\')) ?? path,
                         "(acesso negado)",
-                        $"A pasta/arquivo EXISTE mas a ACL nega leitura (erro {errCode}) — dono provável: TrustedInstaller/System (ex: Windows.old).\nClique em 'Assumir': o Kit usa SeTakeOwnershipPrivilege + fallback clássico takeown/icacls.");
+                        $"A pasta/arquivo EXISTE mas a ACL nega leitura (erro {errCode}) — dono provável: TrustedInstaller/System (ex: Windows.old).\nClique em 'Assumir': o Kit usa SeTakeOwnershipPrivilege e preserva a DACL quando não consegue lê-la. Pode ser necessário ajustar permissões manualmente se a ACL continuar bloqueando o acesso.");
                 }
 
                 string name = Path.GetFileName(path.TrimEnd('\\')) ?? path;
@@ -439,7 +439,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
 
         private async void BtnQuickAnalyze_Click(object sender, RoutedEventArgs e)
         {
-            string path = TxtQuickPath?.Text?.Trim();
+            string? path = TxtQuickPath?.Text?.Trim();
             if (string.IsNullOrEmpty(path)) path = TxtTakeOwnPath?.Text?.Trim();
             if (string.IsNullOrEmpty(path)) return;
 
@@ -517,7 +517,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
 
         private async void BtnTryDelete_Click(object sender, RoutedEventArgs e)
         {
-            string path = TxtQuickPath?.Text?.Trim();
+            string? path = TxtQuickPath?.Text?.Trim();
             if (string.IsNullOrEmpty(path)) path = TxtTakeOwnPath?.Text?.Trim();
             if (string.IsNullOrEmpty(path)) return;
 
@@ -800,7 +800,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
 
         private async void BtnQuickRelease_Click(object sender, RoutedEventArgs e)
         {
-            string path = TxtQuickPath?.Text?.Trim();
+            string? path = TxtQuickPath?.Text?.Trim();
             if (string.IsNullOrEmpty(path)) path = TxtTakeOwnPath?.Text?.Trim();
             if (string.IsNullOrEmpty(path) || _quickResults.Count == 0) return;
 
@@ -938,7 +938,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                 {
                     Owner = Window.GetWindow(this)
                 };
-                string path = TxtQuickPath?.Text?.Trim();
+                string? path = TxtQuickPath?.Text?.Trim();
                 if (string.IsNullOrEmpty(path)) path = TxtTakeOwnPath?.Text?.Trim();
                 if (!string.IsNullOrEmpty(path) && (File.Exists(path) || Directory.Exists(path)))
                 {

@@ -224,7 +224,7 @@ namespace KitLugia.GUI.Windows.TaskManager
             double avg = 0, peak = 0;
             if (n > 0)
             {
-                foreach (var v in hist) { avg += v; if (v > peak) peak = v; }
+                foreach (var v in hist!) { avg += v; if (v > peak) peak = v; }
                 avg /= n;
             }
 

@@ -16,6 +16,7 @@ namespace KitLugia.GUI.Pages
     {
         private bool _isLoading = true;
         private bool _isOptimizationOperation;
+        private bool _cleanedUp;
 
         public OptimizationPage()
         {
@@ -26,6 +27,8 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
             this.Unloaded -= OptimizationPage_Unloaded;
             this.Loaded -= OptimizationPage_Loaded;
             this.DataContext = null;
@@ -53,75 +56,69 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadStateAsync()
         {
+            if (_cleanedUp) return;
             _isLoading = true;
-
-            await Task.Run(() =>
+            try
             {
-                // RAM
-                var memInfo = MemoryOptimizer.GetMemoryStats();
-                double ramPercent = memInfo.Percent;
-                double ramUsedGB = memInfo.UsedGB;
-
-                // CPU
-                double cpuLoad = GetCpuLoad();
-
-                // Uptime
-                TimeSpan uptime = TimeSpan.FromMilliseconds(Environment.TickCount64);
-
-                // Auto-clean settings
+                // Snapshot dos settings simples na UI; somente consultas de sistema
+                // potencialmente lentas rodam no worker.
                 var trayService = GetTrayService();
                 bool autoCleanEnabled = trayService?.AutoCleanEnabled ?? false;
                 int threshold = trayService?.AutoCleanThresholdPercent ?? 80;
                 int interval = trayService?.MonitorIntervalSeconds ?? 30;
 
-                // Power plans
-                var plans = Toolbox.GetAllPowerPlans();
-                var activePlan = Toolbox.GetActivePowerPlan();
-
-                // Startup
-                bool startWithWindows = TrayIconService.IsAutoStartEnabled();
-                bool turboBoot = SystemTweaks.IsTurboBootEnabled();
-                bool turboShutdown = SystemTweaks.IsFastShutdownEnabled();
-
-                Dispatcher.Invoke(() =>
+                var state = await Task.Run(() =>
                 {
-                    // Status cards
-                    TxtRamUsage.Text = $"{ramPercent:F0}%";
-                    TxtCpuUsage.Text = $"{cpuLoad:F0}%";
-                    TxtAutoCleanStatus.Text = autoCleanEnabled ? "ON" : "OFF";
-                    TxtUptime.Text = uptime.TotalDays >= 1
-                        ? $"{(int)uptime.TotalDays}d {uptime.Hours}h"
-                        : $"{uptime.Hours}h {uptime.Minutes}m";
-
-                    // Auto-clean
-                    ChkAutoClean.IsChecked = autoCleanEnabled;
-                    SliderThreshold.Value = threshold;
-                    TxtThresholdValue.Text = $"{threshold}%";
-                    SliderInterval.Value = interval;
-                    TxtIntervalValue.Text = $"{interval} segundos";
-
-                    // Power plans
-                    CmbPowerPlan.Items.Clear();
-                    foreach (var plan in plans)
-                    {
-                        var item = new ComboBoxItem
-                        {
-                            Content = plan.Name,
-                            Tag = plan.Guid
-                        };
-                        CmbPowerPlan.Items.Add(item);
-                        if (plan.Guid.Equals(activePlan.Guid, StringComparison.OrdinalIgnoreCase))
-                            CmbPowerPlan.SelectedItem = item;
-                    }
-
-                    // Startup
-                    ChkStartWithWindows.IsChecked = startWithWindows;
-                    ChkTurboBoot.IsChecked = turboBoot;
-                    ChkTurboShutdown.IsChecked = turboShutdown;
-
-                    _isLoading = false;
+                    var memInfo = MemoryOptimizer.GetMemoryStats();
+                    double cpuLoad = GetCpuLoad();
+                    TimeSpan uptime = TimeSpan.FromMilliseconds(Environment.TickCount64);
+                    var plans = Toolbox.GetAllPowerPlans();
+                    var activePlan = Toolbox.GetActivePowerPlan();
+                    bool startWithWindows = TrayIconService.IsAutoStartEnabled();
+                    bool turboBoot = SystemTweaks.IsTurboBootEnabled();
+                    bool turboShutdown = SystemTweaks.IsFastShutdownEnabled();
+                    return (RamPercent: memInfo.Percent, CpuLoad: cpuLoad, Uptime: uptime,
+                        Plans: plans, ActivePlan: activePlan, StartWithWindows: startWithWindows,
+                        TurboBoot: turboBoot, TurboShutdown: turboShutdown);
                 });
-            });
+
+                // O await retorna ao Dispatcher; não há Invoke síncrono do worker e
+                // nenhuma atualização é aplicada depois que a página foi descarregada.
+                if (_cleanedUp || !IsLoaded) return;
+                TxtRamUsage.Text = $"{state.RamPercent:F0}%";
+                TxtCpuUsage.Text = $"{state.CpuLoad:F0}%";
+                TxtAutoCleanStatus.Text = autoCleanEnabled ? "ON" : "OFF";
+                TxtUptime.Text = state.Uptime.TotalDays >= 1
+                    ? $"{(int)state.Uptime.TotalDays}d {state.Uptime.Hours}h"
+                    : $"{state.Uptime.Hours}h {state.Uptime.Minutes}m";
+
+                ChkAutoClean.IsChecked = autoCleanEnabled;
+                SliderThreshold.Value = threshold;
+                TxtThresholdValue.Text = $"{threshold}%";
+                SliderInterval.Value = interval;
+                TxtIntervalValue.Text = $"{interval} segundos";
+
+                CmbPowerPlan.Items.Clear();
+                foreach (var plan in state.Plans)
+                {
+                    var item = new ComboBoxItem { Content = plan.Name, Tag = plan.Guid };
+                    CmbPowerPlan.Items.Add(item);
+                    if (plan.Guid.Equals(state.ActivePlan.Guid, StringComparison.OrdinalIgnoreCase))
+                        CmbPowerPlan.SelectedItem = item;
+                }
+
+                ChkStartWithWindows.IsChecked = state.StartWithWindows;
+                ChkTurboBoot.IsChecked = state.TurboBoot;
+                ChkTurboShutdown.IsChecked = state.TurboShutdown;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("OptimizationPage.LoadStateAsync", ex.Message);
+            }
+            finally
+            {
+                if (!_cleanedUp && IsLoaded) _isLoading = false;
+            }
         }
 
         // "?"?"🧹 Auto-Clean "?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?
@@ -167,20 +164,27 @@ namespace KitLugia.GUI.Pages
 
         // "?"?"⚡ Power Plans "?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?
 
-        private void CmbPowerPlan_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private async void CmbPowerPlan_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_isLoading) return;
             if (CmbPowerPlan.SelectedItem is not ComboBoxItem item) return;
             string? guid = item.Tag?.ToString();
             if (string.IsNullOrEmpty(guid)) return;
-
-            _ = Task.Run(() => Toolbox.SetActivePowerPlan(guid));
-            ShowResult($"✅. Plano de energia alterado para: {item.Content}");
+            string planName = item.Content?.ToString() ?? "selecionado";
+            try
+            {
+                var result = await Task.Run(() => Toolbox.SetActivePowerPlan(guid));
+                if (IsLoaded)
+                    ShowResult(result.Success
+                        ? $"✅. Plano de energia alterado para: {planName}"
+                        : $"❌ Não foi possível ativar o plano: {planName}. {result.Message}");
+            }
+            catch (Exception ex) { Logger.LogError("CmbPowerPlan_SelectionChanged", ex.Message); }
         }
 
-        private void BtnRefreshPowerPlans_Click(object sender, RoutedEventArgs e)
+        private async void BtnRefreshPowerPlans_Click(object sender, RoutedEventArgs e)
         {
-            _ = LoadStateAsync();
+            await LoadStateAsync();
         }
 
         private async void BtnUltimatePower_Click(object sender, RoutedEventArgs e)
@@ -216,6 +220,7 @@ namespace KitLugia.GUI.Pages
                 ChkStartWithWindows.IsEnabled = false;
 
                 await Task.Run(() => TrayIconService.SetAutoStart(enable));
+                if (_cleanedUp || !IsLoaded) return;
 
                 // Verifica estado real
                 bool actual = TrayIconService.IsAutoStartEnabled();
@@ -233,25 +238,39 @@ namespace KitLugia.GUI.Pages
             }
         }
 
-        private void ChkTurboBoot_Click(object sender, RoutedEventArgs e)
+        private async void ChkTurboBoot_Click(object sender, RoutedEventArgs e)
         {
             if (_isLoading) return;
             bool enable = ChkTurboBoot.IsChecked == true;
-            SystemTweaks.ToggleTurboBoot(enable);
-            var tray = GetTrayService();
-            if (tray != null) { tray.TurboBootEnabled = enable; tray.SaveSettings(); }
-            ShowResult(enable ? "✅. Turbo Boot ativado." : "❌️ Turbo Boot desativado.");
+            try
+            {
+                await Task.Run(() => SystemTweaks.ToggleTurboBoot(enable));
+                var tray = GetTrayService();
+                if (tray != null) { tray.TurboBootEnabled = enable; tray.SaveSettings(); }
+                if (IsLoaded) ShowResult(enable ? "✅. Turbo Boot ativado." : "❌️ Turbo Boot desativado.");
+            }
+            catch (Exception ex) { Logger.LogError("ChkTurboBoot_Click", ex.Message); }
         }
 
-        private void ChkTurboShutdown_Click(object sender, RoutedEventArgs e)
+        private async void ChkTurboShutdown_Click(object sender, RoutedEventArgs e)
         {
             if (_isLoading) return;
-            SystemTweaks.ToggleFastShutdown();
-            bool actual = SystemTweaks.IsFastShutdownEnabled();
-            ChkTurboShutdown.IsChecked = actual;
-            var tray = GetTrayService();
-            if (tray != null) { tray.TurboShutdownEnabled = actual; tray.SaveSettings(); }
-            ShowResult(actual ? "✅. Turbo Shutdown ativado." : "❌️ Turbo Shutdown desativado.");
+            try
+            {
+                bool actual = await Task.Run(() =>
+                {
+                    SystemTweaks.ToggleFastShutdown();
+                    return SystemTweaks.IsFastShutdownEnabled();
+                });
+                var tray = GetTrayService();
+                if (tray != null) { tray.TurboShutdownEnabled = actual; tray.SaveSettings(); }
+                if (IsLoaded)
+                {
+                    ChkTurboShutdown.IsChecked = actual;
+                    ShowResult(actual ? "✅. Turbo Shutdown ativado." : "❌️ Turbo Shutdown desativado.");
+                }
+            }
+            catch (Exception ex) { Logger.LogError("ChkTurboShutdown_Click", ex.Message); }
         }
 
         // "?"?"🔧 Tarefas de Manutenção "?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?
@@ -284,6 +303,7 @@ namespace KitLugia.GUI.Pages
             {
                 ShowResult("Y' Otimizando RAM...");
                 await Task.Run(() => MemoryOptimizer.Optimize(MemoryOptimizer.CleaningMode.Normal));
+                if (_cleanedUp || !IsLoaded) return;
                 var memInfo = MemoryOptimizer.GetMemoryStats();
                 ShowResult($"✅. RAM otimizada. Uso atual: {memInfo.Percent:F0}% ({memInfo.UsedGB:F1} GB).");
                 TxtRamUsage.Text = $"{memInfo.Percent:F0}%";
@@ -298,11 +318,18 @@ namespace KitLugia.GUI.Pages
             }
         }
 
-        private void BtnCheckDisk_Click(object sender, RoutedEventArgs e)
+        private async void BtnCheckDisk_Click(object sender, RoutedEventArgs e)
         {
             ShowResult("Agendando verificação de disco para próxima reinicialização...");
-            _ = Task.Run(() => Toolbox.ScheduleDiskCheck("C:"));
-            ShowResult("✅. CHKDSK agendado para C: na próxima reinicialização.");
+            try
+            {
+                var result = await Task.Run(() => Toolbox.ScheduleDiskCheck("C:"));
+                if (IsLoaded)
+                    ShowResult(result.Success
+                        ? "✅. CHKDSK agendado para C: na próxima reinicialização."
+                        : $"❌ Não foi possível agendar CHKDSK: {result.Message}");
+            }
+            catch (Exception ex) { Logger.LogError("BtnCheckDisk_Click", ex.Message); if (IsLoaded) ShowResult($"❌ Erro ao agendar CHKDSK: {ex.Message}"); }
         }
 
         private async void BtnFlushDns_Click(object sender, RoutedEventArgs e)
@@ -348,10 +375,8 @@ namespace KitLugia.GUI.Pages
 
         private void ShowResult(string message)
         {
-            Dispatcher.Invoke(() =>
-            {
-                TxtActionResult.Text = message;
-            });
+            if (_cleanedUp || !IsLoaded) return;
+            TxtActionResult.Text = message;
         }
     }
 }

@@ -25,13 +25,26 @@ namespace KitLugia.GUI.Pages
         private string? _injectedPath = null;
         private bool _isLinux = false;
         private Action<string>? _logUpdateHandler;
+        private readonly CancellationTokenSource _lifecycleCts = new();
+        private bool _cleanedUp;
 
         public WinbootPage()
         {
             InitializeComponent();
 
 
-            _logUpdateHandler = (msg) => Dispatcher.Invoke(() => AppendLog(msg));
+            _logUpdateHandler = (msg) =>
+            {
+                if (_cleanedUp || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (!_cleanedUp && IsLoaded) AppendLog(msg);
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            };
             WinbootManager.OnLogUpdate += _logUpdateHandler;
 
 
@@ -44,6 +57,9 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+            _lifecycleCts.Cancel();
 
             if (_logUpdateHandler != null)
             {
@@ -323,28 +339,35 @@ namespace KitLugia.GUI.Pages
 
         private async Task RefreshDisksAsync()
         {
-            WinbootManager.Log("Atualizando lista de discos...");
-            // Enumeração de discos (IOCTL/WMI) fora da UI thread — não trava a navegação
-            var disks = await Task.Run(() => WinbootManager.GetDisks(true));
-            _disks = disks;
-            ComboDisks.ItemsSource = _disks;
-            if (_disks.Count > 0)
+            if (_cleanedUp) return;
+            try
             {
-                ComboDisks.SelectedIndex = 0;
-                
-                // Auto-selecionar partição C: (ou a maior com letra de unidade)
-                var disk = _disks[0];
-                var cPart = disk.Partitions.OrderByDescending(p => p.DriveLetter.Equals("C:", StringComparison.OrdinalIgnoreCase))
-                                          .ThenByDescending(p => p.Size)
-                                          .FirstOrDefault(p => !string.IsNullOrEmpty(p.DriveLetter) && p.Size >= 15000000000);
-                
-                if (cPart != null)
+                WinbootManager.Log("Atualizando lista de discos...");
+                // Enumeração de discos (IOCTL/WMI) fora da UI thread — não trava a navegação
+                var disks = await Task.Run(() => WinbootManager.GetDisks(true), _lifecycleCts.Token);
+                if (_cleanedUp) return;
+                _disks = disks;
+                ComboDisks.ItemsSource = _disks;
+                if (_disks.Count > 0)
                 {
-                    ComboPartitions.SelectedItem = cPart;
-                    WinbootManager.Log($"Auto-seleção Sniper: Partição {cPart.DriveLetter} ({cPart.Label}) escolhida como alvo.");
+                    ComboDisks.SelectedIndex = 0;
+
+                    // Auto-selecionar partição C: (ou a maior com letra de unidade)
+                    var disk = _disks[0];
+                    var cPart = disk.Partitions.OrderByDescending(p => p.DriveLetter.Equals("C:", StringComparison.OrdinalIgnoreCase))
+                                              .ThenByDescending(p => p.Size)
+                                              .FirstOrDefault(p => !string.IsNullOrEmpty(p.DriveLetter) && p.Size >= 15000000000);
+
+                    if (cPart != null)
+                    {
+                        ComboPartitions.SelectedItem = cPart;
+                        WinbootManager.Log($"Auto-seleção Sniper: Partição {cPart.DriveLetter} ({cPart.Label}) escolhida como alvo.");
+                    }
                 }
+                TxtStatus.Text = "Discos atualizados.";
             }
-            TxtStatus.Text = "Discos atualizados.";
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { WinbootManager.Log($"Falha ao atualizar discos: {ex.Message}"); }
         }
 
         private void BtnRefresh_Click(object sender, RoutedEventArgs e) => RefreshDisks();
@@ -383,13 +406,17 @@ namespace KitLugia.GUI.Pages
                 if (TxtQuickHint != null) TxtQuickHint.Text = "Detectando idioma da ISO em segundo plano...";
                 // Fire-and-forget: não bloqueia UI (mount de 2.5s roda em background)
                 var isoPath = dlg.FileName;
+                var token = _lifecycleCts.Token;
                 _ = Task.Run(async () =>
                 {
                     try
                     {
+                        token.ThrowIfCancellationRequested();
                         string autoLang = await WinbootManager.DetectIsoLanguage(isoPath);
-                        Dispatcher.Invoke(() =>
+                        if (token.IsCancellationRequested || _cleanedUp || Dispatcher.HasShutdownStarted) return;
+                        await Dispatcher.InvokeAsync(() =>
                         {
+                            if (_cleanedUp || !IsLoaded || token.IsCancellationRequested) return;
                             SelectWinbootLanguage(autoLang);
                             if (TxtDetectedIsoType != null) TxtDetectedIsoType.Text = $"Detectado: {autoLang} (pode alterar em Opções Rápidas)";
                             if (TxtQuickHint != null) TxtQuickHint.Text = $"ISO: {autoLang} — altere acima se quiser. Padrão pt-BR garante que não inicie em inglês.";
@@ -746,7 +773,7 @@ namespace KitLugia.GUI.Pages
                 int requiredMb = requiredGb * 1024;
                 long freeMb = (long)(selPart.FreeSpace / (1024L * 1024));
                 string selDrive = selPart.DriveLetter.Replace(":", "");
-                string sysDrive = Path.GetPathRoot(Environment.SystemDirectory)?.Replace(":", "");
+                string? sysDrive = Path.GetPathRoot(Environment.SystemDirectory)?.Replace(":", "");
 
                 bool isSystemDrive = selDrive.Equals(sysDrive, StringComparison.OrdinalIgnoreCase);
 
@@ -845,13 +872,23 @@ namespace KitLugia.GUI.Pages
                     PanelLanguageSelection.Visibility = isWindows ? Visibility.Visible : Visibility.Collapsed;
                     OverlayConfig.Visibility = Visibility.Visible;
                     // Pré-seleciona idioma em background (cache evita segundo mount)
+                    // Capturar o caminho na thread UI: controles WPF não podem ser lidos
+                    // de dentro do worker criado por Task.Run.
+                    string isoPathForLanguage = TxtIsoPath.Text;
+                    var lifecycleToken = _lifecycleCts.Token;
                     _ = Task.Run(async () =>
                     {
                         try
                         {
-                            string autoLang = await WinbootManager.DetectIsoLanguage(TxtIsoPath.Text);
-                            Dispatcher.Invoke(() =>
+                            lifecycleToken.ThrowIfCancellationRequested();
+                            string autoLang = await WinbootManager.DetectIsoLanguage(isoPathForLanguage);
+                            if (lifecycleToken.IsCancellationRequested || _cleanedUp || !IsLoaded ||
+                                Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                                return;
+
+                            await Dispatcher.InvokeAsync(() =>
                             {
+                                if (_cleanedUp || !IsLoaded || lifecycleToken.IsCancellationRequested) return;
                                 bool hasLang = false;
                                 foreach (var it in CmbWinbootLanguage.Items)
                                     if (it is ComboBoxItem c && string.Equals(c.Tag?.ToString(), autoLang, StringComparison.OrdinalIgnoreCase)) { hasLang = true; break; }
@@ -859,8 +896,9 @@ namespace KitLugia.GUI.Pages
                                 else { SelectWinbootLanguage("pt-BR"); TxtWinbootLanguageHint.Text = $"ISO detectada: {autoLang} (sem opção direta) — padrão mantido em pt-BR. Você pode alterar acima."; }
                             });
                         }
-                        catch { }
-                    });
+                        catch (OperationCanceledException) { }
+                        catch (Exception ex) { WinbootManager.Log($"Falha ao detectar idioma da ISO: {ex.Message}"); }
+                    }, lifecycleToken);
                 }
                 else
                 {
@@ -1174,13 +1212,15 @@ namespace KitLugia.GUI.Pages
                 for (int i = 0; i < 5; i++)
                 {
                     await Task.Delay(400);
-                    var poll = WinbootManager.GetDisks();
+                    // A enumeração pode recorrer a WMI e levar vários segundos.
+                    // Não executar esse trabalho síncrono na thread de renderização.
+                    var poll = await Task.Run(() => WinbootManager.GetDisks());
                     var found = poll.SelectMany(d => d.Partitions).Any(p => p.Label.Equals(WinbootManager.WINBOOT_LABEL, StringComparison.OrdinalIgnoreCase) || p.Label.StartsWith("KITLUGIA", StringComparison.OrdinalIgnoreCase));
                     if (found) break;
                 }
 
                 // 2. Localizar a nova partição
-                var disks = WinbootManager.GetDisks();
+                var disks = await Task.Run(() => WinbootManager.GetDisks());
                 var newPart = disks.SelectMany(d => d.Partitions)
                                   .FirstOrDefault(p => p.Label.Equals(WinbootManager.WINBOOT_LABEL, StringComparison.OrdinalIgnoreCase) ||
                                                        p.Label.StartsWith("KITLUGIA", StringComparison.OrdinalIgnoreCase));
@@ -1387,42 +1427,56 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnRemove_Click(object sender, RoutedEventArgs e)
         {
-             // Task.Run: GetDisks pode cair no fallback WMI (segundos) — na UI thread travava
-             // o clique de Remover até a enumeração terminar.
-             var candidates = await Task.Run(() => WinbootManager.GetRemovablePartitions());
-
-             if (candidates.Count == 0)
+             try
              {
-                 if (ConfirmAction("Nenhuma partição Winboot detectada no disco.\n\nDeseja realizar uma varredura para limpar entradas de boot antigas (Múltiplos Boots na Tela Azul) criadas pelo KitLugia?"))
-                 {
-                     await ExecuteBcdCleanupWithUI();
-                 }
-                 return;
-             }
+                 // Task.Run: GetDisks pode cair no fallback WMI (segundos) — na UI thread travava
+                 // o clique de Remover até a enumeração terminar.
+                 var token = _lifecycleCts.Token;
+                 var candidates = await Task.Run(() => WinbootManager.GetRemovablePartitions(), token);
+                 if (_cleanedUp || !IsLoaded || token.IsCancellationRequested) return;
 
-             if (candidates.Count == 1)
+                 if (candidates.Count == 0)
+                 {
+                     if (ConfirmAction("Nenhuma partição Winboot detectada no disco.\n\nDeseja realizar uma varredura para limpar entradas de boot antigas (Múltiplos Boots na Tela Azul) criadas pelo KitLugia?"))
+                     {
+                         await ExecuteBcdCleanupWithUI();
+                     }
+                     return;
+                 }
+
+                 if (candidates.Count == 1)
+                 {
+                     var target = candidates[0];
+                     if (ConfirmAction($"Encontrada partição Winboot em {target.DriveLetter} ({target.Label} - {target.Size / 1024 / 1024 / 1024} GB).\n\nDeseja DELETAR a partição e as entradas de boot da Tela Azul?"))
+                     {
+                         _ = ExecuteRemoval(target);
+                     }
+                     return;
+                 }
+
+                 // Múltiplos candidatos -> Mostrar card inline
+                 WinbootManager.Log($"Encontrados {candidates.Count} candidatos para remoção. Mostrando seletor...");
+                 ComboRemovalCandidates.ItemsSource = candidates.Select(p => new { Value = p, DisplayName = $"[{p.DriveLetter}] {p.Label} ({p.Size / 1024 / 1024 / 1024} GB) - Disk {p.DiskIndex}" }).ToList();
+                 ComboRemovalCandidates.SelectedIndex = 0;
+                 CardRemovalSelection.Visibility = Visibility.Visible;
+             }
+             catch (OperationCanceledException) { }
+             catch (Exception ex)
              {
-                 var target = candidates[0];
-                 if (ConfirmAction($"Encontrada partição Winboot em {target.DriveLetter} ({target.Label} - {target.Size / 1024 / 1024 / 1024} GB).\n\nDeseja DELETAR a partição e as entradas de boot da Tela Azul?"))
-                 {
-                     ExecuteRemoval(target);
-                 }
-                 return;
+                 WinbootManager.Log($"Falha ao localizar partições Winboot para remoção: {ex.Message}");
+                 if (!_cleanedUp && IsLoaded)
+                     ShowError($"Não foi possível localizar as partições Winboot: {ex.Message}");
              }
-
-             // Múltiplos candidatos -> Mostrar card inline
-             WinbootManager.Log($"Encontrados {candidates.Count} candidatos para remoção. Mostrando seletor...");
-             ComboRemovalCandidates.ItemsSource = candidates.Select(p => new { Value = p, DisplayName = $"[{p.DriveLetter}] {p.Label} ({p.Size / 1024 / 1024 / 1024} GB) - Disk {p.DiskIndex}" }).ToList();
-             ComboRemovalCandidates.SelectedIndex = 0;
-             CardRemovalSelection.Visibility = Visibility.Visible;
         }
 
         private async Task ExecuteBcdCleanupWithUI()
         {
+            if (_cleanedUp || !IsLoaded) return;
             WinbootManager.Log("Iniciando limpeza de entradas BCD...");
 
             // Escaneia as entradas BCD
             var entries = await WinbootManager.ScanWinbootForCleanup();
+            if (_cleanedUp || !IsLoaded || _lifecycleCts.IsCancellationRequested) return;
 
             if (entries.Count == 0)
             {
@@ -1535,6 +1589,7 @@ namespace KitLugia.GUI.Pages
 
         private void SetBusy(bool busy, string status = "", string title = "EXECUTANDO OPERAÇÃO")
         {
+            if (_cleanedUp || !IsLoaded) return;
             _isBusy = busy;
             OverlayBusy.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
             if (busy)
@@ -1549,39 +1604,47 @@ namespace KitLugia.GUI.Pages
 
         private void UpdateProgress(double percent, string message)
         {
-            if (!_isBusy) return;
-
-            Dispatcher.Invoke(() =>
+            if (_cleanedUp || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+            try
             {
-                TxtOpStatus.Text = $"Status: {message}";
-                TxtOpDesc.Text = message;
-                TxtLiveActivity.Text = message;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_cleanedUp || !IsLoaded || !_isBusy) return;
+                    TxtOpStatus.Text = $"Status: {message}";
+                    TxtOpDesc.Text = message;
+                    TxtLiveActivity.Text = message;
 
-                if (percent >= 0)
-                {
-                    ProgOp.IsIndeterminate = false;
-                    ProgOp.Value = percent;
-                }
-                else
-                {
-                    ProgOp.IsIndeterminate = true;
-                }
-            });
+                    if (percent >= 0)
+                    {
+                        ProgOp.IsIndeterminate = false;
+                        ProgOp.Value = percent;
+                    }
+                    else
+                    {
+                        ProgOp.IsIndeterminate = true;
+                    }
+                }));
+            }
+            catch (InvalidOperationException) { }
         }
 
         private void SetOperationComplete(bool success, string message)
         {
-            if (!_isBusy) return;
-
-            Dispatcher.Invoke(() =>
+            if (_cleanedUp || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+            try
             {
-                ProgOp.IsIndeterminate = false;
-                ProgOp.Value = 100;
-                TxtOpStatus.Text = success ? "Status: Concluído" : "Status: Erro";
-                TxtOpDesc.Text = message;
-                TxtLiveActivity.Text = message;
-                PanelOpFooter.Visibility = Visibility.Visible;
-            });
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_cleanedUp || !IsLoaded || !_isBusy) return;
+                    ProgOp.IsIndeterminate = false;
+                    ProgOp.Value = 100;
+                    TxtOpStatus.Text = success ? "Status: Concluído" : "Status: Erro";
+                    TxtOpDesc.Text = message;
+                    TxtLiveActivity.Text = message;
+                    PanelOpFooter.Visibility = Visibility.Visible;
+                }));
+            }
+            catch (InvalidOperationException) { }
         }
 
         private void BtnCloseOverlay_Click(object sender, RoutedEventArgs e)
@@ -1592,6 +1655,7 @@ namespace KitLugia.GUI.Pages
 
         private void UpdateStatus(string msg)
         {
+            if (_cleanedUp || !IsLoaded) return;
             TxtStatus.Text = msg;
             if (_isBusy)
             {
@@ -1624,8 +1688,10 @@ namespace KitLugia.GUI.Pages
             {
                 int requiredGB = WinbootManager.CalculateRequiredSizeGB(_injectedPath, TxtIsoPath.Text);
 
+                var token = _lifecycleCts.Token;
                 var (hasEnough, freeGB, reqGB, message) = await Task.Run(() =>
-                    WinbootManager.CheckSpaceForInstallation(part.DriveLetter, requiredGB));
+                    WinbootManager.CheckSpaceForInstallation(part.DriveLetter, requiredGB), token);
+                if (_cleanedUp || !IsLoaded || token.IsCancellationRequested) return;
 
                 if (!hasEnough)
                 {

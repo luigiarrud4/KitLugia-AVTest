@@ -44,29 +44,23 @@ namespace KitLugia.Core
             foreach (var kv in byVolume)
             {
                 ct.ThrowIfCancellationRequested();
-                var res = NativeMft.TryScanVolume(kv.Key, kv.Value.ToArray());
-                if (res == null || res.VolumeFailed || res.Index == null)
+                var paths = kv.Value.ToArray();
+                if (!NativeMft.TryComputeFolderSizes(kv.Key, paths, out var sizes)
+                    || sizes.Length != paths.Length)
                 {
-                    ClassicFallback(result, kv.Value, ct);
+                    ClassicFallback(result, paths, ct);
                     continue;
                 }
-                for (int i = 0; i < kv.Value.Count && i < res.PrefixRecs.Length; i++)
+                for (int i = 0; i < paths.Length; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    uint rec = res.PrefixRecs[i];
-                    if (rec == NativeMft.PrefixNotFound)
+                    if (sizes[i] < 0)
                     {
-                        ClassicFallback(result, new[] { kv.Value[i] }, ct);
+                        ClassicFallback(result, new[] { paths[i] }, ct);
                         continue;
                     }
-                    result[kv.Value[i]] = SumFolder(res.Index, res.Entries, rec, ct);
+                    result[paths[i]] = sizes[i];
                 }
-
-                // LIBERA o array de entradas deste volume ANTES de passar ao próximo:
-                // é a maior alocação do scan (~40 bytes × nº de arquivos do volume).
-                // Reter todos os volumes até o fim multiplicava o pico de RAM.
-                res.Entries = Array.Empty<MftEntry>();
-                res.Index = null;
             }
             return result;
         }
@@ -78,29 +72,6 @@ namespace KitLugia.Core
             if (full.Length < 6) return false;                                   // lixo quase vazio
             if (full.StartsWith(WindowsRoot, StringComparison.OrdinalIgnoreCase)) return false;
             return true;
-        }
-
-        private static long SumFolder(MftIndex index, MftEntry[] entries, uint rootRec, CancellationToken ct)
-        {
-            long total = 0;
-            var stack = new Stack<uint>();
-            stack.Push(rootRec);
-            while (stack.Count > 0)
-            {
-                ct.ThrowIfCancellationRequested();
-                uint rec = stack.Pop();
-                int s = index.Starts[(int)rec + 1];
-                int e = index.Starts[(int)rec + 2];
-                if (e > entries.Length) e = entries.Length;
-                for (int j = s; j < e; j++)
-                {
-                    var c = entries[j];
-                    if ((c.Flags & MftFlags.Reparse) != 0) continue; // junction: nao duplicar contagem
-                    if ((c.Flags & MftFlags.Directory) != 0) { stack.Push(c.Rec); continue; }
-                    total += (long)c.Size;
-                }
-            }
-            return total;
         }
 
         private static void ClassicFallback(Dictionary<string, long> result, IEnumerable<string> folders, CancellationToken ct)

@@ -14,8 +14,8 @@ namespace KitLugia.Core
     [SupportedOSPlatform("windows")]
     public enum BootableMediaMode
     {
-        RawIso,       // Rufus-like: write ISO directly to USB (sector by sector)
-        WindowsBoot,  // Use bcdboot + bootsect to create Windows bootable USB
+        RawIso,       // Extract ISO files to USB (not a sector-by-sector raw image write)
+        WindowsBoot,  // Copy official Windows ISO boot files and verify BIOS/UEFI structure
         WinPE         // Create WinPE/RE recovery drive
     }
 
@@ -172,6 +172,11 @@ namespace KitLugia.Core
                     var descriptor = Marshal.PtrToStructure<STORAGE_DEVICE_DESCRIPTOR>(descPtr);
                     Marshal.FreeHGlobal(descPtr);
 
+                    // Não basta o volume não ser C:. Discos SATA/NVMe internos de
+                    // dados também podem ter letras e não devem aparecer como mídia USB.
+                    if (descriptor.BusType != STORAGE_BUS_TYPE.BusTypeUsb)
+                        continue;
+
                     // Get drive letters for this physical disk
                     string driveLetter = GetDriveLetterForDisk(diskNum);
                     if (string.IsNullOrEmpty(driveLetter)) continue;
@@ -268,27 +273,72 @@ namespace KitLugia.Core
         public static async Task<(bool Success, string Message)> FormatDrive(string driveLetter,
             BootableMediaOptions options)
         {
+            options ??= new BootableMediaOptions();
             try
             {
-                var diskpartScript = $@"select volume {driveLetter.TrimEnd(':')}
+                string letter = (driveLetter ?? "").Trim().TrimEnd(':', '\\', '/').ToUpperInvariant();
+                if (letter.Length != 1 || letter[0] is < 'A' or > 'Z')
+                    return (false, "Letra de unidade inválida.");
+                if (letter.Equals(Path.GetPathRoot(Environment.SystemDirectory)?.TrimEnd('\\', ':'), StringComparison.OrdinalIgnoreCase))
+                    return (false, "A unidade do Windows em execução não pode ser formatada.");
+
+                string fileSystem = (options.FileSystem ?? "").Trim().ToUpperInvariant();
+                if (fileSystem is not ("NTFS" or "FAT32" or "FAT" or "EXFAT"))
+                    return (false, "Sistema de arquivos inválido.");
+                string label = options.Label ?? "";
+                if (label.Length > 32 || label.Any(char.IsControl) || label.Contains('"'))
+                    return (false, "Rótulo inválido (máximo 32 caracteres, sem aspas ou controles).");
+
+                // A letra precisa pertencer a um disco reconhecido como USB; nunca
+                // permita que esta rotina de limpeza receba um volume interno por engano.
+                int diskNumber = GetPhysicalDiskNumber(letter + ":");
+                if (diskNumber < 0 || !GetUsbDrives().Any(d => d.DiskNumber == (uint)diskNumber &&
+                    (d.DriveLetter ?? "").Trim().TrimEnd(':').Equals(letter, StringComparison.OrdinalIgnoreCase)))
+                    return (false, $"A unidade {letter}: não foi identificada como volume de um dispositivo USB.");
+
+                var diskInfo = PartitionManager.GetAllDisks().FirstOrDefault(d => d.Index == (uint)diskNumber);
+                if (diskInfo == null || diskInfo.IsSystemDisk || diskInfo.IsBootDisk)
+                    return (false, $"O disco {diskNumber} não pôde ser validado como não-sistema/não-boot.");
+
+                string formatArgs = $"format fs={fileSystem} label=\"{label}\"" + (options.QuickFormat ? " quick" : "");
+                var diskpartScript = $@"select disk {diskNumber}
 clean
 {(options.UseGPT ? "convert gpt" : "convert mbr")}
 create partition primary
-format fs={options.FileSystem} label={options.Label} quick
-active
+{formatArgs}
+assign letter={letter}
+{(options.UseGPT ? "" : "active")}
 exit";
 
-                string scriptPath = Path.Combine(Path.GetTempPath(), "kitformat.txt");
-                await File.WriteAllTextAsync(scriptPath, diskpartScript);
+                string scriptPath = Path.Combine(Path.GetTempPath(), $"kitformat-{Guid.NewGuid():N}.txt");
+                try
+                {
+                    await File.WriteAllTextAsync(scriptPath, diskpartScript);
+                    var (exitCode, output, error) = await Task.Run(() =>
+                        ProcessRunner.Run("diskpart", $"/s \"{scriptPath}\"", 60000));
+                    if (exitCode != 0)
+                        return (false, $"Falha ao formatar (código {exitCode}): {(string.IsNullOrWhiteSpace(error) ? output : error)}");
 
-                var (exitCode, output, error) = await Task.Run(() =>
-                    ProcessRunner.Run("diskpart", $"/s \"{scriptPath}\"", 60000));
+                    string root = letter + ":\\";
+                    if (!Directory.Exists(root))
+                        return (false, $"DiskPart terminou, mas a unidade {root} não foi recriada/atribuída.");
+                    try
+                    {
+                        string actualFs = new DriveInfo(root).DriveFormat;
+                        if (!actualFs.Equals(fileSystem, StringComparison.OrdinalIgnoreCase))
+                            return (false, $"Sistema de arquivos inesperado em {root}: {actualFs} (esperado {fileSystem}).");
+                    }
+                    catch (Exception verifyEx)
+                    {
+                        return (false, $"Não foi possível verificar a formatação de {root}: {verifyEx.Message}");
+                    }
 
-                try { File.Delete(scriptPath); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-                return exitCode == 0
-                    ? (true, $"Drive {driveLetter} formatado como {options.FileSystem}.")
-                    : (false, $"Falha ao formatar: {error}");
+                    return (true, $"Drive {letter}: formatado como {fileSystem}.");
+                }
+                finally
+                {
+                    try { File.Delete(scriptPath); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                }
             }
             catch (Exception ex)
             {
@@ -297,7 +347,8 @@ exit";
         }
 
         /// <summary>
-        /// Rufus-style raw ISO writing: writes ISO contents sector-by-sector to a physical USB drive.
+        /// Extracts the mounted ISO contents to a validated USB drive. This is a file-copy
+        /// workflow, not a sector-by-sector raw image writer; boot files are verified after copy.
         /// </summary>
         /// <summary>
         /// Detects the type of ISO: "Windows", "Ubuntu", "Debian", "Fedora", "Linux", or "Other".
@@ -352,18 +403,36 @@ exit";
         /// Executa bootsect.exe se disponível. Útil para boot BIOS legacy.
         /// Se não encontrado, apenas loga aviso (UEFI continua funcionando).
         /// </summary>
-        private static async Task RunBootsectIfAvailable(string arguments)
+        private static async Task<(bool Success, string Message)> RunBootsectIfAvailable(string arguments)
         {
             string? bootsectPath = FindBootsectPath();
             if (bootsectPath != null)
             {
-                await Task.Run(() => ProcessRunner.Run(bootsectPath, arguments, 30000));
+                var (exitCode, output, error) = await Task.Run(() => ProcessRunner.Run(bootsectPath, arguments, 30000));
+                if (exitCode != 0)
+                {
+                    string details = string.IsNullOrWhiteSpace(error) ? output : error;
+                    Logger.Log($"[BOOTSECT] Falha exit={exitCode}: {details}");
+                    return (false, $"bootsect falhou (código {exitCode}): {details}");
+                }
+                return (true, "");
             }
             else
             {
                 Logger.Log("[BOOTSECT] bootsect.exe não encontrado (instale Windows ADK para boot BIOS legacy). " +
                            "Boot UEFI continua funcionando normalmente.");
+                return (true, "bootsect.exe não encontrado; etapa opcional ignorada.");
             }
+        }
+
+        private static (bool Uefi, bool Bios) DetectBootFiles(string driveRoot)
+        {
+            string root = driveRoot.EndsWith("\\", StringComparison.Ordinal) ? driveRoot : driveRoot + "\\";
+            bool uefi = File.Exists(Path.Combine(root, "EFI", "BOOT", "BOOTX64.EFI")) ||
+                        File.Exists(Path.Combine(root, "EFI", "BOOT", "BOOTIA32.EFI"));
+            bool bios = File.Exists(Path.Combine(root, "bootmgr")) &&
+                        File.Exists(Path.Combine(root, "boot", "BCD"));
+            return (uefi, bios);
         }
 
         /// <summary>
@@ -432,93 +501,20 @@ exit";
         }
 
         /// <summary>
-        /// Creates a dual-boot USB drive (Easy2Boot style): one FAT32 EFI partition
-        /// and one NTFS data partition for ISOs. Both BIOS and UEFI bootable.
-        /// Uses Windows built-in bootx64.efi + BCD for UEFI, bootsect for BIOS.
+        /// Legacy dual-ISO workflow. Disabled until an actual ISO loader and
+        /// safe removable-disk confirmation are implemented.
         /// </summary>
         public static async Task<(bool Success, string Message)> CreateDualBootDrive(
             List<string> isoPaths, string driveLetter,
             IProgress<(double Percent, string Status)>? progress = null)
         {
-            int diskNumber = GetPhysicalDiskNumber(driveLetter);
-            if (diskNumber < 0)
-                return (false, "Não foi possível identificar o disco físico.");
-
-            progress?.Report((0.0, "Criando partições (FAT32 EFI + NTFS Data)..."));
-
-            char efiLetter = FindFreeDriveLetter('K');
-            char dataLetter = FindFreeDriveLetter((char)(efiLetter + 1));
-
-            // Script diskpart: clean, create EFI partition (512MB FAT32), rest NTFS
-            var diskpartScript = $@"select disk {diskNumber}
-clean
-convert gpt
-create partition efi size=512
-format fs=fat32 quick label=""KITEFI""
-assign letter=""{efiLetter}""
-create partition primary
-format fs=ntfs quick label=""KITDATA""
-assign letter=""{dataLetter}""
-exit";
-
-            string scriptPath = Path.Combine(Path.GetTempPath(), "kitdualboot.txt");
-            try
-            {
-                await File.WriteAllTextAsync(scriptPath, diskpartScript);
-                var (exitCode, _, error) = await Task.Run(() =>
-                    ProcessRunner.Run("diskpart", $"/s \"{scriptPath}\"", 60000));
-
-                if (exitCode != 0)
-                    return (false, $"Falha ao particionar: {error}");
-
-                progress?.Report((30.0, "Configurando boot UEFI..."));
-
-                // Copy Windows boot files to EFI partition
-                string efiDir = $@"{efiLetter}:\EFI\BOOT";
-                Directory.CreateDirectory(efiDir);
-
-                // Use Windows built-in bootx64.efi from System32
-                string bootmgfw = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                    "Boot", "EFI", "bootmgfw.efi");
-                if (File.Exists(bootmgfw))
-                {
-                    File.Copy(bootmgfw, Path.Combine(efiDir, "bootx64.efi"), true);
-                    File.Copy(bootmgfw, Path.Combine(efiDir, "bootmgfw.efi"), true);
-                }
-
-                progress?.Report((50.0, "Configurando boot BIOS (bootsect)..."));
-                await RunBootsectIfAvailable($"/nt60 {efiLetter}: /force /mbr");
-
-                // Copy ISOs to data partition
-                progress?.Report((60.0, "Copiando ISOs..."));
-                string isoDir = $@"{dataLetter}:\ISOS";
-                Directory.CreateDirectory(isoDir);
-
-                for (int i = 0; i < isoPaths.Count; i++)
-                {
-                    string destName = $"{i + 1:D2}_{Path.GetFileName(isoPaths[i])}";
-                    progress?.Report((60.0 + 30.0 * (i + 1) / isoPaths.Count, $"Copiando {destName}..."));
-                    File.Copy(isoPaths[i], Path.Combine(isoDir, destName), true);
-                }
-
-                // Create a simple BCD for booting ISOs
-                progress?.Report((95.0, "Configurando menu de boot..."));
-                try
-                {
-                    await Task.Run(() =>
-                        ProcessRunner.Run("bcdboot", $@"{efiLetter}:\Windows /s {efiLetter}: /f UEFI", 30000));
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-                progress?.Report((100.0, "Concluído!"));
-                return (true, $"Dual-boot criado: FAT32(EFI) + NTFS(Dados) com {isoPaths.Count} ISO(s).");
-            }
-            finally
-            {
-                try { File.Delete(scriptPath); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                try { SystemUtils.RunExternalProcess("diskpart", $"/c \"select volume {efiLetter}\" & \"remove letter={efiLetter}\"", true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                try { SystemUtils.RunExternalProcess("diskpart", $"/c \"select volume {dataLetter}\" & \"remove letter={dataLetter}\"", true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            }
+            // O fluxo anterior executava `clean` no disco selecionado e depois
+            // chamava bcdboot apontando para <ESP>:\Windows. Além de apagar todas
+            // as partições sem confirmar que o alvo era removível, BCD não carrega
+            // ISOs arbitrárias. Desabilitar antes de tocar no disco até existir um
+            // bootloader ISO real e uma confirmação/identificação de dispositivo.
+            await Task.CompletedTask;
+            return (false, "Dual-boot de ISOs não está implementado com um carregador funcional. Nenhuma alteração foi feita no disco.");
         }
 
         /// <summary>
@@ -620,21 +616,24 @@ exit";
                 var (exitCode, _, error) = await Task.Run(() =>
                     ProcessRunner.Run("robocopy", $@"""{mountPoint}"" ""{driveLetter}\"" /E /NJH /NFL /NDL /NP", 120000));
 
-                if (exitCode >= 8)
+                if (exitCode < 0 || exitCode >= 8)
                     return (false, $"Falha ao copiar: {error}");
 
                 progress?.Report((60.0, "Aplicando boot sector..."));
 
-                await RunBootsectIfAvailable($"/nt60 {driveLetter} /force /mbr");
-
-                // Apply BCD boot files if Windows is present
-                string windowsPath = $@"{driveLetter}\Windows";
-                if (Directory.Exists(windowsPath))
+                if (!options.UseGPT)
                 {
-                    progress?.Report((75.0, "Executando bcdboot..."));
-                    await Task.Run(() =>
-                        ProcessRunner.Run("bcdboot", $@"""{windowsPath}"" /s {driveLetter} /f ALL", 30000));
+                    var bootsect = await RunBootsectIfAvailable($"/nt60 {driveLetter} /force /mbr");
+                    if (!bootsect.Success) return (false, bootsect.Message);
                 }
+
+                var bootFiles = DetectBootFiles(driveLetter + "\\");
+                if (!bootFiles.Uefi && !bootFiles.Bios)
+                    return (false, "Os arquivos de boot BIOS/UEFI esperados não foram encontrados na ISO copiada.");
+                if (options.UseGPT && !bootFiles.Uefi)
+                    return (false, "A mídia selecionada não contém carregador UEFI, necessário para o modo GPT.");
+                if (!bootFiles.Uefi && bootFiles.Bios && FindBootsectPath() == null)
+                    return (false, "A ISO contém arquivos BIOS, mas bootsect.exe não está disponível para gravar o setor de boot.");
 
                 progress?.Report((90.0, "Finalizando..."));
             }
@@ -648,8 +647,8 @@ exit";
         }
 
         /// <summary>
-        /// Creates a bootable Windows USB using native Windows tools (bcdboot + bootsect).
-        /// Extracts the ISO and applies boot configuration.
+        /// Creates a Windows installation USB by copying and verifying the boot
+        /// files already present in the official ISO.
         /// </summary>
         public static async Task<(bool Success, string Message)> CreateWindowsBootable(
             string isoPath, string driveLetter, BootableMediaOptions? options = null,
@@ -675,19 +674,23 @@ exit";
                 var (exitCode, _, error) = await Task.Run(() =>
                     ProcessRunner.Run("robocopy", $@"""{mountPoint}"" ""{driveLetter}\"" /E /NJH /NFL /NDL /NP", 120000));
 
-                if (exitCode >= 8)
+                if (exitCode < 0 || exitCode >= 8)
                     return (false, $"Falha na cópia: {error}");
 
                 progress?.Report((50.0, "Aplicando boot sector (bootsect)..."));
-                await RunBootsectIfAvailable($"/nt60 {driveLetter} /force /mbr");
-
-                progress?.Report((65.0, "Configurando BCD (bcdboot)..."));
-                string windowsPath = $@"{driveLetter}\Windows";
-                if (Directory.Exists(windowsPath))
+                if (!options.UseGPT)
                 {
-                    await Task.Run(() =>
-                        ProcessRunner.Run("bcdboot", $@"""{windowsPath}"" /s {driveLetter} /f ALL", 30000));
+                    var bootsect = await RunBootsectIfAvailable($"/nt60 {driveLetter} /force /mbr");
+                    if (!bootsect.Success) return (false, bootsect.Message);
                 }
+
+                progress?.Report((65.0, "Verificando arquivos de boot..."));
+                var bootFiles = DetectBootFiles(driveLetter + "\\");
+                bool windowsUefi = bootFiles.Uefi && File.Exists(Path.Combine(driveLetter + "\\", "EFI", "Microsoft", "Boot", "BCD"));
+                if (options.UseGPT ? !windowsUefi : (!windowsUefi && !bootFiles.Bios))
+                    return (false, "A ISO copiada não contém uma estrutura de boot Windows válida para o modo selecionado.");
+                if (!windowsUefi && bootFiles.Bios && FindBootsectPath() == null)
+                    return (false, "A ISO contém arquivos BIOS, mas bootsect.exe não está disponível para gravar o setor de boot.");
 
                 progress?.Report((90.0, "Finalizando..."));
             }
@@ -701,102 +704,27 @@ exit";
         }
 
         /// <summary>
-        /// Creates a WinPE/RE recovery drive on the target USB.
+        /// WinPE creation requires ADK/MakeWinPEMedia and a correctly generated
+        /// ramdisk BCD. This legacy entry point fails safely without formatting.
         /// </summary>
         public static async Task<(bool Success, string Message)> CreateWinPEDrive(
             string driveLetter, string? winreWimPath = null,
             IProgress<(double Percent, string Status)>? progress = null)
         {
-            progress?.Report((0.0, "Preparando drive de recuperação..."));
-
-            if (string.IsNullOrEmpty(winreWimPath))
-            {
-                winreWimPath = await WinbootManager.LocateWinreWim();
-                if (string.IsNullOrEmpty(winreWimPath))
-                    return (false, "WinRE.wim não encontrado. Especifique o caminho manualmente.");
-            }
-
-            if (!File.Exists(winreWimPath))
-                return (false, "Arquivo WinRE.wim não encontrado.");
-
-            progress?.Report((20.0, "Formatando drive..."));
-            var formatResult = await FormatDrive(driveLetter, new BootableMediaOptions
-            {
-                FileSystem = "FAT32",
-                Label = "KITLUGIA_RECOVERY",
-                UseGPT = false
-            });
-
-            if (!formatResult.Success) return formatResult;
-
-            progress?.Report((40.0, "Copiando WinRE..."));
-            string targetDir = $@"{driveLetter}\sources";
-            Directory.CreateDirectory(targetDir);
-            File.Copy(winreWimPath, Path.Combine(targetDir, "boot.wim"), true);
-
-            progress?.Report((60.0, "Aplicando boot sector..."));
-            await RunBootsectIfAvailable($"/nt60 {driveLetter} /force /mbr");
-
-            progress?.Report((80.0, "Configurando BCD..."));
-            await Task.Run(() =>
-                ProcessRunner.Run("bcdboot", $@"""{targetDir}"" /s {driveLetter} /f ALL", 30000));
-
-            progress?.Report((100.0, "Concluído"));
-            return (true, $"Drive de recuperação criado em {driveLetter}.");
+            await Task.CompletedTask;
+            return (false, "A criação de WinPE exige os arquivos de boot e a BCD de ramdisk gerados pelo Windows ADK/MakeWinPEMedia. Copiar WinRE.wim e executar bcdboot na pasta sources não cria um dispositivo inicializável. Nenhuma alteração foi feita no drive.");
         }
 
         /// <summary>
-        /// Creates a multi-boot USB using a simple GRUB2-based approach.
-        /// Each ISO is placed in its own folder and added to the GRUB menu.
+        /// Legacy generic-ISO multiboot entry point. Disabled until a GRUB build
+        /// with loopback/ISO modules and per-ISO boot recipes is bundled.
         /// </summary>
         public static async Task<(bool Success, string Message)> CreateMultiBootDrive(
             List<string> isoPaths, string driveLetter, BootableMediaOptions? options = null,
             IProgress<(double Percent, string Status)>? progress = null)
         {
-            options ??= new BootableMediaOptions();
-
-            if (isoPaths == null || isoPaths.Count == 0)
-                return (false, "Nenhuma ISO selecionada.");
-
-            progress?.Report((0.0, "Formatando drive..."));
-            var formatResult = await FormatDrive(driveLetter, options);
-            if (!formatResult.Success) return formatResult;
-
-            double baseProgress = 10.0;
-            double step = 70.0 / isoPaths.Count;
-            int isoIndex = 0;
-
-            foreach (var isoPath in isoPaths)
-            {
-                isoIndex++;
-                string isoName = Path.GetFileNameWithoutExtension(isoPath);
-                progress?.Report((baseProgress, $"[{isoIndex}/{isoPaths.Count}] Montando {isoName}..."));
-
-                string mountPoint = await WinbootManager.MountIso(isoPath);
-                if (string.IsNullOrEmpty(mountPoint)) continue;
-
-                try
-                {
-                    string targetFolder = $@"{driveLetter}\ISOS\{isoName}";
-                    Directory.CreateDirectory(targetFolder);
-
-                    progress?.Report((baseProgress + step * 0.5, $"[{isoIndex}/{isoPaths.Count}] Copiando {isoName}..."));
-                    await Task.Run(() =>
-                        ProcessRunner.Run("robocopy", $@"""{mountPoint}"" ""{targetFolder}"" /E /NJH /NFL /NDL /NP", 120000));
-                }
-                finally
-                {
-                    await WinbootManager.DismountIso(isoPath);
-                }
-
-                baseProgress += step;
-            }
-
-            progress?.Report((85.0, "Instalando GRUB2..."));
-            await RunBootsectIfAvailable($"/nt60 {driveLetter} /force");
-
-            progress?.Report((100.0, "Concluído"));
-            return (true, $"Multi-boot criado em {driveLetter} com {isoPaths.Count} ISO(s).");
+            await Task.CompletedTask;
+            return (false, "O modo Multi-boot ainda não instala um GRUB2 com suporte loopback/ISO nem gera entradas específicas para cada sistema. Copiar os arquivos e executar bootsect não cria um menu inicializável. Nenhuma alteração foi feita no drive.");
         }
     }
 }

@@ -44,6 +44,20 @@ namespace KitLugia.Core
         public bool IsDangerous { get; set; } = false;
         public bool IsSelected { get; set; } = false;
         public bool IsSlow { get; set; } = false;
+
+        /// <summary>
+        /// Checagem opcional do estado do sistema. Devolve <c>null</c> quando está tudo certo,
+        /// ou uma frase curta dizendo o que ainda está errado. Não altera nada: é só leitura.
+        /// Quem consome: o botão "Verificar" e o selo de estado no cartão da Central de Reparos.
+        /// </summary>
+        public Func<string?>? Verify { get; set; }
+
+        /// <summary>
+        /// True quando <see cref="Verify"/> só descreve se um tweak está aplicado (ex.: segundos no
+        /// relógio, GodMode). Nesse caso "não aplicado" NÃO é defeito do sistema — a UI mostra
+        /// um selo neutro em vez do alerta ⚠.
+        /// </summary>
+        public bool VerifyTweak { get; set; }
     }
 
     // --- STARTUP APP ---

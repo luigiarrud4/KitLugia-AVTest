@@ -61,6 +61,10 @@ namespace KitLugia.Core
             return letter;
         }
 
+        private static bool IsValidDriveLetter(string? letter) =>
+            !string.IsNullOrWhiteSpace(letter) && letter.Length == 1 &&
+            char.ToUpperInvariant(letter[0]) is >= 'A' and <= 'Z';
+
         private static void EnsureDriveReadyOrThrow(string driveLetter)
         {
             driveLetter = NormalizeLetter(driveLetter);
@@ -206,8 +210,9 @@ namespace KitLugia.Core
         {
             try
             {
-                string letter = driveLetter.Replace(":", "").Trim();
-                if (letter.Length != 1) return false;
+                string letter = NormalizeLetter(driveLetter).ToUpperInvariant();
+                if (!IsValidDriveLetter(letter) || newLabel == null || newLabel.Length > 32 ||
+                    newLabel.Any(char.IsControl) || newLabel.Contains('\0')) return false;
                 return await Task.Run(() => SetVolumeLabelW($"{letter}:\\", newLabel));
             }
             catch (Exception ex)
@@ -638,21 +643,60 @@ namespace KitLugia.Core
         {
             Log($"Formatando Partição {partitionIndex} (Disco {diskIndex}) como {fileSystem}...");
 
+            string fs = (fileSystem ?? "").Trim().ToUpperInvariant();
+            if (fs is not ("NTFS" or "FAT32" or "FAT" or "EXFAT"))
+            {
+                Log($"❌ Sistema de arquivos inválido: '{fileSystem}'.");
+                return false;
+            }
+            if (label == null || label.Length > 32 || label.Any(char.IsControl) || label.Contains('"'))
+            {
+                Log("❌ Rótulo inválido (máximo 32 caracteres; sem aspas ou caracteres de controle).");
+                return false;
+            }
+
+            var targetDisk = GetAllDisks().FirstOrDefault(d => d.Index == diskIndex);
+            if (targetDisk == null)
+            {
+                Log($"❌ Disco {diskIndex} não encontrado; formatação cancelada.");
+                return false;
+            }
+            string selectedLetter = NormalizeLetter(driveLetter).ToUpperInvariant();
+            PartitionInfoEx? targetPartition = !string.IsNullOrEmpty(selectedLetter)
+                ? targetDisk.Partitions.FirstOrDefault(p => NormalizeLetter(p.DriveLetter).Equals(selectedLetter, StringComparison.OrdinalIgnoreCase))
+                : targetDisk.Partitions.FirstOrDefault(p => p.Index == partitionIndex && !p.IsUnallocated);
+            if (targetPartition == null || targetPartition.Index != partitionIndex || targetPartition.IsUnallocated)
+            {
+                Log($"❌ A partição {partitionIndex} / volume '{driveLetter}' não corresponde ao disco {diskIndex}; formatação cancelada.");
+                return false;
+            }
+            if (targetPartition.IsSystemPartition)
+            {
+                Log("❌ Formatação de partição de boot/sistema bloqueada.");
+                return false;
+            }
+            string? systemDrive = Path.GetPathRoot(Environment.SystemDirectory)?.TrimEnd('\\', ':');
+            if (!string.IsNullOrEmpty(selectedLetter) && selectedLetter.Equals(systemDrive, StringComparison.OrdinalIgnoreCase))
+            {
+                Log("❌ Formatação da unidade que contém o Windows em execução bloqueada.");
+                return false;
+            }
+
             await EnsureVds();
 
 
             // Típico: 5-10 linhas de script diskpart
             StringBuilder script = new StringBuilder(256);
-            if (!string.IsNullOrEmpty(driveLetter))
+            if (!string.IsNullOrEmpty(selectedLetter))
             {
-                script.AppendLine($"select volume {driveLetter.Replace(":", "")}");
+                script.AppendLine($"select volume {selectedLetter}");
             }
             else
             {
                 script.AppendLine($"select disk {diskIndex}");
                 script.AppendLine($"select partition {partitionIndex}");
             }
-            script.AppendLine($"format quick fs={fileSystem} label=\"{label}\"");
+            script.AppendLine($"format quick fs={fs} label=\"{label}\"");
             script.AppendLine("exit");
 
             return await RunDiskpartScript(script.ToString(), "format");
@@ -1355,43 +1399,50 @@ namespace KitLugia.Core
         public static async Task<bool> DeletePartition(uint diskIndex, uint partitionIndex, string driveLetter, bool forceDelete = false)
         {
             Log($"Deletando partição {partitionIndex} (Disco {diskIndex}){(forceDelete ? " [FORÇADO]" : "")}...");
-            
 
-            if (!forceDelete)
+            // forceDelete pode ignorar proteções de partições de dados, mas NUNCA
+            // pode autorizar a remoção do disco que hospeda o Windows/boot atual.
+            if (IsSystemDisk(diskIndex))
             {
-                if (!string.IsNullOrEmpty(driveLetter))
-                {
-                    var systemDrive = Path.GetPathRoot(Environment.SystemDirectory)?.Replace(":", "");
-                    if (driveLetter.Replace(":", "").Equals(systemDrive, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Log($"❌ ERRO CRÍTICO: Partição {driveLetter} parece ser a partição do sistema (C:).");
-                        Log("❌ Deletar a partição do sistema apagará o Windows.");
-                        Log("❌ Esta operação foi bloqueada por segurança.");
-                        return false;
-                    }
-                }
-                
+                Log($"❌ ERRO CRÍTICO: Disco {diskIndex} contém a instalação do Windows ou os arquivos de inicialização atuais.");
+                Log("❌ forceDelete não pode ignorar a proteção do disco do sistema/boot.");
+                return false;
+            }
 
-                if (IsSystemDisk(diskIndex))
+            if (!string.IsNullOrWhiteSpace(driveLetter))
+            {
+                string letter = NormalizeLetter(driveLetter).ToUpperInvariant();
+                if (letter.Length != 1 || letter[0] is < 'A' or > 'Z')
                 {
-                    Log($"❌ ERRO CRÍTICO: Disco {diskIndex} parece ser o disco do sistema.");
-                    Log("❌ Deletar partições do disco do sistema pode tornar o Windows inoperável.");
-                    Log("❌ Esta operação foi bloqueada por segurança.");
+                    Log($"❌ Letra de volume inválida: '{driveLetter}'.");
+                    return false;
+                }
+
+                string? systemDrive = Path.GetPathRoot(Environment.SystemDirectory)?.TrimEnd('\\', ':');
+                if (letter.Equals(systemDrive, StringComparison.OrdinalIgnoreCase))
+                {
+                    Log($"❌ ERRO CRÍTICO: A unidade {letter}: contém o Windows em execução. Operação bloqueada.");
                     return false;
                 }
             }
-            else
-            {
 
-                Log($"⚠️ AVISO: forceDelete está ativo - verificação de segurança desabilitada.");
-                if (!string.IsNullOrEmpty(driveLetter))
-                {
-                    var systemDrive = Path.GetPathRoot(Environment.SystemDirectory)?.Replace(":", "");
-                    if (driveLetter.Replace(":", "").Equals(systemDrive, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Log($"⚠️ ATENÇÃO: Deletando partição do sistema {driveLetter} - usuário confirmou operação.");
-                    }
-                }
+            // Não confie apenas nos índices/na letra fornecidos pelo caller: valide
+            // que a partição existe e que a letra realmente pertence ao disco alvo.
+            var diskSnapshot = GetAllDisks();
+            var selectedDisk = diskSnapshot.FirstOrDefault(d => d.Index == diskIndex);
+            if (selectedDisk == null)
+            {
+                Log($"❌ Disco {diskIndex} não encontrado; exclusão cancelada.");
+                return false;
+            }
+            var selectedPartition = !string.IsNullOrWhiteSpace(driveLetter)
+                ? selectedDisk.Partitions.FirstOrDefault(p =>
+                    NormalizeLetter(p.DriveLetter).Equals(NormalizeLetter(driveLetter), StringComparison.OrdinalIgnoreCase))
+                : selectedDisk.Partitions.FirstOrDefault(p => p.Index == partitionIndex && !p.IsUnallocated);
+            if (selectedPartition == null || selectedPartition.Index != partitionIndex || selectedPartition.IsUnallocated)
+            {
+                Log($"❌ A partição {partitionIndex} / volume '{driveLetter}' não corresponde ao disco {diskIndex}; exclusão cancelada.");
+                return false;
             }
             
             await EnsureVds();
@@ -1417,9 +1468,22 @@ namespace KitLugia.Core
         {
             Log($"Criando partição de {sizeMb} MB no Disco {diskIndex}...");
 
+            string fs = (fileSystem ?? "").Trim().ToUpperInvariant();
+            if (sizeMb < 0 || fs is not ("NTFS" or "FAT32" or "FAT" or "EXFAT") ||
+                label == null || label.Length > 32 || label.Any(char.IsControl) || label.Contains('"'))
+            {
+                Log("❌ Tamanho, sistema de arquivos ou rótulo inválido para criar partição.");
+                return false;
+            }
+
             // Validação defensiva: o disco alvo precisa ter espaço não alocado
             var targetDisk = GetAllDisks().FirstOrDefault(d => d.Index == diskIndex);
-            if (targetDisk != null)
+            if (targetDisk == null)
+            {
+                Log($"❌ Disco {diskIndex} não encontrado; criação cancelada.");
+                return false;
+            }
+            else
             {
                 ulong freeBytes = (ulong)targetDisk.Partitions
                     .Where(p => p.IsUnallocated)
@@ -1447,7 +1511,7 @@ namespace KitLugia.Core
                 script.AppendLine($"create partition primary size={sizeMb}");
             else
                 script.AppendLine("create partition primary"); // Uses all unallocated
-            script.AppendLine($"format quick fs={fileSystem} label=\"{label}\"");
+            script.AppendLine($"format quick fs={fs} label=\"{label}\"");
             script.AppendLine("assign");
             script.AppendLine("exit");
 
@@ -1457,9 +1521,59 @@ namespace KitLugia.Core
         // --- CHANGE DRIVE LETTER ---
         public static async Task<bool> ChangeDriveLetter(string oldLetter, string newLetter, uint? diskIndex = null, uint? partitionIndex = null)
         {
-            oldLetter = NormalizeLetter(oldLetter);
-            newLetter = NormalizeLetter(newLetter);
-            if (string.IsNullOrWhiteSpace(newLetter)) { Log("❌ Nova letra inválida."); return false; }
+            oldLetter = NormalizeLetter(oldLetter).ToUpperInvariant();
+            newLetter = NormalizeLetter(newLetter).ToUpperInvariant();
+            if (!IsValidDriveLetter(newLetter) || (!string.IsNullOrEmpty(oldLetter) && !IsValidDriveLetter(oldLetter)))
+            {
+                Log("❌ Letra antiga ou nova inválida.");
+                return false;
+            }
+            if (oldLetter.Equals(newLetter, StringComparison.OrdinalIgnoreCase)) return true;
+
+            var disks = GetAllDisks();
+            PartitionInfoEx? selectedPartition = null;
+            if (!string.IsNullOrEmpty(oldLetter))
+            {
+                var ownerDisk = disks.FirstOrDefault(d => d.Partitions.Any(p =>
+                    NormalizeLetter(p.DriveLetter).Equals(oldLetter, StringComparison.OrdinalIgnoreCase)));
+                selectedPartition = ownerDisk?.Partitions.FirstOrDefault(p =>
+                    NormalizeLetter(p.DriveLetter).Equals(oldLetter, StringComparison.OrdinalIgnoreCase));
+                if (selectedPartition == null || (diskIndex.HasValue && ownerDisk!.Index != diskIndex.Value) ||
+                    (partitionIndex.HasValue && selectedPartition.Index != partitionIndex.Value))
+                {
+                    Log("❌ A unidade antiga não corresponde à partição informada.");
+                    return false;
+                }
+            }
+            else if (diskIndex.HasValue && partitionIndex.HasValue)
+            {
+                selectedPartition = disks.FirstOrDefault(d => d.Index == diskIndex.Value)?.Partitions
+                    .FirstOrDefault(p => p.Index == partitionIndex.Value && !p.IsUnallocated);
+                if (selectedPartition == null)
+                {
+                    Log("❌ Partição não encontrada para atribuir a letra.");
+                    return false;
+                }
+            }
+            else
+            {
+                Log("❌ Partição sem letra e sem disco/partição para atribuição.");
+                return false;
+            }
+
+            if (selectedPartition.IsSystemPartition ||
+                oldLetter.Equals(Path.GetPathRoot(Environment.SystemDirectory)?.TrimEnd('\\', ':'), StringComparison.OrdinalIgnoreCase))
+            {
+                Log("❌ Alteração da letra de uma partição de boot/sistema bloqueada.");
+                return false;
+            }
+
+            if (disks.SelectMany(d => d.Partitions).Any(p =>
+                NormalizeLetter(p.DriveLetter).Equals(newLetter, StringComparison.OrdinalIgnoreCase)))
+            {
+                Log($"❌ A letra {newLetter}: já está atribuída a outra partição.");
+                return false;
+            }
             Log($"Alterando letra de {oldLetter}: para {newLetter}:...");
 
             await EnsureVds();
@@ -1468,6 +1582,9 @@ namespace KitLugia.Core
             if (!string.IsNullOrEmpty(oldLetter))
             {
                 script.AppendLine($"select volume {oldLetter}");
+                // Atribui a nova letra antes de remover a antiga: se a atribuição
+                // falhar, o volume continua acessível pela letra original.
+                script.AppendLine($"assign letter={newLetter}");
                 script.AppendLine($"remove letter={oldLetter}");
             }
             else if (diskIndex.HasValue && partitionIndex.HasValue)
@@ -1475,13 +1592,13 @@ namespace KitLugia.Core
                 // Partição sem letra: seleciona via disco+partição e atribui direto
                 script.AppendLine($"select disk {diskIndex.Value}");
                 script.AppendLine($"select partition {partitionIndex.Value}");
+                script.AppendLine($"assign letter={newLetter}");
             }
             else
             {
                 Log("❌ Partição sem letra e sem disco/partição para atribuição.");
                 return false;
             }
-            script.AppendLine($"assign letter={newLetter}");
             script.AppendLine("exit");
 
             return await RunDiskpartScript(script.ToString(), "letter");
@@ -1552,7 +1669,12 @@ namespace KitLugia.Core
 
             var disks = GetAllDisks();
             var targetDisk = disks.FirstOrDefault(d => d.Index == diskIndex);
-            if (targetDisk != null && targetDisk.Partitions.Count(p => !p.IsUnallocated) > 0)
+            if (targetDisk == null)
+            {
+                Log($"❌ Disco {diskIndex} não encontrado; limpeza cancelada.");
+                return false;
+            }
+            if (targetDisk.Partitions.Count(p => !p.IsUnallocated) > 0)
             {
                 Log($"⚠️ AVISO: Disco tem {targetDisk.Partitions.Count(p => !p.IsUnallocated)} partição(ões) que serão apagadas.");
             }
@@ -1687,26 +1809,37 @@ namespace KitLugia.Core
             try
             {
                 int? bootDisk = NativeDiskIo.FindBootDiskNumber();
-                if (bootDisk.HasValue) return bootDisk.Value == (int)diskIndex;
+                if (bootDisk.HasValue && bootDisk.Value == (int)diskIndex) return true;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
+            bool diskVerifiedByStorageProvider = false;
             try
             {
                 var scope = new ManagementScope(StorageScopePath);
                 scope.Connect();
                 using var searcher = new ManagementObjectSearcher(scope,
-                    new ObjectQuery($"SELECT IsSystem FROM MSFT_Disk WHERE Number = {diskIndex}"));
+                    new ObjectQuery($"SELECT IsSystem, IsBoot FROM MSFT_Disk WHERE Number = {diskIndex}"));
                 foreach (ManagementObject mo in searcher.Get())
                 {
                     using (mo)
                     {
-                        if (mo["IsSystem"] is bool b) return b;
+                        diskVerifiedByStorageProvider = true;
+                        if (mo["IsSystem"] is bool isSystem && isSystem) return true;
+                        if (mo["IsBoot"] is bool isBoot && isBoot) return true;
                     }
                 }
-                return false;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return IsSystemDiskLegacy(diskIndex); }
+            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+
+            // O disco que contém \Windows pode ser diferente do disco que contém
+            // o boot manager. Verifique ambos antes de permitir operações destrutivas.
+            if (IsSystemDiskLegacy(diskIndex)) return true;
+
+            // Falha/ausência do provedor de armazenamento não é prova de que o disco
+            // é seguro. Em operações destrutivas, bloquear quando não conseguimos
+            // confirmar que o alvo existe e não é o disco do Windows/boot.
+            return !diskVerifiedByStorageProvider;
         }
 
         private static bool IsSystemDiskLegacy(uint diskIndex)
@@ -2216,7 +2349,7 @@ namespace KitLugia.Core
                            output.Contains("serviço de disco virtual", StringComparison.OrdinalIgnoreCase);
             if (hasVdsError)
             {
-                string vdsLine = output.Split('\n')
+                string? vdsLine = output.Split('\n')
                     .FirstOrDefault(l => l.Contains("Virtual Disk Service error", StringComparison.OrdinalIgnoreCase)
                                       || l.Contains("Disco Virtual", StringComparison.OrdinalIgnoreCase)
                                       || l.Contains("Virtual Disk", StringComparison.OrdinalIgnoreCase));

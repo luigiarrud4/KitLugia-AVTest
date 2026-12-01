@@ -279,7 +279,7 @@ namespace KitLugia.GUI
         public TrayIconService? TrayService => _trayService;
 
         // Timer para o Debounce da pesquisa
-        private DispatcherTimer _searchDebounceTimer;
+        private DispatcherTimer? _searchDebounceTimer;
 
 
         private DispatcherTimer? _healthCheckTimer;
@@ -1057,13 +1057,13 @@ namespace KitLugia.GUI
 
         private void TxtGlobalSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
-            _searchDebounceTimer.Stop();
-            _searchDebounceTimer.Start();
+            _searchDebounceTimer?.Stop();
+            _searchDebounceTimer?.Start();
         }
 
         private void SearchDebounce_Tick(object? sender, EventArgs e)
         {
-            _searchDebounceTimer.Stop();
+            _searchDebounceTimer?.Stop();
             PerformLiveSearch(TxtGlobalSearch.Text);
         }
 
@@ -1348,6 +1348,7 @@ namespace KitLugia.GUI
         #region SISTEMA DE NAVEGAÇÃO
 
         public bool IsNavigationLocked { get; set; } = false;
+        private bool _isCleanedUp;
 
         // Guarda single-flight: cliques rapidos nao empilham construcoes pesadas de pagina
         // (InitializeComponent + JIT) na UI thread — causa do "travou" em CPU antiga.
@@ -1625,6 +1626,21 @@ namespace KitLugia.GUI
                     ShowInfo("PÁGINA NÃO ENCONTRADA", "Este atalho não corresponde a nenhuma página do kit. Use o menu lateral ou a busca (Ctrl+K).");
                 }
             }
+            catch (Exception ex)
+            {
+                // Construtores WPF/XAML podem falhar antes de CleanupAndNavigate.
+                // Sem este catch, a exceção escapava de um async void e podia
+                // derrubar o Dispatcher inteiro durante uma troca de página.
+                Logger.LogError("MainWindow.NavigateToPage", ex.ToString());
+                try
+                {
+                    ShowError("ERRO AO ABRIR PÁGINA", ex.Message);
+                }
+                catch (Exception uiEx)
+                {
+                    Logger.LogError("MainWindow.NavigateToPage.ShowError", uiEx.Message);
+                }
+            }
             finally
             {
                 Mouse.OverrideCursor = null;
@@ -1757,21 +1773,10 @@ namespace KitLugia.GUI
         {
             try
             {
-
-                if (MainFrame.Content is Page previousPage)
-                {
-                    // Usa reflection para chamar o método Cleanup() se existir
-                    var cleanupMethod = previousPage.GetType().GetMethod("Cleanup", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-                    if (cleanupMethod != null)
-                    {
-                        try
-                        {
-                            cleanupMethod.Invoke(previousPage, null);
-                        }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                    }
-                }
-
+                // O evento Unloaded de cada página é o único proprietário do Cleanup.
+                // Invocá-lo também por reflection aqui executava a limpeza duas vezes:
+                // uma antes de Navigate e outra quando o Frame removia a página da árvore.
+                // Isso era perigoso para CTS, timers, coleções e recursos descartáveis.
                 MainFrame.Navigate(newPage);
 
                 // Remove histórico de navegação em background (sem forçar GC)
@@ -3011,6 +3016,8 @@ namespace KitLugia.GUI
         /// </summary>
         private void Cleanup()
         {
+            if (_isCleanedUp) return;
+            _isCleanedUp = true;
             try
             {
 
@@ -3540,7 +3547,8 @@ namespace KitLugia.GUI
         public void ForceShutdown()
         {
             _isShuttingDown = true;
-            try { _trayService?.Dispose(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            // OnClosed chama Cleanup(), que é o proprietário do Dispose do tray.
+            // Não descartar aqui também: Shutdown() dispara OnClosed logo em seguida.
             Application.Current.Shutdown();
         }
 

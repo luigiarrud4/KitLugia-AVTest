@@ -23,6 +23,7 @@ namespace KitLugia.GUI.Pages
         private readonly object _startupAppsLock = new();
         private int _initialTabIndex = 0;
         private CancellationTokenSource? _cts;
+        private bool _cleanedUp;
         private string _addMode = "Normal";
         private bool _isServiceOperation;
         private static readonly System.Windows.Media.Brush RedBrush =
@@ -61,9 +62,10 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
 
             _cts?.Cancel();
-            _cts?.Dispose();
             _cts = null;
 
 
@@ -123,19 +125,30 @@ namespace KitLugia.GUI.Pages
 
         private async void ServicesPage_Loaded(object sender, RoutedEventArgs e)
         {
-
+            if (_cleanedUp) return;
             if (_cts == null || _cts.IsCancellationRequested)
                 _cts = new CancellationTokenSource();
+            var loadCts = _cts;
 
             if (MainTabs != null) MainTabs.SelectedIndex = _initialTabIndex;
 
 
-            var token = _cts?.Token ?? CancellationToken.None;
+            var token = loadCts.Token;
 
             // Carrega os dados iniciais das abas principais
-            await LoadStartupApps(token);
-            await LoadServices(token);
-            await LoadScheduledTasks(token);
+            try
+            {
+                await LoadStartupApps(token);
+                if (token.IsCancellationRequested || _cleanedUp) return;
+                await LoadServices(token);
+                if (token.IsCancellationRequested || _cleanedUp) return;
+                await LoadScheduledTasks(token);
+            }
+            finally
+            {
+                if (ReferenceEquals(_cts, loadCts)) _cts = null;
+                loadCts.Dispose();
+            }
         }
 
         // =========================================================
@@ -145,6 +158,7 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadStartupApps(CancellationToken cancellationToken)
         {
+            if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
             try
             {
                 TxtStartupLoadingStatus.Text = "Carregando...";
@@ -152,12 +166,14 @@ namespace KitLugia.GUI.Pages
 
                 // FASE 1 (rápida): registro + pastas + tarefas KitLugia — sem Task Scheduler externo
                 var fast = await Task.Run(() => StartupManager.GetStartupAppsFast(), cancellationToken);
+                if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
                 lock (_startupAppsLock) { _allStartupApps = fast; }
                 ApplyStartupFilter();
 
                 // FASE 2 (background): enriquecer com tarefas externas + UWP + Active Setup
                 TxtStartupLoadingStatus.Text = "Buscando mais apps...";
                 var full = await Task.Run(() => StartupManager.GetStartupAppsWithDetails(true), cancellationToken);
+                if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
                 lock (_startupAppsLock)
                 {
                     _allStartupApps = full;
@@ -167,7 +183,7 @@ namespace KitLugia.GUI.Pages
             catch { Logger.LogWarning("ServicesPage", "Exception suppressed"); }
             finally
             {
-                StartupLoadingOverlay.Visibility = Visibility.Collapsed;
+                if (!_cleanedUp && IsLoaded) StartupLoadingOverlay.Visibility = Visibility.Collapsed;
             }
         }
 
@@ -1124,9 +1140,11 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadServices(CancellationToken cancellationToken)
         {
+            if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
             try
             {
                 var services = await Task.Run(() => BackgroundProcessManager.GetAllServices(), cancellationToken);
+                if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
                 _allServices = services;
                 ApplyServiceFilter();
             }
@@ -1207,7 +1225,8 @@ namespace KitLugia.GUI.Pages
                 if (!await mw.ShowConfirmationDialog($"Aplicar perfil '{friendlyName}'?")) return;
                 mw.ShowInfo("AGUARDE", "Aplicando configurações...");
                 var result = await Task.Run(() => BackgroundProcessManager.ApplyServicePreset(presetName));
-                mw.ShowSuccess("SERVIÇOS", result.Message);
+                if (result.Success) mw.ShowSuccess("SERVIÇOS", result.Message);
+                else mw.ShowError("SERVIÇOS", result.Message);
                 LoadServices();
             }
         }
@@ -1463,7 +1482,8 @@ namespace KitLugia.GUI.Pages
                 {
                     if (!await mw.ShowConfirmationDialog(confirmMessage)) return;
                     var result = await Task.Run(() => BackgroundProcessManager.ApplyTaskPreset(presetName));
-                    mw.ShowSuccess(successLabel, result.Message);
+                    if (result.Success) mw.ShowSuccess(successLabel, result.Message);
+                    else mw.ShowError(successLabel, result.Message);
                     LoadScheduledTasks();
                 }
             }
@@ -1526,10 +1546,12 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadKernelDriversTab()
         {
+            if (_cleanedUp) return;
             try
             {
                 var token = _cts?.Token ?? CancellationToken.None;
                 var drivers = await Task.Run(() => KernelDriverManager.GetKernelDrivers(includeDisabled: true), token);
+                if (_cleanedUp || token.IsCancellationRequested) return;
                 _allKernelDrivers = drivers;
                 ApplyDriverFilter();
             }

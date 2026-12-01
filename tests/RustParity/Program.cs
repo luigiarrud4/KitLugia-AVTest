@@ -19,6 +19,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -31,6 +32,10 @@ class Program
 
     [DllImport(RustDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     static extern int regex_match_ffi(string text, string pattern);
+
+    [DllImport(RustDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+    static extern int regex_capture_ffi(string text, string pattern,
+        [MarshalAs(UnmanagedType.Bool)] bool caseInsensitive, char[] outBuf, int outCapacity);
 
     [DllImport(RustDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     static extern int glob_match_ffi(string pattern, string path);
@@ -109,6 +114,85 @@ class Program
         foreach (var t in textos)
             foreach (var p in padroes)
                 sb.AppendLine($"regex\t{t}\t{p}\t{regex_match_ffi(t, p)}");
+
+        // BOOL do P/Invoke e 4 bytes. O Rust precisa receber i32 (nao bool C de 1 byte),
+        // inclusive no target x86. Verifica os dois ramos para detectar regressao de ABI.
+        var captureBuf = new char[64];
+        int captureInsensitive = regex_capture_ffi("AbC", "(abc)", true, captureBuf, captureBuf.Length);
+        string captureValue = new string(captureBuf.TakeWhile(c => c != '\0').ToArray());
+        int captureSensitive = regex_capture_ffi("AbC", "(abc)", false, new char[64], 64);
+        bool captureAbiOk = captureInsensitive == 2 && captureValue == "AbC" && captureSensitive == 0;
+        sb.AppendLine($"regex_capture_bool_abi\t{(captureAbiOk ? "OK" : "FAIL")}\tinsensitive={captureInsensitive}\tvalue={captureValue}\tsensitive={captureSensitive}");
+        if (!captureAbiOk) divergencias++;
+
+        // Guardas de regressão sem tocar em serviços reais: entradas inválidas devem
+        // ser rejeitadas antes de qualquer chamada ao SCM/Registro/Task Scheduler.
+        var badServiceName = KitLugia.Core.BackgroundProcessManager.ToggleServiceState("svc' ; exit 9; '", "auto");
+        var badServiceMode = KitLugia.Core.BackgroundProcessManager.ToggleServiceState("wuauserv", "unknown-mode");
+        var badServicePreset = KitLugia.Core.BackgroundProcessManager.ApplyServicePreset("unknown-preset");
+        var badTaskPreset = KitLugia.Core.BackgroundProcessManager.ApplyTaskPreset("unknown-preset");
+        bool serviceGuardsOk = !badServiceName.Success && !badServiceMode.Success &&
+                               !badServicePreset.Success && !badTaskPreset.Success;
+        sb.AppendLine($"service_input_guards\t{(serviceGuardsOk ? "OK" : "FAIL")}");
+        if (!serviceGuardsOk) divergencias++;
+
+        bool systemUtilsRunAsOk = true;
+        if (KitLugia.Core.SystemUtils.IsRunningAsAdministrator())
+        {
+            string syncRunAs = KitLugia.Core.SystemUtils.RunExternalProcess("cmd.exe", "/c echo systemutils-runas-ok", hidden: true, waitForExit: true, runAs: true);
+            string asyncRunAs = KitLugia.Core.SystemUtils.RunExternalProcessAsync("cmd.exe", "/c echo systemutils-runas-async-ok", hidden: true, waitForExit: true, runAs: true).GetAwaiter().GetResult();
+            systemUtilsRunAsOk = syncRunAs.Contains("systemutils-runas-ok", StringComparison.OrdinalIgnoreCase) &&
+                                 asyncRunAs.Contains("systemutils-runas-async-ok", StringComparison.OrdinalIgnoreCase);
+        }
+        sb.AppendLine($"systemutils_runas_capture\t{(systemUtilsRunAsOk ? "OK" : "FAIL")}");
+        if (!systemUtilsRunAsOk) divergencias++;
+
+        var invalidFormat = KitLugia.Core.BootableMediaManager.FormatDrive("not-a-drive", new KitLugia.Core.BootableMediaOptions()).GetAwaiter().GetResult();
+        var disabledDualIso = KitLugia.Core.BootableMediaManager.CreateDualBootDrive(new List<string> { "fake.iso" }, "Z:").GetAwaiter().GetResult();
+        var disabledMultiIso = KitLugia.Core.BootableMediaManager.CreateMultiBootDrive(new List<string> { "fake.iso" }, "Z:").GetAwaiter().GetResult();
+        var disabledWinPe = KitLugia.Core.BootableMediaManager.CreateWinPEDrive("Z:", "fake.wim").GetAwaiter().GetResult();
+        bool bootMediaGuardsOk = !invalidFormat.Success && !disabledDualIso.Success && !disabledMultiIso.Success && !disabledWinPe.Success;
+        sb.AppendLine($"boot_media_safety_guards\t{(bootMediaGuardsOk ? "OK" : "FAIL")}");
+        if (!bootMediaGuardsOk) divergencias++;
+
+        string systemDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
+        bool protectedSystemDelete = !KitLugia.Core.PartitionManager.DeletePartition(0, 1, systemDrive, forceDelete: true).GetAwaiter().GetResult();
+        sb.AppendLine($"partition_force_delete_guard\t{(protectedSystemDelete ? "OK" : "FAIL")}");
+        if (!protectedSystemDelete) divergencias++;
+
+        // Prefixo de pasta sem limite de componente não pode classificar FooBar
+        // como parte da instalação Foo (risco de apagar dados de outro app).
+        string safetyRoot = Path.Combine(Path.GetTempPath(), "KitLugia-SafetyProbe-" + Guid.NewGuid().ToString("N"));
+        string installRoot = Path.Combine(safetyRoot, "Foo");
+        string siblingFile = Path.Combine(safetyRoot, "FooBar", "other.dat");
+        var insideSafety = KitLugia.Core.DeepUninstaller.ClassifyFileSafety("Foo", installRoot, Path.Combine(installRoot, "app.dat"));
+        var siblingSafety = KitLugia.Core.DeepUninstaller.ClassifyFileSafety("Foo", installRoot, siblingFile);
+        bool pathBoundaryOk = insideSafety == KitLugia.Core.CleanupSafety.Safe && siblingSafety != KitLugia.Core.CleanupSafety.Safe;
+        sb.AppendLine($"cleanup_path_boundary\t{(pathBoundaryOk ? "OK" : "FAIL")}\tinside={insideSafety}\tsibling={siblingSafety}");
+        if (!pathBoundaryOk) divergencias++;
+
+        // Backup de diretório deve preservar a árvore relativa (inclusive subpastas).
+        // O método é privado; invocação por reflexão mantém a API pública inalterada.
+        string backupFixture = Path.Combine(Path.GetTempPath(), "KitLugia-BackupProbe-" + Guid.NewGuid().ToString("N"));
+        string backupResult = null;
+        bool backupTreeOk = false;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(backupFixture, "nested"));
+            File.WriteAllBytes(Path.Combine(backupFixture, "nested", "probe.bin"), new byte[] { 1, 2, 3, 4, 5 });
+            var backupMethod = typeof(KitLugia.Core.DeepUninstaller).GetMethod("BackupFileItem", BindingFlags.NonPublic | BindingFlags.Static);
+            backupResult = backupMethod?.Invoke(null, new object[] { backupFixture }) as string;
+            string copiedProbe = string.IsNullOrEmpty(backupResult) ? "" : Path.Combine(backupResult, "nested", "probe.bin");
+            backupTreeOk = File.Exists(copiedProbe) && new FileInfo(copiedProbe).Length == 5;
+        }
+        catch { backupTreeOk = false; }
+        finally
+        {
+            try { if (!string.IsNullOrEmpty(backupResult) && Directory.Exists(backupResult)) Directory.Delete(backupResult, true); } catch { }
+            try { if (Directory.Exists(backupFixture)) Directory.Delete(backupFixture, true); } catch { }
+        }
+        sb.AppendLine($"cleanup_backup_tree\t{(backupTreeOk ? "OK" : "FAIL")}");
+        if (!backupTreeOk) divergencias++;
 
         sb.AppendLine("## glob");
         (string pat, string path)[] globs =

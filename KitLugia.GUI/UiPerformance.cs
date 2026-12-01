@@ -26,6 +26,8 @@ namespace KitLugia.GUI
         /// <summary>
         /// So devolve RAM se o WorkingSet estiver acima disso (MB).
         /// 90MB pegava uso normal e despaginava a pagina nova em SSD lento.
+        /// Mantido em 140MB por decisão do usuário (18/11): o foco é investigar o
+        /// crescimento do baseline em idle, não baixar o gate de trim.
         /// </summary>
         public static long PostNavTrimThresholdMb { get; set; } = 140;
     }

@@ -323,7 +323,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sha256_file_ffi(
+pub unsafe extern "C" fn sha256_file_ffi(
     path: *const u16,
     out_buf: *mut u8,
     out_capacity: i32,
@@ -338,7 +338,7 @@ pub extern "C" fn sha256_file_ffi(
         Err(_) => return -1,
     };
 
-    if out_capacity < 65 {
+    if out_buf.is_null() || out_capacity < 65 {
         return -2;
     }
 
@@ -414,7 +414,7 @@ fn search_score_impl(title: &str, desc: &str, query: &str) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn search_score_ffi(
+pub unsafe extern "C" fn search_score_ffi(
     title: *const u16,
     desc: *const u16,
     query: *const u16,
@@ -516,7 +516,7 @@ fn analyze_path_problems_impl(path_value: &str) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn analyze_path_problems_ffi(path_value: *const u16) -> i32 {
+pub unsafe extern "C" fn analyze_path_problems_ffi(path_value: *const u16) -> i32 {
     ffi_guard!(0i32, {
         let p = to_rust_string(path_value);
         analyze_path_problems_impl(&p)
@@ -526,7 +526,7 @@ pub extern "C" fn analyze_path_problems_ffi(path_value: *const u16) -> i32 {
 // ── Blake3 hashing ────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub extern "C" fn blake3_file_ffi(
+pub unsafe extern "C" fn blake3_file_ffi(
     path: *const u16,
     out_buf: *mut u8,
     out_capacity: i32,
@@ -538,7 +538,7 @@ pub extern "C" fn blake3_file_ffi(
         Err(_) => return -1,
     };
 
-    if out_capacity < 65 {
+    if out_buf.is_null() || out_capacity < 65 {
         return -2;
     }
 
@@ -572,7 +572,7 @@ pub extern "C" fn blake3_file_ffi(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn blake3_bytes_ffi(
+pub unsafe extern "C" fn blake3_bytes_ffi(
     data: *const u8,
     length: i32,
     out_buf: *mut u8,
@@ -582,7 +582,7 @@ pub extern "C" fn blake3_bytes_ffi(
     if data.is_null() || length <= 0 {
         return -1;
     }
-    if out_capacity < 65 {
+    if out_buf.is_null() || out_capacity < 65 {
         return -2;
     }
 
@@ -609,7 +609,7 @@ pub extern "C" fn blake3_bytes_ffi(
 // ── Glob matching ─────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub extern "C" fn glob_match_ffi(pattern: *const u16, path: *const u16) -> i32 {
+pub unsafe extern "C" fn glob_match_ffi(pattern: *const u16, path: *const u16) -> i32 {
     ffi_guard!(0i32, {
         let pat_str = to_rust_string(pattern);
         let path_str = to_rust_string(path);
@@ -629,7 +629,7 @@ pub extern "C" fn glob_match_ffi(pattern: *const u16, path: *const u16) -> i32 {
 // ── Regex helpers ─────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub extern "C" fn regex_match_ffi(text: *const u16, pattern: *const u16) -> i32 {
+pub unsafe extern "C" fn regex_match_ffi(text: *const u16, pattern: *const u16) -> i32 {
     ffi_guard!(0i32, {
         let text_str = to_rust_string(text);
         let pat_str = to_rust_string(pattern);
@@ -645,7 +645,7 @@ pub extern "C" fn regex_match_ffi(text: *const u16, pattern: *const u16) -> i32 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn regex_replace_ffi(
+pub unsafe extern "C" fn regex_replace_ffi(
     text: *const u16,
     pattern: *const u16,
     replacement: *const u16,
@@ -653,6 +653,9 @@ pub extern "C" fn regex_replace_ffi(
     out_capacity: i32,
 ) -> i32 {
     ffi_guard!(-1i32, {
+        if out_buf.is_null() || out_capacity <= 0 {
+            return -1;
+        }
         let text_str = to_rust_string(text);
         let pat_str = to_rust_string(pattern);
         let repl_str = to_rust_string(replacement);
@@ -677,20 +680,24 @@ pub extern "C" fn regex_replace_ffi(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn regex_capture_ffi(
+pub unsafe extern "C" fn regex_capture_ffi(
     text: *const u16,
     pattern: *const u16,
-    case_insensitive: bool,
+    // C# marshals UnmanagedType.Bool as a 4-byte Win32 BOOL, not a 1-byte C bool.
+    case_insensitive: i32,
     out_buf: *mut u16,
     out_capacity: i32,
 ) -> i32 {
     ffi_guard!(-1i32, {
+        if out_buf.is_null() || out_capacity <= 0 {
+            return -1;
+        }
         let text_str = to_rust_string(text);
         let pat_str = to_rust_string(pattern);
         if text_str.is_empty() || pat_str.is_empty() {
             return -1;
         }
-        let final_pat: String = if case_insensitive {
+        let final_pat: String = if case_insensitive != 0 {
             format!("(?i){}", pat_str)
         } else {
             pat_str
@@ -734,7 +741,7 @@ pub extern "C" fn regex_capture_ffi(
 // allocations" so para devolver uma string). Este export mede quanto
 // custa SO isso.
 #[unsafe(no_mangle)]
-pub extern "C" fn probe_boundary_ffi(a: *const u16, b: *const u16) -> i32 {
+pub unsafe extern "C" fn probe_boundary_ffi(a: *const u16, b: *const u16) -> i32 {
     ffi_guard!(0i32, {
         let sa = to_rust_string(a);
         let sb = to_rust_string(b);
@@ -745,7 +752,7 @@ pub extern "C" fn probe_boundary_ffi(a: *const u16, b: *const u16) -> i32 {
 // ── Exported FFI ──────────────────────────────────────────────────
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sift4_distance_ffi(
+pub unsafe extern "C" fn sift4_distance_ffi(
     s1: *const u16,
     s2: *const u16,
     max_offset: i32,
@@ -758,7 +765,7 @@ pub extern "C" fn sift4_distance_ffi(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn confidence_generate_ffi(
+pub unsafe extern "C" fn confidence_generate_ffi(
     display_name: *const u16,
     folder_name: *const u16,
 ) -> i32 {
@@ -1145,7 +1152,7 @@ mod native_registry {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn reg_scan_ffi(
+    pub unsafe extern "C" fn reg_scan_ffi(
         root_path: *const u16,  // e.g. "HKEY_LOCAL_MACHINE\\SOFTWARE" or "HKEY_CURRENT_USER\\..."
         display_name: *const u16,
         install_location: *const u16,
@@ -1157,6 +1164,9 @@ mod native_registry {
         // Guard de panic: um panic aqui (buffer invalido, hive corrompido)
         // vira codigo de erro em vez de derrubar o processo .NET inteiro.
         ffi_guard!(-1i32, {
+        if out_buf.is_null() || out_capacity <= 0 {
+            return -1;
+        }
         let root = super::to_rust_string(root_path);
         let display = super::to_rust_string(display_name);
         let install = super::to_rust_string(install_location);

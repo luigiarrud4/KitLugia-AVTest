@@ -26,7 +26,7 @@ namespace KitLugia.GUI.Pages
             if (CmbAdapters.Items.Count > 0) CmbAdapters.SelectedIndex = 0;
         }
 
-        private AdapterManager.NetworkAdapterInfo Selected() => CmbAdapters.SelectedItem as AdapterManager.NetworkAdapterInfo;
+        private AdapterManager.NetworkAdapterInfo? Selected() => CmbAdapters.SelectedItem as AdapterManager.NetworkAdapterInfo;
 
         private void UpdateInfo()
         {

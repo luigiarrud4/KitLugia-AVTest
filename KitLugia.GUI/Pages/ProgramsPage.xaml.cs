@@ -26,6 +26,7 @@ namespace KitLugia.GUI.Pages
         private ObservableCollection<ProgramViewModel>? FilteredProgramsCollection;
         private CancellationTokenSource? _iconLoadCts;
         private bool _isProgramOperation;
+        private bool _cleanedUp;
 
         public ProgramsPage()
         {
@@ -41,6 +42,7 @@ namespace KitLugia.GUI.Pages
 
         private async void LoadPrograms()
         {
+            if (_cleanedUp) return;
             // Construtor chama isto — se rodar fora de uma operação do dispatcher,
             // SynchronizationContext é null e o `await` abaixo continuaria na ThreadPool,
             // estourando "O thread de chamada não pode acessar este objeto" na UI.
@@ -53,24 +55,27 @@ namespace KitLugia.GUI.Pages
             if (LoadingPanel != null) LoadingPanel.Visibility = Visibility.Visible;
             if (ProgramsList != null) ProgramsList.ItemsSource = null;
 
+            CancellationTokenSource? loadCts = null;
             try
             {
                 // Cancela carregamento anterior se existir
                 _iconLoadCts?.Cancel();
-                var cts = new CancellationTokenSource();
-                _iconLoadCts = cts;
+                loadCts = new CancellationTokenSource();
+                _iconLoadCts = loadCts;
 
                 // Token em LOCAL: o Cleanup descarta este campo durante os awaits (era a origem
                 // do dialogo "The CancellationTokenSource has been disposed").
-                var token = cts.Token;
+                var token = loadCts.Token;
 
                 // Carrega programas do Registry
                 var programs = await Task.Run(() => RegistryProgramFactory.GetInstalledPrograms(), token);
                 token.ThrowIfCancellationRequested();
+                if (_cleanedUp) return;
 
                 // Pós-await SEMPRE via dispatcher (não depende do contexto ambiental)
                 await Dispatcher.InvokeAsync(() =>
                 {
+                    if (_cleanedUp || token.IsCancellationRequested) return;
                     // Converte para ViewModel
                     ProgramsCollection = new ObservableCollection<ProgramViewModel>(
                         programs.Select(p => new ProgramViewModel(p)));
@@ -96,13 +101,19 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                if (Dispatcher.CheckAccess()) { if (LoadingPanel != null) LoadingPanel.Visibility = Visibility.Collapsed; }
-                else await Dispatcher.InvokeAsync(() => { if (LoadingPanel != null) LoadingPanel.Visibility = Visibility.Collapsed; });
+                if (ReferenceEquals(_iconLoadCts, loadCts)) _iconLoadCts = null;
+                loadCts?.Dispose();
+                if (!_cleanedUp)
+                {
+                    if (Dispatcher.CheckAccess()) { if (LoadingPanel != null) LoadingPanel.Visibility = Visibility.Collapsed; }
+                    else await Dispatcher.InvokeAsync(() => { if (!_cleanedUp && LoadingPanel != null) LoadingPanel.Visibility = Visibility.Collapsed; });
+                }
             }
         }
 
         private async Task LoadIconsAsync(CancellationToken cancellationToken)
         {
+            if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
             // Snapshot em LOCAL: o Cleanup zera este campo concorrentemente.
             var collection = ProgramsCollection;
             if (collection == null) return;
@@ -138,6 +149,7 @@ namespace KitLugia.GUI.Pages
                 {
                     await dispatcher.InvokeAsync(() =>
                     {
+                        if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
                         program.Icon = icon;
                         if (ProgramsList != null) ProgramsList.Items.Refresh();
                     });
@@ -457,8 +469,9 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
             _iconLoadCts?.Cancel();
-            _iconLoadCts?.Dispose();
             ProgramsCollection?.Clear();
             FilteredProgramsCollection?.Clear();
             ProgramsCollection = null;

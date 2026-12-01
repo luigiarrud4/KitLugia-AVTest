@@ -18,15 +18,24 @@ namespace KitLugia.GUI.Services
         private readonly Dictionary<string, BackgroundTaskInfo> _activeTasks = new Dictionary<string, BackgroundTaskInfo>(StringComparer.OrdinalIgnoreCase);
         private readonly List<BackgroundTaskInfo> _completedTasks = new List<BackgroundTaskInfo>();
         private readonly DispatcherTimer _durationUpdateTimer;
+        private readonly Dispatcher _dispatcher;
 
         public event PropertyChangedEventHandler? PropertyChanged;
         public event EventHandler<TaskStatusChangedEventArgs>? TaskStatusChanged;
 
-        public bool HasActiveTasks => _activeTasks.Count > 0;
-        public int ActiveTaskCount => _activeTasks.Count;
+        public bool HasActiveTasks => _dispatcher.CheckAccess()
+            ? _activeTasks.Count > 0
+            : _dispatcher.Invoke(() => _activeTasks.Count > 0);
+        public int ActiveTaskCount => _dispatcher.CheckAccess()
+            ? _activeTasks.Count
+            : _dispatcher.Invoke(() => _activeTasks.Count);
 
         private BackgroundTaskTracker()
         {
+            // Todas as coleções e notificações vinculadas ao WPF pertencem à thread
+            // da UI. Process.OutputDataReceived e callbacks de scanners podem chamar
+            // UpdateTaskProgress a partir de threads de background.
+            _dispatcher = System.Windows.Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
             _durationUpdateTimer = new DispatcherTimer
             {
                 Interval = TimeSpan.FromSeconds(1)
@@ -48,6 +57,9 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public string RegisterTask(string taskName, string pageName)
         {
+            if (!_dispatcher.CheckAccess())
+                return _dispatcher.Invoke(() => RegisterTask(taskName, pageName));
+
             // Verifica se já existe uma tarefa com o mesmo nome e página (tanto em execução quanto no histórico)
             var existingTask = _activeTasks.Values.FirstOrDefault(t =>
                 t.TaskName.Equals(taskName, StringComparison.OrdinalIgnoreCase) &&
@@ -116,6 +128,12 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public void RegisterTask(string taskId, string taskName, string pageName)
         {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.Invoke(() => RegisterTask(taskId, taskName, pageName));
+                return;
+            }
+
             // Verifica se já existe uma tarefa com o mesmo nome e página
             var existingTask = _activeTasks.Values.FirstOrDefault(t =>
                 t.TaskName.Equals(taskName, StringComparison.OrdinalIgnoreCase) &&
@@ -182,6 +200,19 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public void UpdateTaskProgress(string taskId, string progress)
         {
+            if (!_dispatcher.CheckAccess())
+            {
+                // Progresso e best-effort e nao precisa de resposta sincrona.
+                // Invoke bloqueava a thread do processo ate a UI responder e podia
+                // formar deadlock se a UI estivesse aguardando esse mesmo worker.
+                if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+                {
+                    try { _dispatcher.BeginInvoke(new Action(() => UpdateTaskProgress(taskId, progress))); }
+                    catch (InvalidOperationException) { }
+                }
+                return;
+            }
+
             if (_activeTasks.TryGetValue(taskId, out var taskInfo))
             {
                 taskInfo.Progress = progress;
@@ -195,6 +226,18 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public void CompleteTask(string taskId, bool success = true, string? message = null)
         {
+            if (!_dispatcher.CheckAccess())
+            {
+                // Igual ao progresso, conclusao nao retorna valor. Enfileirar na UI
+                // preserva a ordem dos callbacks do worker sem bloquear WaitForExit.
+                if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+                {
+                    try { _dispatcher.BeginInvoke(new Action(() => CompleteTask(taskId, success, message))); }
+                    catch (InvalidOperationException) { }
+                }
+                return;
+            }
+
             if (_activeTasks.TryGetValue(taskId, out var taskInfo))
             {
                 taskInfo.StackCount--;
@@ -249,7 +292,9 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public BackgroundTaskInfo? GetTask(string taskId)
         {
-            return _activeTasks.TryGetValue(taskId, out var taskInfo) ? taskInfo : null;
+            return _dispatcher.CheckAccess()
+                ? (_activeTasks.TryGetValue(taskId, out var taskInfo) ? taskInfo : null)
+                : _dispatcher.Invoke(() => _activeTasks.TryGetValue(taskId, out var taskInfo) ? taskInfo : null);
         }
 
         /// <summary>
@@ -257,7 +302,9 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public IEnumerable<BackgroundTaskInfo> GetAllTasks()
         {
-            return _activeTasks.Values.Concat(_completedTasks);
+            return _dispatcher.CheckAccess()
+                ? _activeTasks.Values.Concat(_completedTasks).ToList()
+                : _dispatcher.Invoke(() => _activeTasks.Values.Concat(_completedTasks).ToList());
         }
 
         /// <summary>
@@ -265,6 +312,11 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public void ClearCompletedHistory()
         {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.Invoke(ClearCompletedHistory);
+                return;
+            }
             _completedTasks.Clear();
         }
 
@@ -273,13 +325,9 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public IEnumerable<BackgroundTaskInfo> GetTasksForPage(string pageName)
         {
-            foreach (var task in _activeTasks.Values)
-            {
-                if (task.PageName.Equals(pageName, StringComparison.OrdinalIgnoreCase))
-                {
-                    yield return task;
-                }
-            }
+            return _dispatcher.CheckAccess()
+                ? _activeTasks.Values.Where(task => task.PageName.Equals(pageName, StringComparison.OrdinalIgnoreCase)).ToList()
+                : _dispatcher.Invoke(() => _activeTasks.Values.Where(task => task.PageName.Equals(pageName, StringComparison.OrdinalIgnoreCase)).ToList());
         }
 
         /// <summary>
@@ -287,6 +335,12 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public void CancelTask(string taskId)
         {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.Invoke(() => CancelTask(taskId));
+                return;
+            }
+
             if (_activeTasks.TryGetValue(taskId, out var taskInfo))
             {
                 taskInfo.Status = TaskStatus.Cancelled;
@@ -302,6 +356,12 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public void CancelTasksForPage(string pageName)
         {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.Invoke(() => CancelTasksForPage(pageName));
+                return;
+            }
+
             var tasksToCancel = new List<string>();
             foreach (var kvp in _activeTasks)
             {

@@ -108,7 +108,7 @@ namespace KitLugia.GUI.Pages
                 while (b >= 1024 && i < u.Length - 1) { b /= 1024; i++; }
                 return $"{b:F2} {u[i]}";
             }
-            catch { return o.ToString(); }
+            catch { return o.ToString() ?? ""; }
         }
         private static string FmtDate(object o)
         {
@@ -120,7 +120,7 @@ namespace KitLugia.GUI.Pages
                 var dt = ManagementDateTimeConverter.ToDateTime(s);
                 return dt.ToString("dd/MM/yyyy HH:mm");
             }
-            catch { return o.ToString(); }
+            catch { return o.ToString() ?? ""; }
         }
 
         private Geometry CreateArc(double pct, double radius, double cx, double cy)

@@ -1,11 +1,11 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Page x:Class="KitLugia.GUI.Pages.RepairsPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:controls="clr-namespace:KitLugia.GUI.Controls"
-      xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
-      xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
-      mc:Ignorable="d" 
+      xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+      xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+      mc:Ignorable="d"
       Title="Central de Reparos"
       TextElement.FontFamily="Segoe UI Variable Display, Segoe UI, Segoe UI Emoji, Segoe UI Symbol, Arial"
       d:DesignHeight="700" d:DesignWidth="1100">
@@ -13,7 +13,7 @@
     <Grid Margin="30">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <!-- T&#xED;tulo -->
+            <!-- Título -->
             <RowDefinition Height="Auto"/>
             <!-- Busca -->
             <RowDefinition Height="*"/>
@@ -30,16 +30,31 @@
             <TextBlock Text="Solu&#xE7;&#xF5;es autom&#xE1;ticas estilo 'FixWin' para corrigir problemas do sistema." Foreground="#999" Margin="0,5,0,0"/>
         </StackPanel>
 
-        <!-- BUSCA -->
-        <TextBox x:Name="TxtFilter" Grid.Row="1" Height="45" MinHeight="0" Margin="0,25,0,25" FontSize="13"
-                 Style="{StaticResource SearchTextBoxStyle}"
-                 Tag="Buscar reparo (ex: wifi, som, update)..."
-                 TextChanged="TxtFilter_TextChanged"/>
+        <!-- BUSCA + AÇÕES -->
+        <Grid Grid.Row="1" Margin="0,25,0,15">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
 
-        <!-- AREA PRINCIPAL -->
+            <TextBox x:Name="TxtFilter" Height="45" MinHeight="0" FontSize="13"
+                     Style="{StaticResource SearchTextBoxStyle}"
+                     Tag="Buscar reparo (ex: wifi, som, update)..."
+                     TextChanged="TxtFilter_TextChanged"/>
+
+            <!-- Verifica (só leitura) os reparos visíveis que têm checagem automática -->
+            <Button x:Name="BtnVerify" Grid.Column="1" Width="150" Height="45" Margin="12,0,0,0"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    Click="BtnVerify_Click"
+                    ToolTip="Roda as checagens automáticas dos reparos visíveis e mostra o que ainda está com problema.">
+                <TextBlock Text="&#x1F50E; Verificar" FontSize="13" FontWeight="SemiBold"/>
+            </Button>
+        </Grid>
+
+        <!-- ÁREA PRINCIPAL -->
         <Grid Grid.Row="2">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="220"/>
+                <ColumnDefinition Width="230"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
@@ -52,10 +67,10 @@
                     </Grid.RowDefinitions>
 
                     <Border BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="15">
-                        <TextBlock Text="CATEGORIAS" Foreground="#777" FontWeight="Bold" FontSize="12"/>
+                        <TextBlock x:Name="TxtCatHeader" Text="CATEGORIAS" Foreground="#777" FontWeight="Bold" FontSize="12"/>
                     </Border>
 
-                    <ListBox Grid.Row="1" x:Name="LstCategories" Background="Transparent" BorderThickness="0" 
+                    <ListBox Grid.Row="1" x:Name="LstCategories" Background="Transparent" BorderThickness="0"
                              SelectionChanged="LstCategories_SelectionChanged" Foreground="#DDD"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled" Padding="5">
                         <ListBox.ItemContainerStyle>
@@ -111,132 +126,213 @@
                                 </Setter>
                             </Style>
                         </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <!-- Nome + contagem (evita "categoria vazia" sem feedback) -->
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding Count}" FontSize="11" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource TextMuted}" Margin="8,0,0,0"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
                     </ListBox>
                 </Grid>
             </Border>
 
-            <!-- COLUNA DIREITA (Cart&#xF5;es + Diagn&#xF3;stico) -->
+            <!-- COLUNA DIREITA (Cartões) -->
             <Grid Grid.Column="1">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- Cart&#xF5;es de Reparos -->
-                <ListBox Grid.Row="0" x:Name="ItemsRepairs"
-                         VirtualizingPanel.IsVirtualizing="True"
-                         VirtualizingPanel.VirtualizationMode="Recycling"
-                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         Background="Transparent" BorderThickness="0"
-                         Padding="0,0,10,0">
-                <ListBox.ItemsPanel>
-                    <ItemsPanelTemplate>
-                        <WrapPanel Orientation="Horizontal" />
-                    </ItemsPanelTemplate>
-                </ListBox.ItemsPanel>
-                <ListBox.ItemContainerStyle>
-                    <Style TargetType="ListBoxItem">
-                        <Setter Property="Template">
-                            <Setter.Value>
-                                <ControlTemplate TargetType="ListBoxItem">
-                                    <ContentPresenter />
-                                </ControlTemplate>
-                            </Setter.Value>
-                        </Setter>
-                    </Style>
-                </ListBox.ItemContainerStyle>
+                <!-- Contador de resultados -->
+                <TextBlock x:Name="TxtCount" Grid.Row="0" Margin="2,0,0,10" FontSize="12"
+                           Foreground="{DynamicResource TextMuted}"/>
 
-                <ListBox.ItemTemplate>
-                    <DataTemplate>
-                            <!-- LARGURA 460px -->
-                            <Button controls:HoverZoom.Enabled="False" Click="BtnRunRepair_Click" Tag="{Binding}"
-                                    Width="460" MinHeight="100" Margin="0,0,15,15"
-                                    Cursor="Hand" Background="Transparent" BorderThickness="0"
-                                    HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
-                                <Button.Template>
-                                    <ControlTemplate TargetType="Button">
-                                        <Border x:Name="cardBorder" Background="{DynamicResource CardBackground}" 
-                                                BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="8"
-                                                Padding="15">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="60"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                </Grid.ColumnDefinitions>
+                <!-- Cartões de Reparos -->
+                <Grid Grid.Row="1">
+                    <ListBox x:Name="ItemsRepairs"
+                             VirtualizingPanel.IsVirtualizing="True"
+                             VirtualizingPanel.VirtualizationMode="Recycling"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             Background="Transparent" BorderThickness="0"
+                             Padding="0,0,10,0"
+                             SizeChanged="ItemsRepairs_SizeChanged">
+                        <ListBox.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <!-- WrapPanel desliga a virtualização; com ~130 cartões isso ainda é rápido,
+                                     mas o custo por cartão é mantido baixo (sem imagens, sem animações). -->
+                                <WrapPanel Orientation="Horizontal" />
+                            </ItemsPanelTemplate>
+                        </ListBox.ItemsPanel>
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter />
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
 
-                                                <!-- &#xCD;CONE -->
-                                                <Border Background="#20FFD700" CornerRadius="12" Width="48" Height="48" 
-                                                        VerticalAlignment="Top" HorizontalAlignment="Left">
-                                                    <TextBlock Text="{Binding Icon}" FontSize="24" HorizontalAlignment="Center" 
-                                                               VerticalAlignment="Center" FontFamily="Segoe UI Emoji"/>
-                                                </Border>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <!-- Largura vem da página (CardWidth) para preencher a área -->
+                                <Button controls:HoverZoom.Enabled="False" Click="BtnRunRepair_Click" Tag="{Binding}"
+                                        Width="{Binding CardWidth, RelativeSource={RelativeSource AncestorType={x:Type Page}}}"
+                                        MinHeight="104" Margin="0,0,15,15"
+                                        Cursor="Hand" Background="Transparent" BorderThickness="0"
+                                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                        ToolTip="{Binding Description}">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="cardBorder" Background="{DynamicResource CardBackground}"
+                                                    BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="8"
+                                                    Padding="15">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="60"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
 
-                                                <!-- CONTE&#xDA;DO -->
-                                                <StackPanel Grid.Column="1" VerticalAlignment="Top" Margin="10,0,0,0">
-                                                    <!-- Nome -->
-                                                    <TextBlock Text="{Binding Name}" FontWeight="Bold" Foreground="White" FontSize="16" 
-                                                               TextTrimming="CharacterEllipsis"/>
+                                                    <!-- ÍCONE -->
+                                                    <Border Background="#20FFD700" CornerRadius="12" Width="48" Height="48"
+                                                            VerticalAlignment="Top" HorizontalAlignment="Left">
+                                                        <TextBlock Text="{Binding Icon}" FontSize="24" HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center" FontFamily="Segoe UI Emoji"/>
+                                                    </Border>
 
-                                                    <!-- Descri&#xE7;&#xE3;o -->
-                                                    <TextBlock Text="{Binding Description}" FontSize="12" Foreground="#AAAAAA" 
-                                                               TextWrapping="Wrap" Margin="0,5,0,0"/>
+                                                    <!-- CONTEÚDO -->
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Top" Margin="10,0,0,0">
+                                                        <!-- Nome -->
+                                                        <TextBlock Text="{Binding Name}" FontWeight="Bold" Foreground="White" FontSize="16"
+                                                                   TextTrimming="CharacterEllipsis"/>
 
-                                                    <!-- TAGS -->
-                                                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                                        <Border Background="#33C42B1C" CornerRadius="4" Padding="6,2" Margin="0,0,6,0">
-                                                            <Border.Style>
-                                                                <Style TargetType="Border">
-                                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                                    <Style.Triggers>
-                                                                        <DataTrigger Binding="{Binding IsDangerous}" Value="True">
-                                                                            <Setter Property="Visibility" Value="Visible"/>
-                                                                        </DataTrigger>
-                                                                    </Style.Triggers>
-                                                                </Style>
-                                                            </Border.Style>
-                                                            <TextBlock Text="&#x26A0;&#xFE0F; Avan&#xE7;ado" FontSize="11" Foreground="#FF8A80" FontWeight="Bold"/>
-                                                        </Border>
+                                                        <!-- Descrição: 2 linhas exatas (o texto completo fica no tooltip do cartão) -->
+                                                        <TextBlock Text="{Binding Description}" FontSize="12" Foreground="{DynamicResource TextDescription}"
+                                                                   TextWrapping="Wrap" LineHeight="16" LineStackingStrategy="BlockLineHeight"
+                                                                   MaxHeight="32" TextTrimming="CharacterEllipsis" Margin="0,5,0,0"/>
 
-                                                        <Border Background="#25FFFFFF" CornerRadius="4" Padding="6,2">
-                                                            <Border.Style>
-                                                                <Style TargetType="Border">
-                                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                                    <Style.Triggers>
-                                                                        <DataTrigger Binding="{Binding IsSlow}" Value="True">
-                                                                            <Setter Property="Visibility" Value="Visible"/>
-                                                                        </DataTrigger>
-                                                                    </Style.Triggers>
-                                                                </Style>
-                                                            </Border.Style>
-                                                            <TextBlock Text="&#x23F3; Janela Externa" FontSize="11" Foreground="#EEE" FontWeight="Bold"/>
-                                                        </Border>
+                                                        <!-- RODAPÉ: categoria + selos + estado da verificação -->
+                                                        <WrapPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                                            <!-- Categoria (para não se perder no filtro "Todos") -->
+                                                            <Border Background="{DynamicResource GoldTint12}" BorderBrush="{DynamicResource CardBorder}"
+                                                                    BorderThickness="1" CornerRadius="4" Padding="7,1" Margin="0,0,6,0">
+                                                                <TextBlock Text="{Binding Category}" FontSize="10" FontWeight="SemiBold"
+                                                                           Foreground="#E5CE86"/>
+                                                            </Border>
+
+                                                            <!-- Perigo -->
+                                                            <Border Background="#1FC42B1C" CornerRadius="4" Padding="7,1" Margin="0,0,6,0">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsDangerous}" Value="True">
+                                                                                <Setter Property="Visibility" Value="Visible"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="&#x26A0;&#xFE0F; Avan&#xE7;ado" FontSize="10"
+                                                                           Foreground="#F08C7B" FontWeight="SemiBold"/>
+                                                            </Border>
+
+                                                            <!-- Demorado / janela externa -->
+                                                            <Border Background="#1AFFFFFF" CornerRadius="4" Padding="7,1" Margin="0,0,6,0">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsSlow}" Value="True">
+                                                                                <Setter Property="Visibility" Value="Visible"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="&#x23F3; Demorado" FontSize="10" Foreground="{DynamicResource TextDescription}" FontWeight="SemiBold"/>
+                                                            </Border>
+
+                                                            <!-- Estado da checagem (só depois de "Verificar" ou de executar) -->
+                                                            <Border CornerRadius="4" Padding="7,1" BorderThickness="1" Opacity="0.9"
+                                                                    Background="Transparent"
+                                                                    Visibility="{Binding StatusVisibility}"
+                                                                    ToolTip="{Binding StatusToolTip}">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="BorderBrush" Value="{DynamicResource SuccessBrush}"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding TweakPendente}" Value="True">
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource TextMuted}"/>
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding HasProblem}" Value="True">
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource WarningBrush}"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="{Binding StatusText}" FontSize="10" FontWeight="SemiBold">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}"/>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding TweakPendente}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource TextMuted}"/>
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding HasProblem}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                            </Border>
+                                                        </WrapPanel>
                                                     </StackPanel>
-                                                </StackPanel>
-                                            </Grid>
-                                        </Border>
+                                                </Grid>
+                                            </Border>
 
-                                        <!-- TRIGGERS -->
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="cardBorder" Property="Background" Value="{DynamicResource CardHover}"/>
-                                                <Setter TargetName="cardBorder" Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
-                                                <Setter TargetName="cardBorder" Property="Effect">
-                                                    <Setter.Value>
-                                                        <DropShadowEffect Color="#FFD700" BlurRadius="12" ShadowDepth="0" Opacity="0.15"/>
-                                                    </Setter.Value>
-                                                </Setter>
-                                            </Trigger>
-                                            <Trigger Property="IsEnabled" Value="False">
-                                                <Setter TargetName="cardBorder" Property="Opacity" Value="0.6"/>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
-                                    </ControlTemplate>
-                                </Button.Template>
-                            </Button>
-                    </DataTemplate>
-                </ListBox.ItemTemplate>
-            </ListBox>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="cardBorder" Property="Background" Value="{DynamicResource CardHover}"/>
+                                                    <Setter TargetName="cardBorder" Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
+                                                    <Setter TargetName="cardBorder" Property="Effect">
+                                                        <Setter.Value>
+                                                            <DropShadowEffect Color="#FFD700" BlurRadius="12" ShadowDepth="0" Opacity="0.15"/>
+                                                        </Setter.Value>
+                                                    </Setter>
+                                                </Trigger>
+                                                <Trigger Property="IsEnabled" Value="False">
+                                                    <Setter TargetName="cardBorder" Property="Opacity" Value="0.6"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
 
+                    <!-- Estado vazio -->
+                    <StackPanel x:Name="PainelVazio" VerticalAlignment="Top" HorizontalAlignment="Center"
+                                Margin="0,60,0,0" Visibility="Collapsed">
+                        <TextBlock Text="&#x1F50E;" FontSize="34" HorizontalAlignment="Center" Opacity="0.5"/>
+                        <TextBlock Text="Nenhum reparo encontrado com esse filtro." Margin="0,10,0,0"
+                                   Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center"/>
+                        <TextBlock Text="Tente outra palavra ou escolha a categoria 'Todos'." Margin="0,4,0,0" FontSize="12"
+                                   Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Center"/>
+                        <Button Content="Limpar filtro" Margin="0,14,0,0" Width="130" HorizontalAlignment="Center"
+                                Style="{StaticResource SecondaryButtonStyle}" Click="BtnLimparFiltro_Click"/>
+                    </StackPanel>
+                </Grid>
             </Grid>
         </Grid>
     </Grid>

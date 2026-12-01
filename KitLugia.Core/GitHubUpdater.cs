@@ -129,13 +129,21 @@ namespace KitLugia.Core
                     return false;
                 }
 
-                var latestVersion = ParseVersion(release.TagName);
+                var latestVersion = UpdateDecision.ParseTag(release.TagName);
                 var currentVersion = GetCurrentVersion();
 
                 Logger.Log($"📦 Versão atual: {currentVersion}");
-                Logger.Log($"🚀 Versão latest: {latestVersion}");
+                Logger.Log($"🚀 Versão latest: {latestVersion?.ToString() ?? "<tag não reconhecida>"} (tag '{release.TagName}')");
 
-                if (latestVersion > currentVersion)
+                if (latestVersion == null)
+                {
+                    // Antes o parse falho virava 1.0.0 e o updater concluía "atualizado".
+                    LastError = $"A tag da release ('{release.TagName}') não tem versão reconhecível.";
+                    Logger.Log($"❌ {LastError}");
+                    return false;
+                }
+
+                if (UpdateDecision.Normalizar(latestVersion) > UpdateDecision.Normalizar(currentVersion))
                 {
                     Logger.Log($"✅ Nova versão disponível: {release.TagName}");
                     Logger.Log($"📝 Notas: {release.Name}");
@@ -315,7 +323,7 @@ namespace KitLugia.Core
                 string currentDir = Path.GetDirectoryName(currentExePath) ?? AppContext.BaseDirectory;
 
                 string currentVersion = GetCurrentVersion().ToString();
-                string newVersion = ParseVersion(release.TagName).ToString();
+                string newVersion = UpdateDecision.ParseTag(release.TagName)?.ToString() ?? release.TagName;
 
                 string? batchPath = GenerateUpdateBatch(extractDir, currentPid, currentExePath, currentVersion, newVersion, updatePath);
                 if (batchPath == null)
@@ -412,16 +420,6 @@ namespace KitLugia.Core
                 var assembly = Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
                 var version = assembly.GetName().Version;
                 return version ?? new Version("1.0.0");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return new Version("1.0.0"); }
-        }
-
-        private static Version ParseVersion(string tag)
-        {
-            try
-            {
-                var cleanTag = tag.StartsWith("v") ? tag.Substring(1) : tag;
-                return Version.Parse(cleanTag);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return new Version("1.0.0"); }
         }

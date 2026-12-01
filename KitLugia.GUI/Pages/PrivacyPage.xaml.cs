@@ -6,6 +6,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -29,6 +30,8 @@ namespace KitLugia.GUI.Pages
         private string _searchText = "";
         private DispatcherTimer? _refreshTimer;
         private bool _isPrivacyOperation;
+        private readonly CancellationTokenSource _lifetimeCts = new();
+        private bool _cleanedUp;
 
         public PrivacyPage()
         {
@@ -49,6 +52,9 @@ namespace KitLugia.GUI.Pages
  // CORREfO: Cleanup público para ser chamado via reflection pelo MainWindow
         public void Cleanup()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+            _lifetimeCts.Cancel();
             if (_refreshTimer != null)
                 _refreshTimer.Tick -= OnRefreshTimerTick;
             _refreshTimer?.Stop();
@@ -59,6 +65,7 @@ namespace KitLugia.GUI.Pages
 
  // LIMPEZA: Limpa DataContext e coleções
             Categories.Clear();
+            _allCategories.Clear();
             this.DataContext = null;
 
  // LIMPEZA: Força GC para liberar memória imediatamente
@@ -150,7 +157,8 @@ namespace KitLugia.GUI.Pages
 
         private async void RefreshStatus()
         {
-            if (_isPrivacyOperation) return;
+            if (_cleanedUp || _isPrivacyOperation) return;
+            var cancellationToken = _lifetimeCts.Token;
             _isPrivacyOperation = true;
             try
             {
@@ -158,8 +166,14 @@ namespace KitLugia.GUI.Pages
 
                 // Ler registro em background
                 var states = await Task.Run(() =>
-                    allSettings.Select(s => (s, state: s.CheckRegistryState())).ToList()
-                );
+                    allSettings.Select(s =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return (s, state: s.CheckRegistryState());
+                    }).ToList(), cancellationToken);
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_cleanedUp) return;
 
                 // Aplicar na UI thread (pula settings toggled nos ultimos 3s)
                 foreach (var (setting, state) in states)
@@ -194,6 +208,7 @@ namespace KitLugia.GUI.Pages
                 int percent = total > 0 ? (int)((double)secured / total * 100) : 0;
                 TxtPrivacyScore.Text = $"Resultado: {secured} de {total} proteções ativas ({percent}%)";
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 Logger.LogError("RefreshStatus", ex.Message);

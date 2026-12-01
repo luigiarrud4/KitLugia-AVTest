@@ -84,6 +84,7 @@ namespace KitLugia.GUI.Services
             ["Tdr"] = new() { IsApplied = SystemTweaks.IsTdrDelayIncreased, Apply = SystemTweaks.IncreaseTdrDelay, Description = "TDR Delay (10s)" },
             ["IoLock"] = new() { IsApplied = SystemTweaks.IsIoPageLockLimitSet, Apply = SystemTweaks.SetIoPageLockLimit, Description = "IoPageLockLimit (8192 KB)" },
             ["InputQueue"] = new() { IsApplied = SystemTweaks.IsInputQueueSizeIncreased, Apply = SystemTweaks.IncreaseInputQueueSize, Description = "Input Queue Size (200)" },
+            ["Vram"] = new() { IsApplied = SystemTweaks.IsVramTweakApplied, Apply = SystemTweaks.ApplyAutomaticVramTweak, Description = "VRAM dedicada (DedicatedSegmentSize)" },
 
             // === Startup ===
             ["StartupDelay"] = new() { IsApplied = SystemTweaks.IsStartupDelayOptimized, Apply = SystemTweaks.OptimizeStartupDelay, Description = "Startup Delay" },
@@ -102,6 +103,24 @@ namespace KitLugia.GUI.Services
             ["VisualFX"] = new() { IsApplied = SystemTweaks.IsVisualFXOptimized, Apply = SystemTweaks.OptimizeVisualFX, Description = "Visual FX (Maximum)" },
             ["IconCache"] = new() { IsApplied = SystemTweaks.IsIconCacheIncreased, Apply = SystemTweaks.IncreaseIconCache, Description = "Icon Cache (8192 KB)" },
             ["PCA"] = new() { IsApplied = SystemTweaks.IsPCADisabled, Apply = SystemTweaks.DisablePCA, Description = "PCA (Program Compatibility)" },
+
+            // === Top Achados (chaves = mesmos nomes que ApplyTopAchado grava) ===
+            ["Sleep Study"] = new() { IsApplied = SystemTweaks.IsSleepStudyDisabled, Apply = SystemTweaks.DisableSleepStudy, Description = "Sleep Study" },
+            ["NTFS Performance"] = new() { IsApplied = SystemTweaks.IsNtfsOptimized, Apply = SystemTweaks.OptimizeNtfsPerformance, Description = "NTFS Performance (fsutil)" },
+            ["Fault Tolerant Heap"] = new() { IsApplied = SystemTweaks.IsFthDisabled, Apply = SystemTweaks.DisableFaultTolerantHeap, Description = "Fault Tolerant Heap" },
+            ["Recall/IA"] = new() { IsApplied = SystemTweaks.IsWindowsAIAnalysisDisabled, Apply = SystemTweaks.DisableWindowsAIAnalysis, Description = "Recall/IA" },
+            ["Delivery Optimization"] = new() { IsApplied = SystemTweaks.IsDeliveryOptimizationRestricted, Apply = SystemTweaks.RestrictDeliveryOptimization, Description = "Delivery Optimization" },
+            ["Activity Feed"] = new() { IsApplied = SystemTweaks.IsActivityFeedDisabled, Apply = SystemTweaks.DisableActivityFeed, Description = "Activity Feed" },
+            ["App Launch Tracking"] = new() { IsApplied = SystemTweaks.IsAppLaunchTrackingDisabled, Apply = SystemTweaks.DisableAppLaunchTracking, Description = "App Launch Tracking" },
+            ["Fala Online"] = new() { IsApplied = SystemTweaks.IsOnlineSpeechRecognitionDisabled, Apply = SystemTweaks.DisableOnlineSpeechRecognition, Description = "Fala Online" },
+            ["Câmera Lock Screen"] = new() { IsApplied = SystemTweaks.IsLockScreenCameraDisabled, Apply = SystemTweaks.DisableLockScreenCamera, Description = "Câmera Lock Screen" },
+            ["PerfTrack"] = new() { IsApplied = SystemTweaks.IsPerfTrackDisabled, Apply = SystemTweaks.DisablePerfTrack, Description = "PerfTrack" },
+            ["Experimentação MS"] = new() { IsApplied = SystemTweaks.IsExperimentationDisabled, Apply = SystemTweaks.DisableExperimentation, Description = "Experimentação MS" },
+            ["RSoP Logging"] = new() { IsApplied = SystemTweaks.IsRsopLoggingDisabled, Apply = SystemTweaks.DisableRsopLogging, Description = "RSoP Logging" },
+            ["Telemetria WMP"] = new() { IsApplied = SystemTweaks.IsWmpTelemetryDisabled, Apply = SystemTweaks.DisableWmpTelemetry, Description = "Telemetria WMP" },
+            ["Manutenção Automática"] = new() { IsApplied = SystemTweaks.IsAutomaticMaintenanceConfigured, Apply = SystemTweaks.ConfigureAutomaticMaintenance, Description = "Manutenção Automática" },
+            ["Storage Sense"] = new() { IsApplied = SystemTweaks.IsStorageSenseDisabled, Apply = SystemTweaks.DisableStorageSense, Description = "Storage Sense" },
+            ["Reserved Storage"] = new() { IsApplied = SystemTweaks.IsReservedStorageDisabled, Apply = () => SystemTweaks.DisableReservedStorage(), Description = "Reserved Storage (DISM)" },
         };
 
         // ── Persistence helpers ──────────────────────────────────────────
