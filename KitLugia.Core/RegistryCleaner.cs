@@ -33,14 +33,19 @@ namespace KitLugia.Core
 
         public static bool CanCleanIssue(RegistryIssue issue)
         {
-            if (issue.IsSafe) return true;
-
+            // A chave Uninstall controla a lista de aplicativos do Windows. Uma
+            // instalação MSI pode usar msiexec /I{GUID} sem um EXE próprio no disco;
+            // apagar a chave esconde o app e seu desinstalador, não o desinstala.
             if (issue.Category == "Programas" &&
-                issue.RegistryPath.Contains(@"\Uninstall\", StringComparison.OrdinalIgnoreCase) &&
-                issue.RegistryPath.StartsWith("HKEY_LOCAL_MACHINE\\", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
+                issue.RegistryPath.Contains(@"\Uninstall\", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // Nunca apagar uma chave inteira pelo scanner heurístico. Somente
+            // valores nomeados, com snapshot revalidado, podem ser elegíveis.
+            if (string.IsNullOrWhiteSpace(issue.ValueName))
+                return false;
+
+            if (issue.IsSafe) return true;
 
             if (issue.Category.StartsWith("Inicializa", StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(issue.ValueName) &&
@@ -62,8 +67,16 @@ namespace KitLugia.Core
 
         public static string GetIssueRiskWarning(RegistryIssue issue)
         {
+            if (issue.Category == "Programas" &&
+                issue.RegistryPath.Contains(@"\Uninstall\", StringComparison.OrdinalIgnoreCase))
+                return "Somente diagnóstico. O Kit não remove chaves Uninstall: comandos MSI e caminhos ausentes podem ser válidos, e apagar a chave pode esconder o programa sem desinstalá-lo.";
+
             if (issue.Category == "Programas")
-                return "Remove a entrada da lista de programas instalados. Nao apaga o app/jogo e pode esconder o desinstalador do Windows.";
+            {
+                if (string.IsNullOrWhiteSpace(issue.ValueName))
+                    return "Somente diagnóstico. O achado aponta para uma chave inteira/valor padrão; o auditor bloqueia a exclusão de chaves completas.";
+                return "Remove apenas o valor nomeado apontado no caminho exibido; não remove a chave inteira. O backup da chave é criado antes da alteração.";
+            }
 
             if (issue.Category.StartsWith("Inicializa", StringComparison.OrdinalIgnoreCase))
                 return "Remove a inicializacao automatica desse app. O programa nao e desinstalado.";
@@ -159,6 +172,7 @@ namespace KitLugia.Core
 
                 try
                 {
+                    EnsureIssueUnchanged(issue);
                     progress?.Invoke($"Backup: {issue.Description}...");
                     Directory.CreateDirectory(backupDir);
                     BackupIssue(issue, backupDir, cleaned + skipped + 1);
@@ -277,6 +291,11 @@ namespace KitLugia.Core
 
                             if (string.IsNullOrEmpty(displayName)) continue;
 
+                            // MSI é um mecanismo do Windows Installer, não um EXE
+                            // individual do aplicativo. Não inferir órfão por ele.
+                            if (!string.IsNullOrEmpty(uninstallString) && IsMsiExecCommand(uninstallString))
+                                continue;
+
                             // Verifica se InstallLocation existe
                             if (!string.IsNullOrEmpty(installLocation) && !Directory.Exists(installLocation) && !IsSystemPath(installLocation))
                             {
@@ -286,7 +305,7 @@ namespace KitLugia.Core
                                     RegistryPath: $"HKEY_LOCAL_MACHINE\\{path}\\{subKeyName}",
                                     ValueName: "",
                                     CurrentValue: installLocation,
-                                    IsSafe: true
+                                    IsSafe: false
                                 ));
                                 continue;
                             }
@@ -303,7 +322,7 @@ namespace KitLugia.Core
                                         RegistryPath: $"HKEY_LOCAL_MACHINE\\{path}\\{subKeyName}",
                                         ValueName: "UninstallString",
                                         CurrentValue: uninstallString,
-                                        IsSafe: true
+                                        IsSafe: false
                                     ));
                                 }
                             }
@@ -315,6 +334,25 @@ namespace KitLugia.Core
             }
 
             return issues;
+        }
+
+        private static bool IsMsiExecCommand(string command)
+        {
+            string value = Environment.ExpandEnvironmentVariables(command.TrimStart());
+            if (value.StartsWith("\"", StringComparison.Ordinal))
+            {
+                int endQuote = value.IndexOf('"', 1);
+                if (endQuote > 1) value = value[1..endQuote];
+            }
+            else
+            {
+                int separator = value.IndexOfAny(new[] { ' ', '\t' });
+                if (separator > 0) value = value[..separator];
+            }
+
+            string executableName = Path.GetFileName(value);
+            return string.Equals(executableName, "msiexec", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(executableName, "msiexec.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -754,23 +792,35 @@ namespace KitLugia.Core
                 throw new InvalidOperationException("Hive de registro nao suportada.");
             }
 
-            if (!string.IsNullOrWhiteSpace(issue.ValueName))
-            {
-                using var key = baseKey.OpenSubKey(subPath, writable: true);
-                if (key == null) throw new InvalidOperationException("Chave nao encontrada.");
-                key.DeleteValue(issue.ValueName, throwOnMissingValue: false);
-                return;
-            }
+            if (string.IsNullOrWhiteSpace(issue.ValueName))
+                throw new InvalidOperationException("Remoção de chaves inteiras está bloqueada pelo auditor.");
 
-            int lastSlash = subPath.LastIndexOf('\\');
-            if (lastSlash <= 0) throw new InvalidOperationException("Caminho de subchave invalido.");
+            // Revalidar e remover pelo mesmo handle reduz a janela entre o
+            // snapshot e a escrita; não apagar se outro programa mudou o valor.
+            using var key = baseKey.OpenSubKey(subPath, writable: true);
+            if (key == null) throw new InvalidOperationException("Chave nao encontrada.");
+            string? current = key.GetValue(issue.ValueName)?.ToString();
+            if (!string.Equals(current, issue.CurrentValue, StringComparison.Ordinal))
+                throw new InvalidOperationException("O valor mudou desde a análise; a remoção foi cancelada para preservar a alteração mais recente.");
+            key.DeleteValue(issue.ValueName, throwOnMissingValue: false);
+        }
 
-            string parentPath = subPath[..lastSlash];
-            string childName = subPath[(lastSlash + 1)..];
+        private static void EnsureIssueUnchanged(RegistryIssue issue)
+        {
+            if (string.IsNullOrWhiteSpace(issue.ValueName))
+                throw new InvalidOperationException("O auditor só pode remover valores nomeados; chaves inteiras são bloqueadas.");
 
-            using var parentKey = baseKey.OpenSubKey(parentPath, writable: true);
-            if (parentKey == null) throw new InvalidOperationException("Chave pai nao encontrada.");
-            parentKey.DeleteSubKeyTree(childName, throwOnMissingSubKey: false);
+            var (baseKey, subPath) = ResolveRegistryPath(issue.RegistryPath);
+            if (baseKey == null || string.IsNullOrWhiteSpace(subPath))
+                throw new InvalidOperationException("Hive de registro não suportada.");
+
+            using var key = baseKey.OpenSubKey(subPath, writable: false);
+            if (key == null)
+                throw new InvalidOperationException("A chave foi removida ou mudou desde a análise.");
+
+            string? current = key.GetValue(issue.ValueName)?.ToString();
+            if (!string.Equals(current, issue.CurrentValue, StringComparison.Ordinal))
+                throw new InvalidOperationException("O valor mudou desde a análise; a remoção foi cancelada para preservar a alteração mais recente.");
         }
 
         private static (RegistryKey? BaseKey, string SubPath) ResolveRegistryPath(string registryPath)

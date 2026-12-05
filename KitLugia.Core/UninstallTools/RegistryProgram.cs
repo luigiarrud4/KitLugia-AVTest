@@ -29,6 +29,10 @@ namespace KitLugia.Core.UninstallTools
         public string UninstallString { get; set; } = "";
         public string QuietUninstallString { get; set; } = "";
         public string InstallDate { get; set; } = "";
+        // Origem da data: diferencia uma data declarada pelo instalador de estimativas
+        // obtidas pelo timestamp da pasta/arquivo ou pela ultima escrita da chave.
+        public string InstallDateSource { get; set; } = "";
+        public DateTime? RegistryKeyLastWriteTime { get; set; }
         public string EstimatedSize { get; set; } = "";
         public string DisplayIcon { get; set; } = "";
         public string AboutUrl { get; set; } = "";
@@ -49,6 +53,27 @@ namespace KitLugia.Core.UninstallTools
             @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
         private static readonly string RegUninstallersKeyWow =
             @"SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int RegQueryInfoKeyW(
+            IntPtr hKey, StringBuilder? lpClass, ref uint lpcchClass, IntPtr lpReserved,
+            out uint lpcSubKeys, out uint lpcbMaxSubKeyLen, out uint lpcbMaxClassLen,
+            out uint lpcValues, out uint lpcbMaxValueNameLen, out uint lpcbMaxValueLen,
+            out uint lpcbSecurityDescriptor, out long lpftLastWriteTime);
+
+        private static DateTime? TryGetRegistryKeyLastWriteTime(RegistryKey key)
+        {
+            try
+            {
+                uint classLength = 0;
+                int result = RegQueryInfoKeyW(key.Handle.DangerousGetHandle(), null, ref classLength, IntPtr.Zero,
+                    out _, out _, out _, out _, out _, out _, out _, out long fileTime);
+                if (result != 0 || fileTime <= 0) return null;
+                DateTime value = DateTime.FromFileTimeUtc(fileTime).ToLocalTime();
+                return value.Year >= 2000 && value <= DateTime.Now.AddDays(1) ? value : null;
+            }
+            catch { return null; }
+        }
 
         /// <summary>
         /// Obtém lista de programas instalados via Registry
@@ -137,6 +162,10 @@ namespace KitLugia.Core.UninstallTools
                 RegistryKeyName = uninstallerKey.Name
             };
 
+            if (!string.IsNullOrWhiteSpace(program.InstallDate))
+                program.InstallDateSource = "installer";
+            program.RegistryKeyLastWriteTime = TryGetRegistryKeyLastWriteTime(uninstallerKey);
+
             // Se não tiver DisplayName, tenta outros campos
             if (string.IsNullOrEmpty(program.DisplayName))
             {
@@ -217,8 +246,13 @@ namespace KitLugia.Core.UninstallTools
                 if (string.IsNullOrWhiteSpace(program.InstallDate))
                 {
                     var id = GetStringSafe(uninstallerKey, "InstallDate") ?? GetStringSafe(uninstallerKey, "Date");
-                    if (!string.IsNullOrWhiteSpace(id)) program.InstallDate = id;
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        program.InstallDate = id;
+                        program.InstallDateSource = "installer";
+                    }
                 }
+
             }
             catch { }
         }
@@ -241,7 +275,14 @@ namespace KitLugia.Core.UninstallTools
 
                 // 0. Produtos MSI (UninstallString "MsiExec.exe /X{GUID}" sem caminho):
                 //    o Windows Installer resolve o InstallLocation real via msi.dll.
+                //    A mesma API também é a fonte oficial da data MSI quando o valor
+                //    InstallDate não foi publicado na chave de desinstalação.
+                if (string.IsNullOrWhiteSpace(program.InstallDate))
+                    TryResolveMsiInstallDate(program);
+
                 TryResolveMsiInstallLocation(program);
+                if (!string.IsNullOrWhiteSpace(program.InstallLocation) && Directory.Exists(program.InstallLocation))
+                    program.MissingOnDisk = false;
 
                 // 1. Resolver InstallLocation se estiver vazio ou apontando para pasta inexistente
                 if (string.IsNullOrWhiteSpace(program.InstallLocation) || !Directory.Exists(program.InstallLocation))
@@ -333,21 +374,41 @@ namespace KitLugia.Core.UninstallTools
                         {
                             var dt = Directory.GetCreationTime(program.InstallLocation);
                             if (dt.Year >= 2000 && dt <= DateTime.Now.AddDays(1))
+                            {
                                 program.InstallDate = dt.ToString("yyyyMMdd");
+                                program.InstallDateSource = "folder";
+                            }
                         }
                         catch { }
                     }
-                    else if (sampleExe != null && File.Exists(sampleExe))
+                    if (string.IsNullOrWhiteSpace(program.InstallDate) && sampleExe != null && File.Exists(sampleExe))
                     {
                         try
                         {
                             var dt = File.GetCreationTime(sampleExe);
                             if (dt.Year >= 2000 && dt <= DateTime.Now.AddDays(1))
+                            {
                                 program.InstallDate = dt.ToString("yyyyMMdd");
+                                program.InstallDateSource = "executable";
+                            }
                         }
                         catch { }
                     }
                 }
+
+                // Ultimo fallback: a data da chave de desinstalacao. Nao e uma data
+                // garantida de instalacao (pode refletir atualizacao/reparo), por isso
+                // a UI a identifica explicitamente como aproximada.
+                if (string.IsNullOrWhiteSpace(program.InstallDate) &&
+                    program.RegistryKeyLastWriteTime is DateTime keyDate &&
+                    keyDate.Year >= 2000 && keyDate <= DateTime.Now.AddDays(1))
+                {
+                    program.InstallDate = keyDate.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+                    program.InstallDateSource = "registry-key";
+                }
+
+                if (!string.IsNullOrWhiteSpace(program.InstallLocation) && Directory.Exists(program.InstallLocation))
+                    program.MissingOnDisk = false;
             }
             catch { }
         }
@@ -435,6 +496,47 @@ namespace KitLugia.Core.UninstallTools
         private static bool LooksLikeMsiGuid(string? s)
             => !string.IsNullOrWhiteSpace(s) && s.Trim().Length == 38 && s.Trim()[0] == '{' && s.Trim()[^1] == '}';
 
+        private static string? GetMsiProductCode(RegistryProgram program)
+        {
+            if (!string.IsNullOrWhiteSpace(program.UninstallString))
+            {
+                int idx = program.UninstallString.IndexOf('{');
+                int end = idx >= 0 ? program.UninstallString.IndexOf('}', idx) : -1;
+                if (idx >= 0 && end > idx && end - idx + 1 == 38)
+                    return program.UninstallString.Substring(idx, 38);
+            }
+
+            return LooksLikeMsiGuid(program.RegistryKeyName) ? program.RegistryKeyName.Trim() : null;
+        }
+
+        /// <summary>
+        /// Consulta INSTALLPROPERTY_INSTALLDATE diretamente no Windows Installer.
+        /// É o mesmo dado documentado para a propriedade InstallDate do Registro MSI;
+        /// pode representar a instalação original ou o último patch/reparo do produto.
+        /// </summary>
+        private static void TryResolveMsiInstallDate(RegistryProgram program)
+        {
+            try
+            {
+                string? productCode = GetMsiProductCode(program);
+                if (productCode == null) return;
+
+                var buffer = new StringBuilder(64);
+                int length = buffer.Capacity;
+                if (MsiGetProductInfoW(productCode, "InstallDate", buffer, ref length) != 0 || buffer.Length == 0)
+                    return;
+
+                string value = buffer.ToString().Trim();
+                if (DateTime.TryParseExact(value, "yyyyMMdd", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out var date) && date.Year >= 2000 && date <= DateTime.Today.AddDays(1))
+                {
+                    program.InstallDate = date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+                    program.InstallDateSource = "msi";
+                }
+            }
+            catch { }
+        }
+
         /// <summary>
         /// Resolve o InstallLocation real de produtos Windows Installer (MSI) cujo
         /// registro nao declara caminho. Chamado APENAS da fase background de
@@ -447,16 +549,8 @@ namespace KitLugia.Core.UninstallTools
                 if (!string.IsNullOrWhiteSpace(program.InstallLocation) && Directory.Exists(program.InstallLocation))
                     return;
 
-                // 1. GUID do produto: UninstallString "MsiExec.exe /X{GUID}" ou RegistryKeyName.
-                string? guid = null;
-                if (!string.IsNullOrWhiteSpace(program.UninstallString))
-                {
-                    int idx = program.UninstallString.IndexOf('{');
-                    int end = idx >= 0 ? program.UninstallString.IndexOf('}', idx) : -1;
-                    if (idx >= 0 && end > idx && end - idx + 1 == 38)
-                        guid = program.UninstallString.Substring(idx, 38);
-                }
-                guid ??= LooksLikeMsiGuid(program.RegistryKeyName) ? program.RegistryKeyName.Trim() : null;
+                // GUID do produto: UninstallString "MsiExec.exe /X{GUID}" ou RegistryKeyName.
+                string? guid = GetMsiProductCode(program);
                 if (guid == null) return;
 
                 var buf = new StringBuilder(512);
@@ -509,7 +603,11 @@ namespace KitLugia.Core.UninstallTools
         {
             try
             {
-                if (!string.IsNullOrWhiteSpace(program.InstallLocation)) return false;
+                if (!string.IsNullOrWhiteSpace(program.InstallLocation) && Directory.Exists(program.InstallLocation)) return false;
+                // O registro pode conter um caminho antigo/inválido. Não deixe esse
+                // valor bloquear a busca nas raízes padrão.
+                program.InstallLocation = "";
+                program.MissingOnDisk = false;
 
                 string alvo = NormalizeFolderKey(program.DisplayName);
                 if (alvo.Length < 3) return false;

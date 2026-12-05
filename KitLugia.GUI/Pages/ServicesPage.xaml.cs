@@ -1,15 +1,21 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media.Imaging;
 using KitLugia.Core;
 using KitLugia.GUI.Controls;
+using KitLugia.GUI.Helpers;
 using Microsoft.Win32; // Para OpenFileDialog
 
 // Resolve conflito de nomes
 using Button = System.Windows.Controls.Button;
+using Image = System.Windows.Controls.Image;
 using Application = System.Windows.Application;
 
 #pragma warning disable CS4014 // Chamadas async não aguardadas são intencionais para operações em background
@@ -20,6 +26,7 @@ namespace KitLugia.GUI.Pages
     {
         private List<ServiceInfo> _allServices = new();
         private List<StartupAppDetails> _allStartupApps = new();
+        private readonly ObservableCollection<StartupAppDetails> _filteredStartupApps = new();
         private readonly object _startupAppsLock = new();
         private int _initialTabIndex = 0;
         private CancellationTokenSource? _cts;
@@ -28,10 +35,13 @@ namespace KitLugia.GUI.Pages
         private bool _isServiceOperation;
         private static readonly System.Windows.Media.Brush RedBrush =
             new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 107, 107));
+        private static readonly SemaphoreSlim StartupIconConcurrency = new(2, 2);
+        private static readonly ConcurrentDictionary<string, Lazy<Task<BitmapSource?>>> StartupIconLoads = new(StringComparer.OrdinalIgnoreCase);
 
         public ServicesPage(int tabIndex = 0)
         {
             InitializeComponent();
+            GridStartup.ItemsSource = _filteredStartupApps;
             _initialTabIndex = tabIndex;
             Loaded += ServicesPage_Loaded;
 
@@ -156,6 +166,78 @@ namespace KitLugia.GUI.Pages
         // =========================================================
         #region Startup Logic
 
+        // Nunca extrair ícones nem enumerar diretórios dentro do IValueConverter: o WPF chama
+        // converters durante Measure/Render na thread da UI. Uma pasta de instalação grande
+        // pode bloquear a janela por minutos. O trabalho fica limitado a duas extrações em paralelo.
+        private void StartupIcon_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is Image image) _ = LoadStartupIconAsync(image);
+        }
+
+        private void StartupIcon_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (sender is Image image) _ = LoadStartupIconAsync(image);
+        }
+
+        private async Task LoadStartupIconAsync(Image image)
+        {
+            if (image.DataContext is not StartupAppDetails app)
+            {
+                image.Source = null;
+                return;
+            }
+
+            string?[] paths = { app.IconFilePath, app.FilePath, app.ExePath };
+            string cacheKey = string.Join("|", paths.Select(p => p ?? ""));
+            if (paths.All(string.IsNullOrWhiteSpace)) return;
+
+            image.Source = null;
+            var lazyLoad = StartupIconLoads.GetOrAdd(cacheKey, _ => new Lazy<Task<BitmapSource?>>(() => Task.Run(() =>
+            {
+                StartupIconConcurrency.Wait();
+                try
+                {
+                    var icon = ProgramIconHelper.GetIconFromFiles(paths);
+                    if (icon != null) return icon;
+
+                    foreach (string? candidate in paths)
+                    {
+                        if (string.IsNullOrWhiteSpace(candidate)) continue;
+                        try
+                        {
+                            string expanded = Environment.ExpandEnvironmentVariables(candidate.Trim().Trim('"', '\'', ' '));
+                            int exeIndex = expanded.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                            if (exeIndex > 0) expanded = expanded[..(exeIndex + 4)].Trim('"', '\'', ' ');
+                            string? directory = System.IO.Path.GetDirectoryName(expanded);
+                            if (!string.IsNullOrWhiteSpace(directory) && System.IO.Directory.Exists(directory))
+                            {
+                                icon = ProgramIconHelper.GetIconFromDirectory(directory);
+                                if (icon != null) return icon;
+                            }
+                        }
+                        catch { /* caminho inválido; tenta o próximo */ }
+                    }
+
+                    return ProgramIconHelper.GetGenericIcon();
+                }
+                finally { StartupIconConcurrency.Release(); }
+            })));
+            Task<BitmapSource?> load = lazyLoad.Value;
+
+            try
+            {
+                BitmapSource? icon = await load;
+                // O DataGrid recicla imagens; não aplicar o ícone de uma linha anterior à nova.
+                if (image.IsLoaded && ReferenceEquals(image.DataContext, app))
+                    image.Source = icon;
+            }
+            catch { /* ícone é cosmético; falha não pode afetar a lista */ }
+            finally
+            {
+                if (load.IsCompleted) StartupIconLoads.TryRemove(cacheKey, out _);
+            }
+        }
+
         private async Task LoadStartupApps(CancellationToken cancellationToken)
         {
             if (_cleanedUp || cancellationToken.IsCancellationRequested) return;
@@ -194,25 +276,46 @@ namespace KitLugia.GUI.Pages
             List<StartupAppDetails> snapshot;
             lock (_startupAppsLock)
             {
-                if (_allStartupApps == null || _allStartupApps.Count == 0) return;
                 snapshot = new List<StartupAppDetails>(_allStartupApps);
             }
 
-            string filter = TxtSearchStartup.Text.ToLower().Trim();
+            string filter = (TxtSearchStartup.Text ?? "").Trim();
 
             var filtered = snapshot
                 .Where(a =>
                     string.IsNullOrEmpty(filter) ||
-                    a.Name.ToLower().Contains(filter) ||
-                    (a.FullCommand ?? "").ToLower().Contains(filter) ||
-                    (a.Location ?? "").ToLower().Contains(filter))
+                    a.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                    (a.FullCommand ?? "").Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                    (a.Location ?? "").Contains(filter, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(a => a.Status == StartupStatus.TurboBoot || a.Status == StartupStatus.TurboBootNormal)
                 .ThenByDescending(a => a.Status == StartupStatus.Elevated)
                 .ThenByDescending(a => a.Status == StartupStatus.Enabled)
                 .ThenBy(a => a.Name)
                 .ToList();
 
-            GridStartup.ItemsSource = filtered;
+            // Atualiza somente as linhas que mudaram. Reatribuir ItemsSource em cada filtro/toggle
+            // fazia o DataGrid descartar todos os containers, seleção e ícones já carregados.
+            var desired = new HashSet<StartupAppDetails>(filtered);
+            for (int i = _filteredStartupApps.Count - 1; i >= 0; i--)
+                if (!desired.Contains(_filteredStartupApps[i]))
+                    _filteredStartupApps.RemoveAt(i);
+
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                var item = filtered[i];
+                if (i < _filteredStartupApps.Count && ReferenceEquals(_filteredStartupApps[i], item))
+                    continue;
+
+                int currentIndex = _filteredStartupApps.IndexOf(item);
+                if (currentIndex >= 0)
+                    _filteredStartupApps.Move(currentIndex, i);
+                else
+                    _filteredStartupApps.Insert(i, item);
+            }
+
+            while (_filteredStartupApps.Count > filtered.Count)
+                _filteredStartupApps.RemoveAt(_filteredStartupApps.Count - 1);
+
             UpdateStartupCount(filtered.Count);
         }
 
@@ -245,37 +348,95 @@ namespace KitLugia.GUI.Pages
             }
         }
 
-        private async void BtnToggleStartup_Click(object sender, RoutedEventArgs e)
+        private List<StartupAppDetails> GetSelectedStartupApps()
+        {
+            var selectedApps = GridStartup.SelectedItems
+                .OfType<StartupAppDetails>()
+                .Distinct()
+                .ToList();
+            if (selectedApps.Count == 0 && GridStartup.SelectedItem is StartupAppDetails singleSelected)
+                selectedApps.Add(singleSelected);
+            return selectedApps;
+        }
+
+        private async void BtnEnableStartup_Click(object sender, RoutedEventArgs e) => await SetSelectedStartupEnabled(true);
+        private async void BtnDisableStartup_Click(object sender, RoutedEventArgs e) => await SetSelectedStartupEnabled(false);
+
+        private async Task SetSelectedStartupEnabled(bool enable)
         {
             if (_isServiceOperation) return;
+            var selectedApps = GetSelectedStartupApps();
+            if (selectedApps.Count == 0)
+            {
+                if (Application.Current.MainWindow is MainWindow emptyMw)
+                    emptyMw.ShowInfo("INICIALIZAÇÃO", "Selecione um ou mais itens. Segure Ctrl e clique nas linhas para selecionar vários.");
+                return;
+            }
+
             _isServiceOperation = true;
+            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask(
+                $"Alterando estado de {selectedApps.Count} itens de inicialização", "Services");
+            int succeeded = 0;
+            int alreadyInState = 0;
+            var failures = new List<string>();
+
             try
             {
-                if (GridStartup.SelectedItem is StartupAppDetails selectedApp)
+                // A ação é explícita: nunca inverte estados mistos nem pode executar a ação oposta.
+                // Serializar evita concorrência em operações de Registro e Agendador de Tarefas.
+                foreach (var app in selectedApps)
                 {
-                    bool willEnable = selectedApp.Status == StartupStatus.Disabled;
-                    string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"{(willEnable ? "Habilitando" : "Desabilitando")} {selectedApp.Name}", "Services");
-
-                    Logger.Log($"[STARTUP] Toggle '{selectedApp.Name}' -> {(willEnable ? "enable" : "disable")} (status={selectedApp.Status}, location={selectedApp.Location})");
-                    var result = await Task.Run(() => StartupManager.SetStartupItemState(selectedApp.Name, willEnable));
-                    Logger.Log($"[STARTUP] Toggle result: success={result.Success}, msg={result.Message}");
-
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.Success, result.Message);
-
-                    if (Application.Current.MainWindow is MainWindow mw)
+                    if ((app.Status != StartupStatus.Disabled) == enable)
                     {
+                        alreadyInState++;
+                        continue;
+                    }
+                    try
+                    {
+                        Logger.Log($"[STARTUP] Bulk {(enable ? "enable" : "disable")} '{app.Name}' (status={app.Status}, location={app.Location})");
+                        var result = await Task.Run(() => StartupManager.SetStartupItemState(app, enable));
+                        Logger.Log($"[STARTUP] Bulk state result '{app.Name}': success={result.Success}, msg={result.Message}");
+
                         if (result.Success)
                         {
-                            mw.ShowSuccess("STARTUP", $"{selectedApp.Name} foi {(willEnable ? "Habilitado" : "Desabilitado")}.");
-                            await LoadStartupApps();
+                            UpdateStartupItemAfterToggle(app, enable);
+                            succeeded++;
                         }
-                        else mw.ShowError("ERRO", result.Message);
+                        else failures.Add($"{app.Name}: {result.Message}");
                     }
+                    catch (Exception ex)
+                    {
+                        Logger.LogError("BtnToggleStartup_Click " + app.Name, ex.Message);
+                        failures.Add($"{app.Name}: {ex.Message}");
+                    }
+                }
+
+                GridStartup.Items.Refresh();
+                ApplyStartupFilter();
+
+                string summary = $"Ação: {(enable ? "habilitar" : "desabilitar")}. Alterados: {succeeded}. Já estavam nesse estado: {alreadyInState}. Selecionados: {selectedApps.Count}.";
+                if (failures.Count > 0)
+                    summary += "\n\nFalhas:\n" + string.Join("\n", failures.Take(8))
+                        + (failures.Count > 8 ? $"\n... e mais {failures.Count - 8}. Consulte os logs." : "");
+
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, failures.Count == 0, summary);
+
+                if (Application.Current.MainWindow is MainWindow mw)
+                {
+                    if (failures.Count == 0)
+                        mw.ShowSuccess(enable ? "ITENS HABILITADOS" : "ITENS DESABILITADOS", summary);
+                    else if (succeeded > 0)
+                        mw.ShowInfo("RESULTADO PARCIAL", summary);
+                    else
+                        mw.ShowError("FALHA NA INICIALIZAÇÃO", summary);
                 }
             }
             catch (Exception ex)
             {
-                Logger.LogError("BtnToggleStartup_Click", ex.Message);
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, ex.Message);
+                Logger.LogError("SetSelectedStartupEnabled", ex.Message);
+                if (Application.Current.MainWindow is MainWindow mw)
+                    mw.ShowError("ERRO", ex.Message);
             }
             finally
             {
@@ -283,28 +444,93 @@ namespace KitLugia.GUI.Pages
             }
         }
 
+        private static void UpdateStartupItemAfterToggle(StartupAppDetails app, bool willEnable)
+        {
+            app.Status = !willEnable
+                ? StartupStatus.Disabled
+                : app.Location.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase)
+                    ? (app.BootTrayRunAsAdmin ? StartupStatus.TurboBoot : StartupStatus.TurboBootNormal)
+                    : (app.RunsElevated ? StartupStatus.Elevated : StartupStatus.Enabled);
+            app.StateChangeDate = DateTime.Now;
+
+            if (app.Location.Contains("AutorunsDisabled", StringComparison.OrdinalIgnoreCase))
+            {
+                string disabledFolder = app.Location;
+                app.Location = System.IO.Directory.GetParent(disabledFolder)?.FullName ?? disabledFolder;
+                app.Name = app.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (!willEnable && (app.Location.StartsWith("HK", StringComparison.OrdinalIgnoreCase)
+                || app.Location.Contains("\\Startup", StringComparison.OrdinalIgnoreCase)
+                || app.Location.Contains("\\Start Menu", StringComparison.OrdinalIgnoreCase)
+                || app.Location.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!app.Name.EndsWith(" [Desabilitado]", StringComparison.OrdinalIgnoreCase))
+                    app.Name += " [Desabilitado]";
+                if (app.Location.Contains("\\Startup", StringComparison.OrdinalIgnoreCase))
+                    app.Location = System.IO.Path.Combine(app.Location, "AutorunsDisabled");
+            }
+            else if (willEnable)
+            {
+                app.Name = app.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
         private async void BtnRemoveStartup_Click(object sender, RoutedEventArgs e)
         {
             if (_isServiceOperation) return;
+            var selectedApps = GridStartup.SelectedItems.OfType<StartupAppDetails>().Distinct().ToList();
+            if (selectedApps.Count == 0 && GridStartup.SelectedItem is StartupAppDetails fallbackApp)
+                selectedApps.Add(fallbackApp);
+            if (selectedApps.Count == 0) return;
+
             _isServiceOperation = true;
             try
             {
-                if (GridStartup.SelectedItem is StartupAppDetails selectedApp)
+                if (Application.Current.MainWindow is MainWindow mw)
                 {
-                    if (Application.Current.MainWindow is MainWindow mw)
+                    bool multiple = selectedApps.Count > 1;
+                    string names = string.Join("\n", selectedApps.Select(a => "• " + a.Name).Take(12));
+                    if (selectedApps.Count > 12) names += $"\n... e mais {selectedApps.Count - 12} item(ns).";
+                    string warning = multiple
+                        ? "\n\nA remoção será tentada individualmente. Para itens do KitLugia Boot Tray, serão removidas as configurações e tarefas auxiliares do Tray, sem restaurar a inicialização padrão do Windows."
+                        : "";
+                    if (!await mw.ShowConfirmationDialog(
+                        $"Excluir permanentemente {(multiple ? selectedApps.Count + " itens" : "'" + selectedApps[0].Name + "'")}?\n\n{names}{warning}")) return;
+
+                    string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask(
+                        $"Removendo {selectedApps.Count} item(ns) da inicialização", "Services");
+                    int removed = 0;
+                    var failures = new List<string>();
+
+                    foreach (var app in selectedApps)
                     {
-                        if (!await mw.ShowConfirmationDialog($"Excluir '{selectedApp.Name}' permanentemente?")) return;
-                        string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Removendo {selectedApp.Name}", "Services");
-
-                        Logger.Log($"[STARTUP] Remove '{selectedApp.Name}' (location={selectedApp.Location}, command={selectedApp.FullCommand})");
-                        var result = await Task.Run(() => StartupManager.RemoveStartupItem(selectedApp.Name));
-                        Logger.Log($"[STARTUP] Remove result: success={result.Success}, msg={result.Message}");
-
-                        Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.Success, result.Message);
-
-                        if (result.Success) { mw.ShowSuccess("REMOVIDO", result.Message); await LoadStartupApps(); }
-                        else mw.ShowError("ERRO", result.Message);
+                        try
+                        {
+                            Logger.Log($"[STARTUP] Remove '{app.Name}' (location={app.Location}, command={app.FullCommand})");
+                            var result = await Task.Run(() => IsBootTrayItem(app)
+                                ? StartupManager.RemoveFromKitLugia(app.Name)
+                                : StartupManager.RemoveStartupItem(app));
+                            Logger.Log($"[STARTUP] Remove result '{app.Name}': success={result.Success}, msg={result.Message}");
+                            if (result.Success) removed++;
+                            else failures.Add($"{app.Name}: {result.Message}");
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogError("BtnRemoveStartup_Click " + app.Name, ex.Message);
+                            failures.Add($"{app.Name}: {ex.Message}");
+                        }
                     }
+
+                    string summary = $"Removidos: {removed}/{selectedApps.Count}.";
+                    if (failures.Count > 0)
+                        summary += "\n\nNão removidos:\n" + string.Join("\n", failures.Take(8))
+                            + (failures.Count > 8 ? $"\n... e mais {failures.Count - 8}. Consulte os logs." : "");
+                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, failures.Count == 0, summary);
+
+                    if (removed > 0) await LoadStartupApps();
+                    if (failures.Count == 0) mw.ShowSuccess("REMOVIDOS", summary);
+                    else if (removed > 0) mw.ShowInfo("RESULTADO PARCIAL", summary);
+                    else mw.ShowError("NÃO REMOVIDOS", summary);
                 }
             }
             catch (Exception ex)
@@ -338,10 +564,13 @@ namespace KitLugia.GUI.Pages
                 var row = ItemsControl.ContainerFromElement(GridStartup, dep) as DataGridRow;
                 if (row == null || row.Item is not StartupAppDetails) return;
 
+                // Se clicar com o botão direito em uma linha que já faz parte
+                // da seleção múltipla, preserva todas as linhas selecionadas.
+                // Se clicar fora da seleção, passa a selecionar somente aquela linha.
                 if (!row.IsSelected)
                 {
+                    GridStartup.SelectedItems.Clear();
                     row.IsSelected = true;
-                    GridStartup.SelectedItem = row.Item;
                 }
                 row.Focus();
             }
@@ -746,31 +975,248 @@ namespace KitLugia.GUI.Pages
 
         private void GridStartup_ContextMenuOpened(object sender, RoutedEventArgs e)
         {
-            if (GridStartup.SelectedItem is StartupAppDetails selectedApp)
-            {
-                bool inKitLugia = selectedApp.IsInBootTray || selectedApp.Location.Contains("KitLugia");
-                MenuRestoreNormal.Visibility = inKitLugia ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+            var selectedApps = GetSelectedStartupApps();
 
-                if (selectedApp.IsInBootTray)
+            bool multiple = selectedApps.Count > 1;
+            bool anyBootTray = selectedApps.Any(IsBootTrayItem);
+            var bulkVisibility = multiple ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+            MenuEnableSelected.Visibility = bulkVisibility;
+            MenuDisableSelected.Visibility = bulkVisibility;
+            MenuEnableSelected.Header = $"✔ Habilitar selecionados ({selectedApps.Count})";
+            MenuDisableSelected.Header = $"⛔ Desabilitar selecionados ({selectedApps.Count})";
+            MenuBulkActionsSeparator.Visibility = multiple ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+            MenuBulkMoveAdmin.Visibility = bulkVisibility;
+            MenuBulkMoveNormal.Visibility = MenuBulkMoveAdmin.Visibility;
+            MenuBulkMoveAdmin.Header = $"🚀 Mover para KitLugia Boot Tray (Admin) — {selectedApps.Count}";
+            MenuBulkMoveNormal.Header = $"🚀 Mover para KitLugia Boot Tray (Normal - Sem Admin) — {selectedApps.Count}";
+            MenuBulkRestoreNormal.Visibility = bulkVisibility;
+            MenuBulkRestoreNormal.Header = $"⏪ Restaurar para Inicialização Padrão — {selectedApps.Count}";
+            MenuBulkConversionSeparator.Visibility = bulkVisibility;
+            MenuBulkConvertAdmin.Visibility = bulkVisibility;
+            MenuBulkConvertAdminDelayed.Visibility = MenuBulkConvertAdmin.Visibility;
+            MenuBulkConvertAdmin.Header = $"🛡️ Converter para Admin Elevado — {selectedApps.Count}";
+            MenuBulkConvertAdminDelayed.Header = $"⏳ Converter para Admin Elevado (Atraso 2min) — {selectedApps.Count}";
+            MenuBulkActionsRunSeparator.Visibility = bulkVisibility;
+            MenuBulkRunNow.Visibility = bulkVisibility;
+            MenuBulkRunNow.Header = $"▶ Executar Agora (Testar) — {selectedApps.Count}";
+            MenuRemoveSelected.Visibility = bulkVisibility;
+            MenuRemoveBootTraySelected.Visibility = multiple && anyBootTray
+                ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+            MenuSingleOptionsSeparator.Visibility = multiple ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
+
+            var singleVisibility = multiple || selectedApps.Count == 0
+                ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
+            MenuMoveToTurboBoot_Admin.Visibility = singleVisibility;
+            MenuMoveToTurboBoot_Normal.Visibility = singleVisibility;
+            MenuRemoveFromTurboBoot.Visibility = System.Windows.Visibility.Collapsed;
+            MenuRestoreNormal.Visibility = System.Windows.Visibility.Collapsed;
+            MenuConversionSeparator.Visibility = singleVisibility;
+            MenuConvertToAdmin.Visibility = singleVisibility;
+            MenuConvertToAdminDelayed.Visibility = singleVisibility;
+            MenuActionsSeparator.Visibility = singleVisibility;
+            MenuRunNow.Visibility = singleVisibility;
+            MenuOpenLocation.Visibility = singleVisibility;
+            MenuEditArgs.Visibility = singleVisibility;
+            MenuRemoveSeparator.Visibility = singleVisibility;
+            MenuRemoveSingle.Visibility = singleVisibility;
+
+            if (!multiple && selectedApps.Count == 1)
+            {
+                var selectedApp = selectedApps[0];
+                bool inKitLugia = IsBootTrayItem(selectedApp) || selectedApp.Location.Contains("KitLugia", StringComparison.OrdinalIgnoreCase);
+                MenuRestoreNormal.Visibility = inKitLugia ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+                MenuConversionSeparator.Visibility = inKitLugia ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
+
+                if (IsBootTrayItem(selectedApp))
                 {
                     MenuMoveToTurboBoot_Admin.Visibility = System.Windows.Visibility.Collapsed;
                     MenuMoveToTurboBoot_Normal.Visibility = System.Windows.Visibility.Collapsed;
                     MenuRemoveFromTurboBoot.Visibility = System.Windows.Visibility.Visible;
-                }
-                else
-                {
-                    MenuMoveToTurboBoot_Admin.Visibility = System.Windows.Visibility.Visible;
-                    MenuMoveToTurboBoot_Normal.Visibility = System.Windows.Visibility.Visible;
-                    MenuRemoveFromTurboBoot.Visibility = System.Windows.Visibility.Collapsed;
+                    MenuConversionSeparator.Visibility = System.Windows.Visibility.Collapsed;
+                    MenuConvertToAdmin.Visibility = System.Windows.Visibility.Collapsed;
+                    MenuConvertToAdminDelayed.Visibility = System.Windows.Visibility.Collapsed;
                 }
             }
 
             // "Abrir Local do Arquivo" só fica disponível quando há um caminho extraível
             if (MenuOpenLocation != null)
             {
-                var app = GridStartup.SelectedItem as StartupAppDetails;
+                var app = selectedApps.Count == 1 ? selectedApps[0] : null;
                 MenuOpenLocation.IsEnabled = app != null && !string.IsNullOrWhiteSpace(app.ExePath);
             }
+        }
+
+        private static bool IsBootTrayItem(StartupAppDetails app) => app.IsInBootTray
+            || (app.Location?.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase) ?? false);
+
+        private async Task RunBulkStartupAction(string title, string confirmation, Func<StartupAppDetails, bool> canProcess,
+            Func<StartupAppDetails, Task<(bool Success, string Message)>> action)
+        {
+            if (_isServiceOperation) return;
+            var selected = GetSelectedStartupApps();
+            var eligible = selected.Where(canProcess).ToList();
+            if (eligible.Count == 0)
+            {
+                (Application.Current.MainWindow as MainWindow)?.ShowInfo(title, "Nenhum item selecionado é compatível com esta operação.");
+                return;
+            }
+
+            if (Application.Current.MainWindow is not MainWindow mw) return;
+            int skipped = selected.Count - eligible.Count;
+            string names = string.Join("\n", eligible.Take(10).Select(a => "• " + a.Name));
+            if (eligible.Count > 10) names += $"\n... e mais {eligible.Count - 10} item(ns).";
+            string skipText = skipped > 0 ? $"\n\n{skipped} item(ns) incompatível(is) serão ignorados." : "";
+            if (!await mw.ShowConfirmationDialog($"{confirmation}\n\n{names}{skipText}")) return;
+
+            _isServiceOperation = true;
+            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"{title}: {eligible.Count} item(ns)", "Services");
+            int successCount = 0;
+            var failures = new List<string>();
+            try
+            {
+                foreach (var app in eligible)
+                {
+                    try
+                    {
+                        var result = await action(app);
+                        Logger.Log($"[STARTUP] Bulk '{title}' '{app.Name}': success={result.Success}; {result.Message}");
+                        if (result.Success) successCount++;
+                        else failures.Add($"{app.Name}: {result.Message}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogError("RunBulkStartupAction " + title + " / " + app.Name, ex.Message);
+                        failures.Add($"{app.Name}: {ex.Message}");
+                    }
+                }
+
+                string summary = $"Concluídos: {successCount}/{eligible.Count}. Ignorados por incompatibilidade: {skipped}.";
+                if (failures.Count > 0)
+                    summary += "\n\nFalhas:\n" + string.Join("\n", failures.Take(8))
+                        + (failures.Count > 8 ? $"\n... e mais {failures.Count - 8}. Consulte os logs." : "");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, failures.Count == 0, summary);
+                if (successCount > 0) await LoadStartupApps();
+                if (failures.Count == 0) mw.ShowSuccess(title, summary);
+                else if (successCount > 0) mw.ShowInfo("RESULTADO PARCIAL", summary);
+                else mw.ShowError(title, summary);
+            }
+            catch (Exception ex)
+            {
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, ex.Message);
+                Logger.LogError("RunBulkStartupAction " + title, ex.Message);
+                mw.ShowError(title, ex.Message);
+            }
+            finally { _isServiceOperation = false; }
+        }
+
+        private async void MenuBulkMoveAdmin_Click(object sender, RoutedEventArgs e) => await BulkMoveToBootTray(true);
+        private async void MenuBulkMoveNormal_Click(object sender, RoutedEventArgs e) => await BulkMoveToBootTray(false);
+
+        private Task BulkMoveToBootTray(bool runAsAdmin) => RunBulkStartupAction(
+            "Mover para KitLugia Boot Tray",
+            $"Aplicar o modo {(runAsAdmin ? "Admin" : "Normal - Sem Admin")} do KitLugia Boot Tray a TODOS os itens selecionados?",
+            a => true,
+            a => Task.Run(() => StartupManager.DelegateToKitLugia(a, runAsAdmin)));
+
+        private async void MenuBulkConvertAdmin_Click(object sender, RoutedEventArgs e) => await BulkConvertToAdmin(false);
+        private async void MenuBulkConvertAdminDelayed_Click(object sender, RoutedEventArgs e) => await BulkConvertToAdmin(true);
+
+        private Task BulkConvertToAdmin(bool delayed) => RunBulkStartupAction(
+            delayed ? "Converter para Admin com atraso" : "Converter para Admin Elevado",
+            delayed ? "Aplicar Admin Elevado com atraso de 2 minutos a TODOS os itens selecionados?" : "Aplicar Admin Elevado a TODOS os itens selecionados?",
+            a => true,
+            a => Task.Run(() => ConvertStartupItemToAdmin(a, delayed)));
+
+        private static (bool Success, string Message) ConvertStartupItemToAdmin(StartupAppDetails app, bool delayed)
+        {
+            if (app.Status == StartupStatus.Elevated && !delayed)
+                return (true, "Já estava configurado como Admin Elevado.");
+
+            if (app.Status == StartupStatus.Disabled)
+            {
+                var enable = StartupManager.SetStartupItemState(app, true, true);
+                if (!enable.Success) return (false, "Não foi possível reativar antes da conversão: " + enable.Message);
+            }
+
+            if (IsBootTrayItem(app))
+            {
+                var restore = StartupManager.RestoreToNormal(app);
+                if (!restore.Success) return (false, "Não foi possível retirar do Boot Tray antes da conversão: " + restore.Message);
+            }
+
+            var current = StartupManager.GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase)
+                    .Equals(app.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.FullCommand, app.FullCommand, StringComparison.OrdinalIgnoreCase));
+            current ??= StartupManager.GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase)
+                    .Equals(app.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase));
+            if (current == null) return (false, "O item foi alterado, mas não foi localizado novamente.");
+
+            StartupManager.ExtractCommandParts(current.FullCommand, out string? path, out string? args);
+            if (string.IsNullOrWhiteSpace(path)) return (false, "Caminho inválido.");
+            string targetTaskName = "KitLUGIA_Elevated_" + current.Name;
+            string? previousTaskXml = StartupManager.GetKitLugiaStartupTaskXml(targetTaskName);
+            bool targetTaskExisted = StartupManager.KitLugiaStartupTaskExists(targetTaskName);
+            var result = delayed
+                ? StartupManager.CreateElevatedDelayedStartupTask(current, path, args)
+                : StartupManager.CreateElevatedStartupTask(current, path, args);
+            if (!result.Success) return result;
+
+            // Se a origem já era exatamente esta tarefa, CreateTaskInternal apenas atualizou
+            // seu atraso/definição. Removê-la aqui apagaria a própria tarefa recém-configurada.
+            if (string.Equals(current.StartupTaskPath, "\\" + targetTaskName, StringComparison.OrdinalIgnoreCase))
+                return result;
+
+            // O core não apaga mais entradas Run por nome. Remover somente a origem desta
+            // linha após validar a tarefa nova; se falhar, desfazer a tarefa recém-criada.
+            var remove = StartupManager.RemoveStartupItem(current);
+            if (!remove.Success)
+            {
+                (bool Success, string Message) rollback;
+                if (!string.IsNullOrWhiteSpace(previousTaskXml))
+                    rollback = StartupManager.RestoreKitLugiaStartupTaskXml(targetTaskName, previousTaskXml);
+                else if (!targetTaskExisted)
+                    rollback = StartupManager.RemoveKitLugiaStartupTask(targetTaskName);
+                else
+                    rollback = (false, "A tarefa anterior existia, mas sua definição XML não pôde ser lida para rollback.");
+                return (false, "Tarefa nova criada, mas a origem não foi removida: " + remove.Message
+                    + (rollback.Success ? " A tarefa nova foi revertida." : " ATENÇÃO: não foi possível reverter a tarefa nova: " + rollback.Message));
+            }
+            return result;
+        }
+
+        private async void MenuBulkRestoreNormal_Click(object sender, RoutedEventArgs e)
+        {
+            await RunBulkStartupAction("Restaurar inicialização padrão",
+                "Aplicar a inicialização padrão do Windows a TODOS os itens selecionados? Itens que já estiverem no modo padrão serão mantidos.",
+                a => true,
+                a => Task.Run(() => StartupManager.RestoreToNormal(a)));
+        }
+
+        private async void MenuBulkRunNow_Click(object sender, RoutedEventArgs e)
+        {
+            await RunBulkStartupAction("Executar itens selecionados",
+                "Executar agora TODOS os itens selecionados, inclusive os que estão desabilitados?",
+                a => true,
+                a => Task.Run(() =>
+                {
+                    if (IsBootTrayItem(a) && !a.BootTrayRunAsAdmin && a.Status != StartupStatus.Disabled)
+                    {
+                        bool requested = StartupManager.RunNonAdminTask(a.Name);
+                        return requested
+                            ? (true, "Solicitado ao Agendador como usuário normal.")
+                            : (false, "O Agendador não aceitou a solicitação. Consulte os logs.");
+                    }
+                    StartupManager.ExtractCommandParts(a.FullCommand, out string? path, out string? args);
+                    if (string.IsNullOrWhiteSpace(path)) return (false, "Caminho inválido.");
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = path, Arguments = args ?? "", UseShellExecute = true,
+                        WorkingDirectory = System.IO.Path.GetDirectoryName(path) ?? ""
+                    });
+                    return (true, "Processo iniciado.");
+                }));
         }
 
         private async Task MoveToBootTray(bool runAsAdmin)
@@ -811,15 +1257,54 @@ namespace KitLugia.GUI.Pages
         private async void MenuRemoveFromTurboBoot_Click(object sender, RoutedEventArgs e)
         {
             if (_isServiceOperation) return;
+            var selectedApps = GetSelectedStartupApps();
+            if (selectedApps.Count == 0) return;
+
             _isServiceOperation = true;
             try
             {
-                if (GridStartup.SelectedItem is StartupAppDetails selectedApp && Application.Current.MainWindow is MainWindow mw)
+                if (Application.Current.MainWindow is MainWindow mw)
                 {
-                    if (!await mw.ShowConfirmationDialog($"Remover '{selectedApp.Name}' do KitLugia Boot Tray?")) return;
-                    var result = await Task.Run(() => StartupManager.RemoveFromKitLugia(selectedApp.Name));
-                    if (result.Success) { mw.ShowSuccess("BOOT TRAY", result.Message); await LoadStartupApps(); }
-                    else mw.ShowError("ERRO", result.Message);
+                    bool multiple = selectedApps.Count > 1;
+                    string names = string.Join("\n", selectedApps.Select(a => "• " + a.Name).Take(12));
+                    if (selectedApps.Count > 12) names += $"\n... e mais {selectedApps.Count - 12} item(ns).";
+                    if (!await mw.ShowConfirmationDialog(
+                        $"Remover {(multiple ? selectedApps.Count + " itens" : "'" + selectedApps[0].Name + "'")} do KitLugia Boot Tray?\n\n{names}\n\nIsso exclui as configurações e os backups desses aplicativos. Não restaura a inicialização padrão do Windows. Para voltar ao modo padrão, use 'Restaurar para Inicialização Padrão'.")) return;
+
+                    string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask(
+                        $"Removendo {selectedApps.Count} item(ns) do Boot Tray", "Services");
+                    int removed = 0;
+                    int alreadyOutside = 0;
+                    var failures = new List<string>();
+                    foreach (var app in selectedApps)
+                    {
+                        try
+                        {
+                            bool wasInBootTray = IsBootTrayItem(app);
+                            var result = wasInBootTray
+                                ? await Task.Run(() => StartupManager.RemoveFromKitLugia(app.Name))
+                                : (Success: true, Message: "Já estava fora do KitLugia Boot Tray; nenhuma alteração necessária.");
+                            Logger.Log($"[STARTUP] Remove Boot Tray '{app.Name}': success={result.Success}, msg={result.Message}");
+                            if (result.Success && wasInBootTray) removed++;
+                            else if (result.Success) alreadyOutside++;
+                            else failures.Add($"{app.Name}: {result.Message}");
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogError("MenuRemoveFromTurboBoot_Click " + app.Name, ex.Message);
+                            failures.Add($"{app.Name}: {ex.Message}");
+                        }
+                    }
+
+                    string summary = $"Removidos do Boot Tray: {removed}. Já estavam fora dele: {alreadyOutside}. Total selecionado: {selectedApps.Count}.";
+                    if (failures.Count > 0)
+                        summary += "\n\nFalhas:\n" + string.Join("\n", failures.Take(8))
+                            + (failures.Count > 8 ? $"\n... e mais {failures.Count - 8}. Consulte os logs." : "");
+                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, failures.Count == 0, summary);
+                    if (removed > 0) await LoadStartupApps();
+                    if (failures.Count == 0) mw.ShowSuccess("BOOT TRAY", summary);
+                    else if (removed > 0) mw.ShowInfo("RESULTADO PARCIAL", summary);
+                    else mw.ShowError("BOOT TRAY", summary);
                 }
             }
             catch (Exception ex)
@@ -840,24 +1325,14 @@ namespace KitLugia.GUI.Pages
             {
                 if (GridStartup.SelectedItem is StartupAppDetails selectedApp && Application.Current.MainWindow is MainWindow mw)
                 {
-                    if (selectedApp.Status.ToString() == "Elevated")
+                    var result = await Task.Run(() => ConvertStartupItemToAdmin(selectedApp, delayed: false));
+
+                    if (result.Success)
                     {
-                        mw.ShowInfo("JÁ ELEVADO", "Este aplicativo já está rodando como Administrador.");
-                        return;
+                        if (selectedApp.Status == StartupStatus.Elevated) mw.ShowInfo("JÁ ELEVADO", result.Message);
+                        else mw.ShowSuccess("ELEVADO COM SUCESSO", result.Message);
+                        await LoadStartupApps();
                     }
-                    
-                    StartupManager.ExtractCommandParts(selectedApp.FullCommand, out string? path, out string? args);
-                    if (string.IsNullOrEmpty(path)) { mw.ShowError("ERRO", "Caminho inválido ou não pode ser convertido."); return; }
-
-                    var result = await Task.Run(() =>
-                    {
-                        var taskResult = StartupManager.CreateElevatedStartupTask(selectedApp.Name, path, args);
-                        if (taskResult.Success)
-                            StartupManager.RemoveStartupItem(selectedApp.Name);
-                        return taskResult;
-                    });
-
-                    if (result.Success) { mw.ShowSuccess("ELEVADO COM SUCESSO", result.Message); await LoadStartupApps(); }
                     else mw.ShowError("ERRO", result.Message);
                 }
             }
@@ -879,16 +1354,7 @@ namespace KitLugia.GUI.Pages
             {
                 if (GridStartup.SelectedItem is StartupAppDetails selectedApp && Application.Current.MainWindow is MainWindow mw)
                 {
-                    StartupManager.ExtractCommandParts(selectedApp.FullCommand, out string? path, out string? args);
-                    if (string.IsNullOrEmpty(path)) { mw.ShowError("ERRO", "Caminho inválido ou não pode ser convertido."); return; }
-
-                    var result = await Task.Run(() =>
-                    {
-                        var taskResult = StartupManager.CreateElevatedDelayedStartupTask(selectedApp.Name, path, args);
-                        if (taskResult.Success)
-                            StartupManager.RemoveStartupItem(selectedApp.Name);
-                        return taskResult;
-                    });
+                    var result = await Task.Run(() => ConvertStartupItemToAdmin(selectedApp, delayed: true));
 
                     if (result.Success) { mw.ShowSuccess("ELEVADO (ATRASO) COM SUCESSO", result.Message); await LoadStartupApps(); }
                     else mw.ShowError("ERRO", result.Message);
@@ -920,7 +1386,7 @@ namespace KitLugia.GUI.Pages
 
                     if (!await mw.ShowConfirmationDialog($"Restaurar '{selectedApp.Name}' para a inicialização padrão do Windows?")) return;
 
-                    var result = await Task.Run(() => StartupManager.RestoreToNormal(selectedApp.Name));
+                    var result = await Task.Run(() => StartupManager.RestoreToNormal(selectedApp));
                     if (result.Success)
                     {
                         mw.ShowSuccess("SUCESSO", result.Message);
@@ -1065,9 +1531,10 @@ namespace KitLugia.GUI.Pages
                     {
                         try
                         {
-                            StartupManager.RunNonAdminTask(app.Name);
-                            success = true;
-                            message = $"{app.Name} iniciado como NORMAL com sucesso.";
+                            success = StartupManager.RunNonAdminTask(app.Name);
+                            message = success
+                                ? $"Solicitação para iniciar {app.Name} como NORMAL enviada ao Agendador."
+                                : $"Não foi possível solicitar a inicialização de {app.Name}. Consulte os logs.";
                         }
                         catch (Exception ex)
                         {

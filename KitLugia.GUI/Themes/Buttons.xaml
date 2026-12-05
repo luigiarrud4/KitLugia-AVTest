@@ -352,6 +352,20 @@
         </Setter>
     </Style>
 
+    <!-- Botao compacto padronizado para links do GitHub; reutilizavel em qualquer pagina.
+         Mantem o Octocat vetorial e a identidade visual escura do GitHub. -->
+    <Style x:Key="GitHubIconButtonStyle" TargetType="{x:Type Button}"
+           BasedOn="{StaticResource IconTextButtonStyle}">
+        <Setter Property="Tag" Value="{DynamicResource IconGitHub}"/>
+        <Setter Property="Content" Value="GitHub"/>
+        <Setter Property="Height" Value="30"/>
+        <Setter Property="Padding" Value="9,0"/>
+        <Setter Property="Foreground" Value="#D6D6D6"/>
+        <Setter Property="Background" Value="#24292E"/>
+        <Setter Property="BorderBrush" Value="#444B53"/>
+        <Setter Property="ToolTip" Value="Abrir no GitHub"/>
+    </Style>
+
     <Style x:Key="SettingsCardStyle" TargetType="{x:Type Button}">
         <Setter Property="Background" Value="{DynamicResource CardBackground}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>

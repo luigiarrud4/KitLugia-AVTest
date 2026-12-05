@@ -12942,3 +12942,65 @@ reproduzir, ressalvas). Build GUI+Core 0/0; AnimCheck 44/0; style SAIDA 0; autoc
 35/0; RecycleBinAudit 18/0. Exe bin/Release ficou locked pela instancia elevada de
 medicao (PID 39744, nao matavel de shell nao-elevado) - source esta 140; fechar o kit
 e rebuildar para o bin voltar a 140 (compile verificado com -o temp, 0/0).
+
+### Sessão 04/12/2026 — RAM Limiter: seleção individual por PID inspirada no Firemin
+
+Pedido: diferenciar os subprocessos do navegador pela memória de cada processo, para
+limpar com mais precisão em vez de esvaziar todas as instâncias quando só uma concentra
+o consumo.
+
+- `TrayIconService.GetProcessTrimCandidates`: seleciona cada PID pelo próprio Working
+  Set, prioriza instâncias acima do mínimo configurado/seguro e mantém os PIDs menores
+  como fallback. O mínimo não bloqueia o alvo agregado: navegadores podem distribuir
+  500 MB por muitos renderers abaixo de 80/200 MB.
+- Modo Direto: quando o total agregado excede o alvo, chama `EmptyWorkingSet` nos
+  maiores candidatos primeiro, mede novamente o total após cada trim e para quando
+  retorna ao alvo. Cooldown também é aplicado quando houve candidatos mas o Windows
+  recusou a operação/não houve redução mensurável.
+- Cérebro: o caminho de trim em idle + RAM livre usa a mesma ordem de preferência e
+  fallback, sem deixar o grupo acima do alvo por falta de um PID individual grande.
+- Adaptativo: só considera prioridade reversível para instâncias cujo Working Set
+  individual supera o limiar, preservando pressão real, foreground, page faults e
+  coordenação com GameBoost/ProBalance.
+- O limiar é apenas de elegibilidade; `EmptyWorkingSet` não garante manter esse mínimo
+  depois da chamada. O alvo configurado continua sendo agregado e não há classificação
+  semântica de renderer/GPU/utility: a diferenciação é por PID e uso medido.
+- Harness `RamLimiterBench` permanece estático: nunca instancia `TrayIconService` nem
+  executa trim/prioridade em processos reais.
+
+### Correção 04/12/2026 — fallback para subprocessos abaixo do mínimo
+
+Teste do usuário com Opera em alvo agregado de 200 MB e consumo total de ~500 MB
+revelou que a primeira seleção podia deixar o motor Direto sem candidatos quando
+cada renderer/GPU/auxiliar ficava abaixo do mínimo individual. Corrigido: o seletor
+agora ordena primeiro os PIDs acima do mínimo e depois os demais PIDs com WS > 0,
+sempre interrompendo assim que o total agregado retorna ao alvo. O mínimo é preferência
+de ordem, não veto. Isso também corrige o caminho de trim do Cérebro que compartilha
+o seletor. Ainda não houve teste de trim em navegador real.
+
+### Decisão 04/12/2026 — Modo Direto volta ao comportamento original
+
+Após teste prático com Opera, o usuário considerou o Modo Direto baseado na seleção
+individual pouco confiável e decidiu manter o comportamento original do KitLugia,
+sem seguir a abordagem Firemin. O bloco Direto foi restaurado ao fluxo histórico:
+quando o total agregado excede o alvo e o cooldown permite, percorre todas as
+instâncias do executável e chama `EmptyWorkingSet` em cada PID acessível; mantém
+VERY_LOW, proteção de foreground e cooldown mínimo de 2 s. A seleção individual
+continua disponível somente nos caminhos que já a utilizavam fora do Modo Direto
+(ex.: limpeza do Cérebro). O harness agora verifica explicitamente esse contrato.
+
+Validação desta sessão: build GUI concluído com 0 avisos/0 erros; `RamLimiterBench`
+16/16 verificações estáticas aprovadas; `git diff --check` sem erros (apenas avisos
+de conversão LF→CRLF em arquivos que já estavam modificados). Não houve trim em
+processos reais durante os testes; falta validar o comportamento com navegador em
+execução controlada/VM.
+### Regra vigente 04/12/2026 — RAM Limiter: preservar o Modo Direto original
+
+O contrato atual dos três modos está documentado em `docs/RAM_LIMITER_MODOS_E_COMPORTAMENTO_2026-12-04.md`.
+
+- **Direto:** manter o algoritmo original do KitLugia. Quando o Working Set agregado excede o alvo e as proteções permitem, percorre todas as instâncias do executável e chama `EmptyWorkingSet` em cada PID acessível. Não aplicar seleção individual por PID, piso, ordenação por maior consumo ou parada após medir cada trim.
+- **Cérebro:** mantém o governador e pode usar seleção individual nos caminhos de limpeza em idle + RAM livre.
+- **Adaptativo (azul):** mantém o controlador próprio, conservador e reversível; não deve ser fundido ao Direto ou ao Cérebro.
+- Não reintroduzir a estratégia intermediária inspirada no Firemin no Direto sem nova decisão explícita do usuário. A documentação anterior dessa experiência foi marcada como histórica.
+- O alvo é Working Set agregado, não teto rígido de Private Bytes/commit. `EmptyWorkingSet` não corrige vazamentos nem impede que páginas retornem ao Working Set.
+- `tests/RamLimiterBench` deve permanecer estático e nunca executar trim/prioridade/purge em processos reais.

@@ -73,7 +73,7 @@ namespace KitLugia.GUI.Services
             ["L2Cache"] = new() { IsApplied = SystemTweaks.IsSecondLevelDataCacheSet, Apply = SystemTweaks.ApplyAutoCacheTweak, Description = "L2/L3 Cache" },
             ["RmCacheLoc"] = new() { IsApplied = SystemTweaks.IsRmCacheLocSet, Apply = () => SystemTweaks.ToggleRmCacheLocTweak(), Description = "RmCacheLoc (NVIDIA)" },
             ["Nagle"] = new() { IsApplied = SystemTweaks.IsNagleAlgorithmDisabled, Apply = () => SystemTweaks.DisableNagleAlgorithm(), Description = "Nagle Algorithm" },
-            ["CoreParking"] = new() { IsApplied = SystemTweaks.IsCoreParkingDisabled, Apply = () => SystemTweaks.DisableCoreParking(), Description = "Core Parking" },
+            ["CoreParking"] = new() { IsApplied = SystemTweaks.IsCoreParkingDisabled, Apply = () => SystemTweaks.DisableCoreParking(), Description = "Core Parking mínimo AC (100%)" },
 
             // === GPU ===
             ["FrameQueue"] = new() { IsApplied = SystemTweaks.IsFrameQueueModeSet, Apply = SystemTweaks.ApplyLowLatencyFrameQueue, Description = "Frame Queue (Low Latency)" },

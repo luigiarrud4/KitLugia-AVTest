@@ -98,20 +98,20 @@ destino.
 |---|---|---|---|---|
 | 1 | Lixeira vs. permanente por config | ✅ `sub_14003BA80`, flags 1044/1108 | `RecycleBinOp.cs:82-140`; `DeepUninstallSettings.cs:68`; consumo `DeepUninstaller.cs:3249-3286` | **DIVERGENTE (bug §3)** |
 | 2 | Marcadores ADCU/ADAU por app | 🟡 strings, 0 xref de código | `CaptureDataFoldersForApp` `DeepUninstaller.cs:1197-1246` (reenumera por nome, no scan, não persiste) | DIVERGENTE (deliberado) |
-| 3 | Snapshot pré/pós (baseline) | ✅ (via marcadores + scan pós) | captura `:174-187` / `SnapshotKeyFileLocations` `:370-398`; diff `:330-347` | IMPLEMENTADO (ressalva §5) |
-| 4 | Scan de registro com chaves filhas + `Classes\*` | 🟡 `sub_14018D6C0` (~9 KB, não descompilado) | `:2096-2142`, `ScanComHives` `:4612`, `ScanComByFilePath` | PARCIAL (faltam `Mime`, `ActivatableClasses`) |
+| 3 | Snapshot pré/pós (baseline) | 🟡 marcadores `ADCU`/`ADAU` sem xrefs; mecanismo de captura prévia não confirmado | captura `:174-187` / `SnapshotKeyFileLocations` `:370-398`; diff `:330-347` | IMPLEMENTADO no KitLugia; paridade Revo não demonstrada |
+| 4 | Scan de registro com chaves filhas + `Classes\*` | ✅ `sub_14018DA70` + worker `sub_140182B20` (descompilado; enumera subchaves/valores e strings) | `:2096-2142`, `ScanComHives` `:4612`, `ScanComByFilePath` | PARCIAL; Revo confirma MIME e vários roots COM; `ActivatableClasses` aparece na lista de exclusão, mas sua passagem dedicada ainda não foi confirmada |
 | 5 | Take-ownership de chaves protegidas | ✅ `sub_140161700` / `sub_140162F70` (ACL + retry + owner + DACL) | `RegistryOwnership.cs:57-102` existe, usado só em `Guardian.cs:1554` e `PathRepair.cs:830` | **AUSENTE no caminho de desinstalação** |
 | 6 | Log estruturado `arquivo:linha` | ✅ `sub_140026440` | `Logger.cs:145-168` só anexa origem quando a msg contém "Exception suppressed" | PARCIAL |
-| 7 | Exclusões/allowlist por app | 🟡 `Uninstaller\RegExclude` (0 xrefs) | `Exclude` global `:1268-1325`; sem allowlist por app; não aplicada na deleção | PARCIAL |
+| 7 | Exclusões/allowlist por app | 🟡 writer `Uninstaller\RegExclude`: path como nome de valor, DWORD 4; reader do scanner ainda não encontrado | `Exclude` global `:1268-1325`; sem allowlist por app; não aplicada na deleção | PARCIAL |
 | 8 | Blocklist de caminhos críticos | ✅ 8 caminhos exatos | `ProhibitedLocations` `:733-831` (~50), `IsDirectlyInsideCriticalRoot` `:943`, `IsKitLugiaSelfPath` `:971` | IMPLEMENTADO (**melhor que o Revo**) |
 | 9 | CLI headless para o scan | ✅ `/leftovers` + `KeepFiles` (`sub_140178EB0`) | — (`App.xaml.cs:115-173` só `--tray/--update/--store/--unlock`) | AUSENTE |
-| 10 | Histórico persistente | 🟡 SQLite embutido | `UninstallHistory.cs` + `UninstallHistoryWindow` (JSON, 50) | IMPLEMENTADO (paridade funcional) |
+| 10 | Histórico persistente | 🟡 engine SQLite estático, mas sem DB persistente/schema Revo identificado | `UninstallHistory.cs` + `UninstallHistoryWindow` (JSON, 50) | KitLugia tem histórico explícito; paridade Revo não demonstrada |
 | 11 | Safe/Moderate/Uncertain + confirmado vs heurístico | ✅ (separação visível) | `CleanupSafety` `:19-24`, `Classify*Safety` `:615-700`, diff `:330-347` | PARCIAL (desligado na UI — §5) |
 | 12 | Backup `.reg` antes de deletar | ✅ (implícito no log estruturado) | `BackupRegistryKey` `:3949-3982`, antes de `DeleteSubKeyTree` `:4297-4301`; restore `:3394-3413` | IMPLEMENTADO |
 | 13 | Filtrar acessados nas últimas 24h | ✅ string de UI | `IgnoreRecent24H` `DeepUninstallSettings.cs:110`, `DeepUninstaller.cs:1170-1185` | IMPLEMENTADO (desligado; só arquivos) |
 | 14 | Kill de processos que bloqueiam | ✅ driver `RevoProcessDetector.sys` | `KillProcessesWithTree` `:4389-4495` (por nome + WMI, cap 2 s) | PARCIAL (sem re-kill; sem driver) |
 | — | TxF / rollback atômico | ❌ **REFUTADO** (0 imports) | não usa | não copiar |
-| — | Ponto de restauração | ⚠️ não encontrado no binário | `TryCreateRestorePoint` `:3919` | IMPLEMENTADO (melhor) |
+| — | Ponto de restauração | ✅ `RevoUnin.exe` lança `RevoSrp.exe` quando `Uninstaller\\Create System Restore Pont` está ativo (default 1); SR API + WMI fallback | `TryCreateRestorePoint` `:3919` | IMPLEMENTADO (frequência/paridade a validar) |
 
 ---
 
@@ -183,17 +183,21 @@ destino.
 
 ## 8. O que ficou inconclusivo
 
-- **Scanner `Classes\*` do Revo (`sub_14018D6C0`, ~9 KB) nunca foi descompilado**
-  — a lista de subchaves (`Mime`, `ActivatableClasses`) vem de strings, não de
-  código (🟡). Antes de tratar `Mime`/`ActivatableClasses` como "paridade real",
-  decompor essa função. Se ela não os usa, o item 6 do plano perde a base.
+- **Scanner `Classes\*` do Revo**: orquestrador `sub_14018DA70` e worker
+  `sub_140182B20` já foram descompilados. `0x14018D6C0` é interior de
+  `sub_14018D510`, não o início do scanner. `Mime` e vários roots COM estão
+  confirmados; `ActivatableClasses` ainda aparece apenas em exclusões.
 - **Marcadores `ADCU`/`ADAU`**: 0 xrefs de código no Revo (🟡). O formato e quem
   os escreve continua desconhecido; o KitLugia chega ao mesmo objetivo por outro
   caminho (baseline + heurística). Não há evidência de que valha portar.
-- **Ponto de restauração no Revo**: não encontrei API de System Restore em
-  nenhum binário. Não afirmar que o Revo cria ponto de restauração.
-- **`RevoProcessDetector.sys`**: o helper executa `sc stop revoprocessdetector`,
-  mas o que o driver vigia não foi analisado (32 KB, análise rápida se for útil).
+- **Ponto de restauração no Revo**: `RevoUnin.exe` lança `RevoSrp.exe` com
+  `-SRP -t=1`; o helper usa `SRSetRestorePointW` e fallback WMI. Antes disso,
+  zera `SystemRestorePointCreationFrequency` e `RPSessionInterval`, sem
+  restauração observada dos valores anteriores.
+- **`RevoProcessDetector.sys`**: coleta eventos de criação de processos; o
+  helper reconhece `msiexec /x {GUID}` e padrões de outros uninstallers e
+  encaminha tarefas para notificações de leftovers. A finalidade exata e a
+  discrepância INF/FltMgr vs. WDM continuam em investigação.
 
 ---
 

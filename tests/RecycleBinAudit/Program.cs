@@ -103,6 +103,23 @@ try
     DeepUninstaller.PerformCleanup(
         new List<string> { Path.Combine(Raiz, "fantasma_9999") }, new List<string>(), res3);
     Check("item inexistente: FilesDeleted=0", res3.FilesDeleted == 0, $"deleted={res3.FilesDeleted}");
+    Check("item inexistente: contabilizado separadamente", res3.FilesAlreadyMissing == 1,
+          $"missing={res3.FilesAlreadyMissing}");
+
+    // 2d. Uma pasta pai e seus filhos são candidatos simultâneos. A pasta deve
+    // ser processada primeiro; os filhos somem junto com ela e não contam como
+    // dezenas de remoções independentes nem como falhas.
+    string q4 = Criar("f_parent_child");
+    string q4Child = Path.Combine(q4, "conteudo.txt");
+    var res4Nested = new DeepUninstaller.UninstallResult();
+    DeepUninstaller.PerformCleanup(new List<string> { q4, q4Child }, new List<string>(), res4Nested);
+    Check("pasta pai/filho: só uma remoção real", res4Nested.FilesDeleted == 1,
+          $"deleted={res4Nested.FilesDeleted}");
+    Check("pasta pai/filho: filho contabilizado como abrangido", res4Nested.FilesCoveredByParent == 1,
+          $"covered={res4Nested.FilesCoveredByParent}");
+    Check("pasta pai/filho: nenhum falso 'já ausente'", res4Nested.FilesAlreadyMissing == 0,
+          $"missing={res4Nested.FilesAlreadyMissing}");
+    Check("pasta pai/filho: pai saiu do disco", !Directory.Exists(q4));
 }
 finally
 {

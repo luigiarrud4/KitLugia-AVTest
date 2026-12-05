@@ -161,61 +161,144 @@ namespace KitLugia.Core
             var installedPaths = GetInstalledProgramPaths();
             var scanLocations = GetScanLocations(includeUserProfile, driveRoots);
             Logger.Log($"[Portatil] Scan iniciado: {scanLocations.Length} local(is) de scan");
-            var volumes = NativeMft.ScanAllVolumes(scanLocations, status);
-            Logger.Log($"[Portatil] Scan MFT: {volumes?.Count ?? 0} volume(s) analisado(s) em {sw.Elapsed.TotalSeconds:N1}s");
             var scannedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var candidates = new List<Candidate>();
+            var results = new List<PortableAppEntry>();
 
-            foreach (var root in scanLocations)
+            // Preferencial: percorre o indice persistente e calcula os resumos
+            // inteiramente no Rust. O MFT completo nao vira MftEntry[] no C#.
+            var volumeGroups = scanLocations
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .GroupBy(l => (Path.GetPathRoot(l) ?? l).TrimEnd('\\', '/'), StringComparer.OrdinalIgnoreCase);
+            foreach (var volumeGroup in volumeGroups)
             {
-                if (!Directory.Exists(root)) continue;
-                string rootKey = (Path.GetPathRoot(root) ?? root).TrimEnd('\\', '/');
-                var vol = volumes?.FirstOrDefault(v =>
-                    string.Equals(v.VolumeRoot, rootKey, StringComparison.OrdinalIgnoreCase));
+                string volumeRoot = volumeGroup.Key;
+                string[] groupLocations = volumeGroup.ToArray();
+                if (ct.IsCancellationRequested) break;
+
+                bool nativeOk = NativeMft.TryScanPortableCandidates(
+                    volumeRoot, groupLocations, _excludedFolderNames, _subtreeSkipNames,
+                    ct, status, progress, out var nativeCandidates, out var prefixStatus,
+                    out bool nativeCancelled);
+
+                if (nativeOk && (prefixStatus.Length == groupLocations.Length || nativeCancelled))
+                {
+                    Logger.Log($"[Portatil] {volumeRoot} -> Rust direto: {nativeCandidates.Count:N0} resumo(s), sem copiar o índice MFT para C#.");
+                    if (prefixStatus.Length == groupLocations.Length)
+                    {
+                        for (int i = 0; i < groupLocations.Length; i++)
+                        {
+                            string root = groupLocations[i];
+                            if (!Directory.Exists(root)) continue;
+                            if (prefixStatus[i] == 0)
+                            {
+                                Logger.Log($"[Portatil] {root} -> scan clássico (prefixo MFT não resolvido)");
+                                if (!nativeCancelled && !ct.IsCancellationRequested)
+                                    CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
+                            }
+                            else
+                            {
+                                Logger.Log($"[Portatil] {root} -> candidatos analisados no Rust");
+                            }
+                        }
+                    }
+
+                    foreach (var candidate in nativeCandidates)
+                    {
+                        if ((uint)candidate.PrefixIndex >= (uint)groupLocations.Length) continue;
+                        string folderPath = Path.Combine(groupLocations[candidate.PrefixIndex], candidate.FolderName);
+                        string fullPath;
+                        try { fullPath = Path.GetFullPath(folderPath).TrimEnd('\\'); }
+                        catch { continue; }
+                        if (installedPaths.Contains(fullPath) || !scannedFolders.Add(fullPath)) continue;
+
+                        // O scanner MFT anterior também retornava FolderPath
+                        // quando havia EXE não-instalador de tamanho zero e
+                        // nenhum executável podia vencer mainExeSize (0).
+                        // Path.Combine com relativo vazio preserva esse caso.
+                        string mainExePath = Path.Combine(folderPath, candidate.MainExecutableRelativePath);
+                        DateTime lastModified = DateTime.MinValue;
+                        if (candidate.LastWriteFileTime != 0)
+                        {
+                            try { lastModified = DateTime.FromFileTimeUtc(unchecked((long)candidate.LastWriteFileTime)).ToLocalTime(); }
+                            catch (ArgumentOutOfRangeException) { }
+                        }
+                        if (lastModified == DateTime.MinValue && Directory.Exists(folderPath))
+                        {
+                            try { lastModified = new DirectoryInfo(folderPath).LastWriteTime; }
+                            catch { }
+                        }
+
+                        var entry = BuildPortableEntry(folderPath, installedPaths,
+                            candidate.ExeTopCount, candidate.NonInstallerExeCount,
+                            candidate.DllCount, candidate.FileCount, candidate.TotalSizeBytes,
+                            mainExePath, candidate.HasUninstaller, candidate.HasConfigFiles,
+                            lastModified);
+                        if (entry != null) results.Add(entry);
+                    }
+                    if (nativeCancelled || ct.IsCancellationRequested) break;
+                    continue;
+                }
+
+                if (nativeOk)
+                    Logger.LogWarning("MFT", $"Prefixos inconsistentes em {volumeRoot}; fallback C#.");
+
+                // Fallback por volume: conserva a análise MFT gerenciada antiga.
+                var vol = NativeMft.TryScanVolume(volumeRoot, groupLocations, status);
                 if (vol == null || vol.VolumeFailed || vol.Index == null)
                 {
-                    Logger.Log($"[Portatil] {root} -> scan classico ({vol switch { null => "sem dados MFT", _ => $"volume falhou rc={vol.ErrorCode}" }})");
-                    CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
+                    foreach (var root in groupLocations)
+                    {
+                        if (!Directory.Exists(root)) continue;
+                        Logger.Log($"[Portatil] {root} -> scan clássico (volume MFT indisponível)");
+                        CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
+                    }
                     continue;
                 }
-                int li = Array.IndexOf(vol.Locations, root);
-                if (li < 0 || vol.PrefixRecs[li] == NativeMft.PrefixNotFound)
+
+                for (int li = 0; li < groupLocations.Length; li++)
                 {
-                    Logger.Log($"[Portatil] {root} -> scan classico (prefixo MFT nao resolvido)");
-                    CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
-                    continue;
-                }
-                uint pr = vol.PrefixRecs[li];
-                Logger.Log($"[Portatil] {root} -> MFT (prefixo rec {pr})");
-                var idx = vol.Index;
-                // Bounds check: ensure pr+2 is within the Starts array
-                if (pr + 2 >= (uint)idx.Starts.Length)
-                {
-                    Logger.Log($"[Portatil] {root} -> scan classico (prefixo rec {pr} fora dos limites do MFT index)");
-                    CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
-                    continue;
-                }
-                int s = idx.Starts[(int)pr + 1];
-                int e = idx.Starts[(int)pr + 2];
-                if (e > idx.Entries.Length) e = idx.Entries.Length;
-                for (int j = s; j < e; j++)
-                {
-                    var child = idx.Entries[j];
-                    if ((child.Flags & (MftFlags.Reparse | MftFlags.HiddenSystem)) != 0) continue;
-                    if (child.Name.StartsWith(".")) continue;
-                    if (_excludedFolderNames.Contains(child.Name)) continue;
-                    string full = Path.Combine(root, child.Name);
-                    if (installedPaths.Contains(Path.GetFullPath(full).TrimEnd('\\'))) continue;
-                    if (!scannedFolders.Add(full)) continue;
-                    candidates.Add(new Candidate(true, child.Rec, full, idx));
+                    string root = groupLocations[li];
+                    if (!Directory.Exists(root)) continue;
+                    if (li >= vol.PrefixRecs.Length || vol.PrefixRecs[li] == NativeMft.PrefixNotFound)
+                    {
+                        Logger.Log($"[Portatil] {root} -> scan clássico (prefixo MFT não resolvido)");
+                        CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
+                        continue;
+                    }
+                    uint pr = vol.PrefixRecs[li];
+                    Logger.Log($"[Portatil] {root} -> MFT gerenciado (prefixo rec {pr})");
+                    var idx = vol.Index;
+                    if (pr + 2 >= (uint)idx.Starts.Length)
+                    {
+                        Logger.Log($"[Portatil] {root} -> scan clássico (prefixo rec {pr} fora dos limites)");
+                        CollectClassicCandidates(root, installedPaths, scannedFolders, candidates);
+                        continue;
+                    }
+                    int s = idx.Starts[(int)pr + 1];
+                    int e = idx.Starts[(int)pr + 2];
+                    if (e > idx.Entries.Length) e = idx.Entries.Length;
+                    for (int j = s; j < e; j++)
+                    {
+                        var child = idx.Entries[j];
+                        if ((child.Flags & (MftFlags.Reparse | MftFlags.HiddenSystem)) != 0) continue;
+                        if ((child.Flags & MftFlags.Directory) == 0) continue;
+                        if (child.Name.StartsWith(".")) continue;
+                        if (_excludedFolderNames.Contains(child.Name)) continue;
+                        string full = Path.Combine(root, child.Name);
+                        if (installedPaths.Contains(Path.GetFullPath(full).TrimEnd('\\'))) continue;
+                        if (!scannedFolders.Add(full)) continue;
+                        candidates.Add(new Candidate(true, child.Rec, full, idx));
+                    }
                 }
             }
 
-            if (candidates.Count == 0) return new List<PortableAppEntry>();
+            if (candidates.Count == 0)
+                return results.OrderByDescending(r => r.Confidence)
+                              .ThenByDescending(r => r.TotalSizeBytes).ToList();
 
-            Logger.Log($"[Portatil] {candidates.Count} candidato(s) em {sw.Elapsed.TotalSeconds:N1}s - analisando...");
-            status?.Invoke($"{candidates.Count:N0} pastas candidatas — analisando...");
-            var results = new List<PortableAppEntry>();
+            Logger.Log($"[Portatil] {candidates.Count} candidato(s) fallback em {sw.Elapsed.TotalSeconds:N1}s - analisando...");
+            status?.Invoke($"{candidates.Count:N0} pastas candidatas — analisando fallback...");
             int total = candidates.Count;
             int done = 0;
             var gate = new object();

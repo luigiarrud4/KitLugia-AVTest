@@ -1,18 +1,8 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
-using System.Reflection;
-using System.Runtime;
-using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
 using System.Windows.Threading;
 
-// Alias para resolver ambiguidades
-using Application = System.Windows.Application;
 using Logger = KitLugia.Core.Logger;
 
 namespace KitLugia.GUI.Services
@@ -144,7 +134,7 @@ namespace KitLugia.GUI.Services
                     Logger.Log($"🧹 Memória gerenciada: {currentMemory / 1024 / 1024:F1}MB acima do teto - limpeza adiada pelo intervalo mínimo.");
                 }
 
-                _ = PerformIntelligentCleanupCore();
+                _ = PerformIntelligentCleanupCore(reservationOwnedByCaller: true);
             }
             catch (Exception ex) { Logger.LogWarning("Unknown", $"CheckMemory: {ex.Message}"); }
         }
@@ -155,19 +145,20 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public static async Task<(long MemoryBefore, long MemoryAfter, long Freed)> PerformIntelligentCleanup()
         {
-            return await PerformIntelligentCleanupCore();
+            return await PerformIntelligentCleanupCore(reservationOwnedByCaller: false);
         }
 
         /// <summary>
         /// Executa a limpeza. O chamador pode ja ter reservado a janela (o timer faz isso
         /// antes de logar), entao nao devolvemos a reserva aqui.
         /// </summary>
-        private static async Task<(long MemoryBefore, long MemoryAfter, long Freed)> PerformIntelligentCleanupCore()
+        private static async Task<(long MemoryBefore, long MemoryAfter, long Freed)> PerformIntelligentCleanupCore(bool reservationOwnedByCaller)
         {
             lock (_cleanupLock)
             {
-                if (!_cleanupInFlight)
+                if (!reservationOwnedByCaller)
                 {
+                    if (_cleanupInFlight) return (0, 0, 0);
                     if (DateTime.Now - _lastCleanup < MinCleanupInterval)
                         return (0, 0, 0); // Evita limpezas muito frequentes
                     _lastCleanup = DateTime.Now;
@@ -179,14 +170,22 @@ namespace KitLugia.GUI.Services
 
             try
             {
-                // 1. Limpa bindings WPF órfãos (memory leaks reais)
-                CleanupOrphanedBindings();
+                // DataContext de uma Page invisível não é prova de referência órfã.
+                // O lifecycle de navegação é o proprietário do descarte; nunca zerar
+                // DataContext de páginas reutilizáveis a partir de um timer global.
 
-                // 2. Força GC leve (só 1 passagem, não agressivo)
-                await ForceLightGC();
+                // Coleta otimizada não bloqueante; as métricas do GC são registradas
+                // separadamente do Working Set/Private Bytes do processo.
+                bool collectionRequested = await ForceLightGC();
 
                 var after = GC.GetTotalMemory(false);
                 var freed = before - after;
+
+                if (!collectionRequested)
+                {
+                    _retryNotBefore = DateTime.UtcNow + MinCleanupInterval;
+                    return (before, after, 0);
+                }
 
                 if (freed > 1024 * 1024) // Só loga se liberou mais de 1MB
                 {
@@ -196,7 +195,7 @@ namespace KitLugia.GUI.Services
                     _consecutiveNoEffect = 0;
                     _retryNotBefore = DateTime.MinValue;
 
-                    Logger.Log($"🧹 Limpeza concluída: {freed / 1024 / 1024:F1}MB liberado (Total: {TotalMemoryFreed / 1024 / 1024:F1}MB)");
+                    Logger.Log($"🧹 Heap gerenciado: delta observado {freed / 1024 / 1024:F1}MB (não equivale a RAM devolvida ao Windows; total acumulado de deltas: {TotalMemoryFreed / 1024 / 1024:F1}MB)");
                 }
                 else
                 {
@@ -235,120 +234,27 @@ namespace KitLugia.GUI.Services
         }
 
         /// <summary>
-        /// Encontra todas as instâncias de páginas carregadas
-        /// </summary>
-        private static IEnumerable<Page> FindAllPageInstances()
-        {
-
-            // Típico: 1-10 páginas carregadas simultaneamente
-            var pages = new List<Page>(10);
-
-            try
-            {
-                if (Application.Current != null)
-                {
-                    foreach (Window window in Application.Current.Windows)
-                    {
-                        if (window.Content is Page page)
-                        {
-                            pages.Add(page);
-                        }
-
-                        FindPagesInVisualTree(window, pages);
-                    }
-                }
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-            return pages;
-        }
-
-        /// <summary>
-        /// Procura páginas na árvore visual
-        /// </summary>
-        private static void FindPagesInVisualTree(DependencyObject parent, List<Page> pages)
-        {
-            try
-            {
-                int count = VisualTreeHelper.GetChildrenCount(parent);
-                for (int i = 0; i < count; i++)
-                {
-                    var child = VisualTreeHelper.GetChild(parent, i);
-                    if (child is Page page && !pages.Contains(page))
-                        pages.Add(page);
-
-                    FindPagesInVisualTree(child, pages);
-                }
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-        }
-
-        /// <summary>
-        /// Limpa bindings WPF órfãos (memory leaks reais)
-        /// </summary>
-        private static void CleanupOrphanedBindings()
-        {
-            try
-            {
-                var pages = FindAllPageInstances();
-                foreach (var page in pages)
-                {
-                    if (page.DataContext != null && !IsPageActive(page))
-                    {
-                        page.DataContext = null;
-                    }
-                }
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-        }
-
-        /// <summary>
-        /// Verifica se uma página está ativa/visível
-        /// </summary>
-        private static bool IsPageActive(Page page)
-        {
-            try
-            {
-                return page.IsVisible;
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
-        }
-
-        /// <summary>
         /// Mais eficiente que GC.Collect() - permite que o GC trabalhe naturalmente
         /// </summary>
-        private static async Task ForceLightGC()
+        private static async Task<bool> ForceLightGC()
         {
-            await Task.Run(() =>
+            return await Task.Run(() =>
             {
                 try
                 {
-                    // Salva o modo atual
-                    var oldMode = GCSettings.LatencyMode;
-
-                    try
-                    {
-                        // Define SustainedLowLatency - suprime Gen 2 foreground, apenas Gen 0/1 + background Gen 2
-                        // Isso permite que o GC seja menos intrusivo sem causar stutter
-                        GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-
-                        // Pequena pausa para permitir que o GC ajuste
-                        Thread.Sleep(50);
-
-                        // Se ainda estiver sob pressão de memória, faz uma coleta leve
-                        if (GC.GetTotalMemory(false) > _memoryLimitBytes)
-                        {
-                            GC.Collect(1, GCCollectionMode.Optimized, false);
-                            GC.WaitForPendingFinalizers();
-                        }
-                    }
-                    finally
-                    {
-                        // Restaura o modo original
-                        GCSettings.LatencyMode = oldMode;
-                    }
+                    var info = GC.GetGCMemoryInfo();
+                    bool gcPressure = info.HighMemoryLoadThresholdBytes > 0 &&
+                        info.MemoryLoadBytes >= info.HighMemoryLoadThresholdBytes * 0.85;
+                    if (GC.GetTotalMemory(false) <= _memoryLimitBytes || !gcPressure)
+                        return false;
+                    GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
+                    return true;
                 }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning("Unknown", $"ForceLightGC: {ex.Message}");
+                    return false;
+                }
             });
         }
         
@@ -362,6 +268,7 @@ namespace KitLugia.GUI.Services
                 using var proc = Process.GetCurrentProcess();
                 proc.Refresh();
 
+                var gcInfo = GC.GetGCMemoryInfo();
                 var gcMemory = GC.GetTotalMemory(false);
                 var workingSet = proc.WorkingSet64;
                 var privateMemory = proc.PrivateMemorySize64;
@@ -370,6 +277,8 @@ namespace KitLugia.GUI.Services
                     === RELATÓRIO DE MEMÓRIA INTELIGENTE ===
 
                     📊 GC Memory: {gcMemory / 1024 / 1024:F1} MB
+                    🧱 GC Heap comprometido: {gcInfo.TotalCommittedBytes / 1024 / 1024:F1} MB
+                    📈 GC Memory Load: {gcInfo.MemoryLoadBytes / 1024 / 1024:F1} / {gcInfo.HighMemoryLoadThresholdBytes / 1024 / 1024:F1} MB
                     🏠 Working Set: {workingSet / 1024 / 1024:F1} MB
                     🔒 Private Memory: {privateMemory / 1024 / 1024:F1} MB
 

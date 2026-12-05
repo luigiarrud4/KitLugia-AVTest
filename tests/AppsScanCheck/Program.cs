@@ -67,7 +67,7 @@ foreach (var p in msiSamples.Where(p => !string.IsNullOrWhiteSpace(p.InstallLoca
 // --- Detalhe por app (rodar com --detalhe) ---
 if (args.Contains("--detalhe"))
 {
-    string[] alvos = { "RustDesk", "Vestktop", "LM Studio", "RiseupVPN", "LDPlayer",
+    string[] alvos = { "Display Driver Uninstaller", "RustDesk", "Vestktop", "LM Studio", "RiseupVPN", "LDPlayer",
                        "Roblox Player", "Roblox Studio", "Razer Synapse", "Ubisoft Connect",
                        "ASUSTek", "Update for" };
     foreach (var nome in alvos)
@@ -161,7 +161,7 @@ foreach (var p in programs.Where(p => !string.IsNullOrWhiteSpace(p.InstallDate) 
     Console.WriteLine($"      ex nao-parseavel: '{p.InstallDate}'  ({p.DisplayName})");
 
 // Apps citados nas prints do usuario: conferidos DEPOIS de todo o pipeline.
-string[] alvosPrint = { "RustDesk", "Vestktop", "LM Studio", "RiseupVPN", "LDPlayer",
+string[] alvosPrint = { "Display Driver Uninstaller", "RustDesk", "Vestktop", "LM Studio", "RiseupVPN", "LDPlayer",
                        "Razer Synapse", "Roblox Player", "Roblox Studio", "Ubisoft Connect" };
 Console.WriteLine("  --- apps das prints, apos pipeline completo ---");
 foreach (var nome in alvosPrint)

@@ -153,6 +153,7 @@ namespace KitLugia.Core
             public long Length;
             public string TypeName;
             public string GptName;
+            public ulong GptAttributes;
             public bool IsBoot;
             public bool IsSystem;
             public bool IsMsr;
@@ -336,6 +337,7 @@ namespace KitLugia.Core
                 {
                     Guid type = Marshal.PtrToStructure<Guid>(IntPtr.Add(p, PartitionUnionOffset));
                     part.TypeName = GptTypeName(type);
+                    part.GptAttributes = unchecked((ulong)Marshal.ReadInt64(p, PartitionUnionOffset + 32));
                     // Nome GPT: WCHAR[36] no offset 40 da union (union começa em 32)
                     IntPtr namePtr = IntPtr.Add(p, PartitionUnionOffset + 40);
                     int nameLen = 0;

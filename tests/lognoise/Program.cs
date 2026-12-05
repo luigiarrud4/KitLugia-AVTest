@@ -48,8 +48,15 @@ internal static class Program
     {
         var linhas = new List<string>();
         Action<string> h = m => { lock (linhas) linhas.Add(m ?? ""); };
+        Action<string, string> upsert = (key, m) => { lock (linhas) linhas.Add(m ?? ""); };
         KitLugia.Core.Logger.OnLogReceived += h;
-        try { acao(); } finally { KitLugia.Core.Logger.OnLogReceived -= h; }
+        KitLugia.Core.Logger.OnLogUpsertReceived += upsert;
+        try { acao(); }
+        finally
+        {
+            KitLugia.Core.Logger.OnLogReceived -= h;
+            KitLugia.Core.Logger.OnLogUpsertReceived -= upsert;
+        }
         return linhas;
     }
 

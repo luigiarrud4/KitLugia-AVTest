@@ -8,6 +8,7 @@ namespace KitLugia.Core
     public class LeftoverJunkEntry
     {
         public string AppName { get; set; } = "";
+        public string InstallLocation { get; set; } = "";
         public DateTime Date { get; set; }
         public List<string> LeftoverFiles { get; set; } = new();
         public List<string> LeftoverRegistry { get; set; } = new();
@@ -71,17 +72,23 @@ namespace KitLugia.Core
             if (existing != null)
             {
                 foreach (var f in entry.LeftoverFiles)
-                    if (!existing.LeftoverFiles.Contains(f))
+                    if (!existing.LeftoverFiles.Contains(f, StringComparer.OrdinalIgnoreCase))
                         existing.LeftoverFiles.Add(f);
                 foreach (var r in entry.LeftoverRegistry)
-                    if (!existing.LeftoverRegistry.Contains(r))
+                    if (!existing.LeftoverRegistry.Contains(r, StringComparer.OrdinalIgnoreCase))
                         existing.LeftoverRegistry.Add(r);
                 foreach (var f in entry.HeuristicFiles)
-                    if (!existing.HeuristicFiles.Contains(f))
+                    if (!existing.HeuristicFiles.Contains(f, StringComparer.OrdinalIgnoreCase))
                         existing.HeuristicFiles.Add(f);
                 foreach (var r in entry.HeuristicRegistry)
-                    if (!existing.HeuristicRegistry.Contains(r))
+                    if (!existing.HeuristicRegistry.Contains(r, StringComparer.OrdinalIgnoreCase))
                         existing.HeuristicRegistry.Add(r);
+                // A path confirmed by either pre-scan must not also remain in the
+                // lower-confidence heuristic bucket.
+                existing.HeuristicFiles.RemoveAll(f => existing.LeftoverFiles.Contains(f, StringComparer.OrdinalIgnoreCase));
+                existing.HeuristicRegistry.RemoveAll(r => existing.LeftoverRegistry.Contains(r, StringComparer.OrdinalIgnoreCase));
+                if (string.IsNullOrWhiteSpace(existing.InstallLocation))
+                    existing.InstallLocation = entry.InstallLocation;
                 existing.BaselineFileCount = entry.BaselineFileCount;
                 existing.BaselineRegistryCount = entry.BaselineRegistryCount;
                 Save(entries);

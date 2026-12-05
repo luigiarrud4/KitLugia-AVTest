@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -959,12 +959,10 @@ namespace KitLugia.GUI.Pages
             }
         }
 
-        private void ChkEmergencyPreBoot_Checked(object sender, RoutedEventArgs e)
+        private void BtnOpenWinpeTools_Click(object sender, RoutedEventArgs e)
         {
-            TxtEmergencyWarning.Visibility = Visibility.Visible;
-            WinbootManager.Log("[EMERGENCY] Modo Emergency Pre-Boot ativado. O sistema reiniciara para o WinRE modificado via DISM.");
+            (Window.GetWindow(this) as MainWindow)?.NavigateToPage(PageType.WinpeTools);
         }
-
         private async void BtnConfirmStart_Click(object sender, RoutedEventArgs e)
         {
             if (_isUpgrade)
@@ -1024,69 +1022,30 @@ namespace KitLugia.GUI.Pages
             var selectedPart = ComboPartitions.SelectedItem as PartitionInfo;
             if (selectedPart == null) return;
 
-            // Emergency Pre-Boot: deploy Alpine kernel + initramfs, reboot
-            if (ChkEmergencyPreBoot.IsChecked == true)
+            // Se o usuário voltou do shrink hop, valide o resultado e limpe a entrada UEFI
+            // antes de tentar criar a partição WinBoot novamente.
+            if (HopOfflineShrinkManager.HasPendingOperation)
             {
-                int requiredGb = WinbootManager.CalculateRequiredSizeGB(_injectedPath, TxtIsoPath.Text);
-                int sizeMb = requiredGb * 1024;
-
-                var result = System.Windows.MessageBox.Show(
-                    $"🚨 EMERGENCY PRE-BOOT (WinRE)\n\n" +
-                    $"O KitLugia vai:\n" +
-                    $"1. Modificar o Windows RE via DISM ({requiredGb}GB de shrink)\n" +
-                    $"2. Configurar boot automatico no WinRE\n" +
-                    $"3. REINICIAR o sistema\n\n" +
-                    $"Apos o boot, o WinRE executara o diskpart, reduzira {selectedPart.DriveLetter}: e criara a particao KITLUGIA.\n" +
-                    $"Quando terminar, o Windows reiniciara normalmente.\n" +
-                    $"Execute o KitLugia NOVAMENTE para continuar com a extracao dos arquivos.\n\n" +
-                    $"Deseja continuar?",
-                    "Emergency Pre-Boot — KitLugia",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
-
-                if (result != MessageBoxResult.Yes) return;
-
-                if (_isBusy) return;
-                _isBusy = true;
-                OverlayBusy.Visibility = Visibility.Visible;
-
-                string epbTaskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Emergency Pre-Boot (WinRE)", "Winboot");
-                try
+                var hopResult = await HopOfflineShrinkManager.CompletePendingAsync();
+                if (hopResult.Found)
                 {
-                    var (ok, msg) = await EmergencyUEFIManager.DeployAsync(
-                        (int)selectedPart.DiskIndex,
-                        (int)selectedPart.Index,
-                        (long)selectedPart.Size,
-                        selectedPart.DriveLetter,
-                        sizeMb,
-                        WinbootManager.WINBOOT_LABEL,
-                        UpdateProgress
-                    );
-
-                    if (!ok) throw new Exception(msg);
-
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(epbTaskId, true, "WinRE modificado implantado");
-
-                    UpdateStatus("✅ Ambiente implantado. Reiniciando em 5 segundos...");
-                    System.Windows.MessageBox.Show(
-                        msg + "\n\nO sistema sera reiniciado AGORA.",
-                        "Emergency Pre-Boot",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
-
-                    await EmergencyUEFIManager.TriggerReboot();
+                    if (hopResult.Success) ShowSuccess("Resultado do Hop offline", hopResult.Message);
+                    else if (hopResult.Message.StartsWith("Ainda não há resultado do hop", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var cancelChoice = MessageBox.Show(
+                            hopResult.Message + "\n\nPosso remover a entrada temporária somente se o tamanho e o início da partição continuarem exatamente iguais. Isso não desfaz uma eventual alteração parcial no NTFS. Deseja verificar e cancelar a preparação?",
+                            "Hop offline sem resultado", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                        if (cancelChoice == MessageBoxResult.Yes)
+                        {
+                            var cancelled = await HopOfflineShrinkManager.CancelPendingWithoutResultAsync();
+                            if (cancelled.Ok) ShowSuccess("Preparação hop cancelada", cancelled.Message);
+                            else ShowError($"Não foi possível cancelar o hop: {cancelled.Message}");
+                        }
+                        else ShowError($"Verificação do Hop offline:\n{hopResult.Message}");
+                    }
+                    else ShowError($"Verificação do Hop offline:\n{hopResult.Message}");
+                    return;
                 }
-                catch (Exception ex)
-                {
-                    WinbootManager.Log($"EMERGENCY PRE-BOOT ERRO: {ex.Message}");
-                    ShowError($"Falha: {ex.Message}");
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(epbTaskId, false, ex.Message);
-                }
-                finally
-                {
-                    SetBusy(false);
-                }
-                return;
             }
 
             string selectedIsoPath = TxtIsoPath.Text;
@@ -1164,6 +1123,7 @@ namespace KitLugia.GUI.Pages
 
                 UpdateStatus($"Criando partição de {requiredGb}GB (Smart Size)...");
                 bool shrinkFallbackScheduled = false;
+                string shrinkFallbackMessage = "";
                 bool partOk = await WinbootManager.CreateBootPartition(selectedPart.DriveLetter, sizeMb, WinbootManager.WINBOOT_LABEL, isMultiIso, false, selectedIsoPath, UpdateProgress,
                     async (msg) => await Dispatcher.InvokeAsync(() =>
                     {
@@ -1176,34 +1136,29 @@ namespace KitLugia.GUI.Pages
                     }),
                     async (msg) =>
                     {
-                        ulong shrinkBytes = checked((ulong)sizeMb * 1024UL * 1024UL);
-                        if (selectedPart.FreeSpace < shrinkBytes)
-                        {
-                            await Dispatcher.InvokeAsync(() => ShowError(
-                                $"A partição tem apenas {selectedPart.FreeSpace / (1024.0 * 1024 * 1024):F1} GB livres, mas o WinBoot precisa liberar {sizeMb / 1024.0:F1} GB. Libere espaço no volume e tente novamente."));
-                            return false;
-                        }
-
                         var choice = await Dispatcher.InvokeAsync(() => MessageBox.Show(
-                            msg + "\n\nA preparação desativa temporariamente hibernação/pagefile e apaga os pontos de restauração do volume (irreversível). As configurações compatíveis serão restauradas após a tentativa.\n\nDeseja continuar?",
-                            "Shrink sem WinPE — WinBoot", MessageBoxButton.YesNo, MessageBoxImage.Warning));
+                            msg + "\n\nO KitLugia pode usar o mecanismo offline Hop integrado: reinicia uma vez em Linux mínimo e usa ntfsresize para realocar arquivos NTFS. Não usa WinPE, não desativa pagefile/hibernação e não apaga pontos de restauração. Requer UEFI/GPT/NTFS descriptografado.\n\nDeseja continuar?",
+                            "Redução offline Hop — WinBoot", MessageBoxButton.YesNo, MessageBoxImage.Warning));
                         if (choice != MessageBoxResult.Yes) return false;
 
-                        var (ok, message) = await OnlineShrinkManager.PrepareDeepShrinkAsync(
-                            char.ToUpperInvariant(selectedPart.DriveLetter.TrimEnd(':')[0]), sizeMb);
+                        var (ok, message) = await HopOfflineShrinkManager.PrepareForSpaceAsync(
+                            selectedPart.DriveLetter, sizeMb,
+                            (percent, status) => Dispatcher.BeginInvoke(new Action(() => { if (!_cleanedUp) UpdateStatus(status); })));
                         shrinkFallbackScheduled = ok;
+                        shrinkFallbackMessage = message;
                         await Dispatcher.InvokeAsync(() =>
                         {
                             if (ok)
-                                UpdateStatus("Shrink sem WinPE preparado. Após o reboot, abra o WinBoot e inicie a criação novamente.");
+                                UpdateStatus("Redução Hop preparada. " + message.Split('\n')[0] + " Retome o WinBoot após o retorno ao Windows.");
                             else
-                                ShowError($"Não foi possível preparar o shrink sem WinPE: {message}");
+                                ShowError($"Não foi possível preparar a redução Hop: {message}");
                         });
                         return ok;
                     });
                 if (!partOk && shrinkFallbackScheduled)
                 {
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, "Shrink sem WinPE agendado; retomar WinBoot após reiniciar");
+                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true,
+                        "Redução Hop agendada; retomar WinBoot após reiniciar.\n" + shrinkFallbackMessage);
                     return;
                 }
                 if (!partOk) throw new Exception("Falha ao criar partição. O disco pode não ter espaço não alocado suficiente.");

@@ -1,94 +1,88 @@
 <Page x:Class="KitLugia.GUI.Pages.HopsShrinkPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      Background="#E7E7E7" Foreground="#202020">
+      Background="{DynamicResource WindowBackground}" Foreground="{DynamicResource TextPrimary}">
     <Page.Resources>
-        <Style x:Key="BenchCard" TargetType="Border">
-            <Setter Property="Background" Value="#F7F7F7"/>
-            <Setter Property="BorderBrush" Value="#B8B8B8"/>
+        <Style x:Key="HopCard" TargetType="Border" BasedOn="{StaticResource CardStyle}">
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="4"/>
-            <Setter Property="Padding" Value="14"/>
-            <Setter Property="Margin" Value="0,0,0,10"/>
-        </Style>
-        <Style x:Key="BenchButton" TargetType="Button">
-            <Setter Property="Background" Value="#D5D5D5"/>
-            <Setter Property="Foreground" Value="#202020"/>
-            <Setter Property="BorderBrush" Value="#888888"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="12,7"/>
-            <Setter Property="Margin" Value="0,0,8,8"/>
-            <Setter Property="MinHeight" Value="34"/>
+            <Setter Property="Padding" Value="20"/>
+            <Setter Property="Margin" Value="0,0,0,20"/>
         </Style>
     </Page.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="24" MaxWidth="1200" HorizontalAlignment="Left">
-            <TextBlock Text="HOPS SHRINK — BANCADA DE TESTE" FontSize="24" FontWeight="Bold" Foreground="#222222"/>
-            <TextBlock Text="Mecanismos HOPS isolados para avaliação manual em máquinas virtuais. Selecione primeiro o disco e a partição alvo." FontSize="13" Foreground="#555555" TextWrapping="Wrap" Margin="0,5,0,16"/>
+        <StackPanel Margin="24" MaxWidth="1250" HorizontalAlignment="Left">
+            <TextBlock Text="HOP SHRINK" FontSize="26" FontWeight="Bold" Foreground="{DynamicResource AccentColor}"/>
+            <TextBlock Text="Central de diagnóstico e operações NTFS. Primeiro escolha o disco físico e depois a partição exata. As ações normais são somente leitura ou usam o redimensionamento offline Hop; o experimento de metadados fica isolado e exige confirmação adicional." FontSize="13" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" Margin="0,5,0,18"/>
 
-            <Border Style="{StaticResource BenchCard}">
-                <Grid>
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <StackPanel Margin="0,0,12,0">
-                        <TextBlock Text="DISCO FÍSICO" FontWeight="Bold" Foreground="#444444" Margin="0,0,0,5"/>
-                        <ComboBox x:Name="CmbDisk" DisplayMemberPath="DisplayName" SelectionChanged="CmbDisk_SelectionChanged" Height="34"/>
-                    </StackPanel>
-                    <StackPanel Grid.Column="1" Margin="0,0,12,0">
-                        <TextBlock Text="PARTIÇÃO" FontWeight="Bold" Foreground="#444444" Margin="0,0,0,5"/>
-                        <ComboBox x:Name="CmbPartition" DisplayMemberPath="DisplayName" SelectionChanged="CmbPartition_SelectionChanged" Height="34"/>
-                    </StackPanel>
-                    <Button Grid.Column="2" Content="ATUALIZAR DISCOS" Click="Refresh_Click" Style="{StaticResource BenchButton}" VerticalAlignment="Bottom"/>
-                </Grid>
-            </Border>
-
-            <Border Style="{StaticResource BenchCard}">
-                <Grid>
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <StackPanel>
-                        <TextBlock Text="ALVO SELECIONADO" FontWeight="Bold" Foreground="#444444"/>
-                        <TextBlock x:Name="TxtTarget" Text="Selecione uma partição NTFS" Foreground="#333333" Margin="0,4,12,0" TextWrapping="Wrap"/>
-                    </StackPanel>
-                    <StackPanel Grid.Column="1" Margin="0,0,10,0">
-                        <TextBlock Text="REDUZIR (MB)" FontWeight="Bold" Foreground="#444444"/>
-                        <TextBox x:Name="TxtShrinkMb" Text="1024" Width="120" Height="32" Padding="7,4"/>
-                    </StackPanel>
-                    <TextBlock x:Name="TxtLimit" Grid.Column="2" Text="Limite online: —" VerticalAlignment="Bottom" Foreground="#444444" Margin="0,0,0,6"/>
-                </Grid>
-            </Border>
-
-            <Border Style="{StaticResource BenchCard}">
+            <Border Style="{StaticResource HopCard}">
                 <StackPanel>
-                    <TextBlock Text="MÉTODOS DE ANÁLISE E REDUÇÃO" FontSize="15" FontWeight="Bold" Margin="0,0,0,10"/>
-                    <WrapPanel>
-                        <Button Content="ANALISAR EVENTO 259" Click="Diagnose_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="SHRINK ONLINE" Click="OnlineShrink_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="CASCATA HOPS" Click="Cascade_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="DEFRAG /X + RETRIES" Click="Defrag_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="MOVER $MFT::$BITMAP" Click="MoveMft_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="NTFSRESIZE OFFLINE" Click="Offline_Click" Style="{StaticResource BenchButton}"/>
-                    </WrapPanel>
-                    <TextBlock Text="TRATAMENTOS INDIVIDUAIS" FontWeight="Bold" Foreground="#444444" Margin="0,8,0,6"/>
-                    <WrapPanel>
-                        <Button Content="HIBERNAÇÃO: DESLIGAR" Click="HibernateOff_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="HIBERNAÇÃO: LIGAR" Click="HibernateOn_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="APAGAR VSS" Click="DeleteVss_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="REMOVER JOURNAL USN" Click="DeleteJournal_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="RECRIAR JOURNAL USN" Click="CreateJournal_Click" Style="{StaticResource BenchButton}"/>
-                        <Button Content="PREPARAR PAGEFILE + REBOOT" Click="PreparePagefile_Click" Style="{StaticResource BenchButton}"/>
-                    </WrapPanel>
-                    <TextBlock Text="A cascata aplica hibernação, VSS, journal e defrag conforme o bloqueador. Pagefile tem preparação separada e exige reboot. Mover metadados NTFS e ntfsresize offline são ações de alto risco: use snapshot da VM." Foreground="#555555" FontSize="12" TextWrapping="Wrap"/>
+                    <DockPanel LastChildFill="False" Margin="0,0,0,12">
+                        <TextBlock Text="1. DISCO E PARTIÇÃO" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
+                        <Button Content="↻ ATUALIZAR" Click="Refresh_Click" Style="{StaticResource SecondaryButtonStyle}" DockPanel.Dock="Right" Width="125" Height="34" Margin="8,0,0,0"/>
+                    </DockPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="1.2*"/><ColumnDefinition Width="1.8*"/></Grid.ColumnDefinitions>
+                        <StackPanel Margin="0,0,12,0">
+                            <TextBlock Text="DISCO FÍSICO" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,5"/>
+                            <ComboBox x:Name="CmbDisk" DisplayMemberPath="DisplayName" SelectionChanged="CmbDisk_SelectionChanged" MinHeight="36"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="PARTIÇÃO DO DISCO SELECIONADO" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,5"/>
+                            <ComboBox x:Name="CmbPartition" DisplayMemberPath="DisplayName" SelectionChanged="CmbPartition_SelectionChanged" MinHeight="36"/>
+                        </StackPanel>
+                    </Grid>
+                    <Border Background="{DynamicResource Surface1}" CornerRadius="7" Padding="12" Margin="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="DISCO" FontSize="10" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock x:Name="TxtDiskInfo" Text="Nenhum disco selecionado" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,8"/>
+                            <TextBlock Text="PARTIÇÃO ALVO" FontSize="10" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock x:Name="TxtTarget" Text="Selecione uma partição" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
             </Border>
 
-            <Border Style="{StaticResource BenchCard}">
-                <Grid>
-                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                    <DockPanel Margin="0,0,0,8">
-                        <TextBlock Text="RESULTADOS / LOG" FontSize="15" FontWeight="Bold"/>
-                        <TextBlock x:Name="TxtStatus" Text="Pronto" Foreground="#555555" HorizontalAlignment="Right" DockPanel.Dock="Right"/>
+            <Border Style="{StaticResource HopCard}">
+                <StackPanel>
+                    <TextBlock Text="2. DIAGNÓSTICO (NÃO ALTERA O VOLUME)" FontSize="15" FontWeight="Bold" Margin="0,0,0,8"/>
+                    <TextBlock Text="Consulta o limite que o Windows informa, o evento 259, bloqueadores conhecidos e a localização dos clusters de $MFT::$BITMAP. Nenhuma configuração será modificada." Foreground="{DynamicResource TextMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                    <WrapPanel>
+                        <Button Content="⌕ ANALISAR VOLUME" Click="Diagnose_Click" Style="{StaticResource GoldButtonStyle}" Width="190" Height="40" Margin="0,0,10,8"/>
+                        <Button Content="INSPECIONAR $MFT (LEITURA)" Click="InspectMft_Click" Style="{StaticResource SecondaryButtonStyle}" MinWidth="220" Height="40" Margin="0,0,10,8"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="TxtLimit" Text="Limite de redução online: ainda não consultado" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource HopCard}">
+                <StackPanel>
+                    <TextBlock Text="3. REDUÇÃO OFFLINE RECOMENDADA" FontSize="15" FontWeight="Bold" Margin="0,0,0,8"/>
+                    <TextBlock Text="O Hop inicializa o Linux mínimo integrado, realoca os dados NTFS fora do Windows e retorna ao Windows. Não desativa hibernação, não altera pagefile e não apaga pontos de restauração. Requer UEFI/GPT, NTFS descriptografado e backup atualizado." Foreground="{DynamicResource TextMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,12"/>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="160"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="REDUZIR (MB)" VerticalAlignment="Center" FontWeight="Bold" Margin="0,0,12,0"/>
+                        <TextBox x:Name="TxtShrinkMb" Grid.Column="1" Text="1024" MinHeight="36" Padding="8,5"/>
+                        <Button Grid.Column="2" Content="PREPARAR REDUÇÃO HOP" Click="PrepareHop_Click" Style="{StaticResource GoldButtonStyle}" MinWidth="230" Height="42" Margin="12,0,0,0" HorizontalAlignment="Left"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <Border Background="#FF3A1010" BorderBrush="#FFFF3B3B" BorderThickness="2" CornerRadius="10" Padding="16" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="⚠️ EXPERIMENTO AVANÇADO — MOVIMENTAR $MFT::$BITMAP" Foreground="#FFFF7777" FontSize="15" FontWeight="Bold" TextWrapping="Wrap"/>
+                    <TextBlock Text="Esta operação usa FSCTL_MOVE_FILE com o Windows em execução para mover clusters de metadados NTFS. O próprio NTFS/Windows pode recusar parte dos movimentos; uma falha ou interrupção em momento ruim pode corromper o sistema de arquivos, deixar a unidade inacessível ou causar perda de dados. Não é um método suportado para uso normal, não garante aumentar o limite de redução e não deve ser usado no disco de produção. Faça imagem completa do disco e snapshot de VM antes de sequer considerar." Foreground="#FFFFDADA" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,12"/>
+                    <Button Content="⚠ EXECUTAR EXPERIMENTO $MFT (ALTO RISCO)" Click="MoveMft_Click" Style="{StaticResource DeleteButtonStyle}" Height="42" Padding="18,0" HorizontalAlignment="Left"/>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource HopCard}">
+                <StackPanel>
+                    <DockPanel LastChildFill="False" Margin="0,0,0,8">
+                        <TextBlock Text="LOG E RESULTADOS" FontSize="15" FontWeight="Bold"/>
+                        <TextBlock x:Name="TxtStatus" Text="Pronto" Foreground="{DynamicResource TextMuted}" DockPanel.Dock="Right" Margin="12,0,0,0"/>
                     </DockPanel>
-                    <TextBox x:Name="TxtOutput" Grid.Row="1" MinHeight="240" MaxHeight="420" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" Background="#202020" Foreground="#E6E6E6" Padding="10"/>
-                </Grid>
+                    <TextBox x:Name="TxtOutput" MinHeight="260" MaxHeight="480" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" Background="#FF10151C" Foreground="#FFE5EAF0" Padding="12"/>
+                </StackPanel>
             </Border>
         </StackPanel>
     </ScrollViewer>

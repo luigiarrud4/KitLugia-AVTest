@@ -82,6 +82,40 @@ namespace KitLugia.GUI.Pages
 
             // Enumera discos no background DEPOIS do primeiro layout da pagina.
             LoadDisks();
+            if (HopOfflineShrinkManager.HasPendingOperation)
+                _ = CheckPendingHopShrinkAsync();
+        }
+
+        private async Task CheckPendingHopShrinkAsync()
+        {
+            try
+            {
+                var result = await HopOfflineShrinkManager.CompletePendingAsync();
+                if (!result.Found || !IsLoaded || _pageCleanedUp) return;
+                if (result.Success)
+                    ShowSuccess("Resultado do Hop offline", result.Message);
+                else if (result.Message.StartsWith("Ainda não há resultado do hop", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool cancel = await ShowConfirm("Hop offline sem resultado",
+                        result.Message + "\n\nSe o computador voltou ao Windows sem executar o ambiente hop, posso remover a entrada temporária somente se o tamanho e o início da partição continuarem exatamente iguais. Isso não desfaz uma eventual alteração parcial no NTFS. Deseja verificar e cancelar a preparação?");
+                    if (cancel)
+                    {
+                        var cancelled = await HopOfflineShrinkManager.CancelPendingWithoutResultAsync();
+                        if (cancelled.Ok) ShowSuccess("Preparação hop cancelada", cancelled.Message);
+                        else ShowError("Não foi possível cancelar o hop", cancelled.Message);
+                    }
+                    else
+                        ShowError("Verificação do Hop offline", result.Message);
+                }
+                else
+                    ShowError("Verificação do Hop offline", result.Message);
+                LoadDisks();
+            }
+            catch (Exception ex)
+            {
+                if (IsLoaded && !_pageCleanedUp)
+                    ShowError("Hop offline", ex.Message);
+            }
         }
 
 
@@ -366,6 +400,7 @@ namespace KitLugia.GUI.Pages
 
         private void UpdateButtons()
         {
+            if (BtnExperimentalMft != null) BtnExperimentalMft.IsEnabled = false;
             if (CmbDisk == null || CmbDisk.SelectedIndex < 0 || _disks == null || CmbDisk.SelectedIndex >= _disks.Count) return;
             var disk = _disks[CmbDisk.SelectedIndex];
             bool hasSel = _selectedPartition != null;
@@ -380,6 +415,11 @@ namespace KitLugia.GUI.Pages
             BtnRename.IsEnabled = hasSel && !isUnallocated && !string.IsNullOrEmpty(_selectedPartition?.DriveLetter);
             BtnCheckFS.IsEnabled = hasSel && !isUnallocated && !string.IsNullOrEmpty(_selectedPartition?.FileSystem);
             BtnMove.IsEnabled = hasSel && !isUnallocated;
+            if (BtnExperimentalMft != null)
+                BtnExperimentalMft.IsEnabled = hasSel && !isUnallocated &&
+                    string.Equals(_selectedPartition!.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(_selectedPartition.DriveLetter) &&
+                    !disk.HealthIsBad;
 
             BtnSetActive.Visibility = disk.PartitionStyle == "MBR" ? Visibility.Visible : Visibility.Collapsed;
             BtnSetActive.IsEnabled = hasSel && !isUnallocated;
@@ -697,31 +737,22 @@ namespace KitLugia.GUI.Pages
             }
 
             // Diagnóstico ANTES: pagefile/hiberfil/BitLocker são as causas reais de "reduz só X MB".
-            var (blockers, warnings) = PartitionManager.GetResizeDiagnostics(_selectedPartition, forExtend: false);
+            var (blockers, _) = PartitionManager.GetResizeDiagnostics(_selectedPartition, forExtend: false);
             if (blockers.Count > 0) { ShowError("Não é possível reduzir", JoinLines(blockers)); return; }
 
-            _maxShrinkMb = (long)(_selectedPartition.FreeSpace / (1024 * 1024));
+            // O Hop reduz offline; não usamos o limite do Storage API do Windows.
+            // Reservamos 512 MB do espaço livre para metadados e margem operacional do NTFS.
+            long freeMb = (long)(_selectedPartition.FreeSpace / (1024 * 1024));
+            _maxShrinkMb = Math.Max(0, freeMb - 512);
             TxtShrinkTitle.Text = $"REDUZIR VOLUME [{_selectedPartition.DriveLetter}]";
-            TxtMaxShrinkInfo.Text = $"Máximo estimativo: {_maxShrinkMb} MB";
+            TxtMaxShrinkInfo.Text = $"Máximo estimado Hop (reserva de 512 MB): {_maxShrinkMb} MB";
             TxtShrinkMb.Text = (_maxShrinkMb / 2).ToString();
 
-            TxtShrinkWarning.Visibility = warnings.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            if (warnings.Count > 0) TxtShrinkWarning.Text = "⚠️ " + JoinLines(warnings);
+            TxtShrinkWarning.Visibility = Visibility.Visible;
+            TxtShrinkWarning.Text = "O Hop trabalha fora do Windows. Pagefile, hibernação e pontos de restauração são preservados; não é necessário desativá-los.";
 
             OverlayShrink.Visibility = Visibility.Visible;
             TxtShrinkMb.Focus();
-
-            // Limite REAL (Storage API: Size - SizeMin) — instantâneo e exato, sem parsing de diskpart.
-            string drive = _selectedPartition.DriveLetter;
-            _ = Task.Run(async () => {
-                long realMax = await PartitionManager.GetMaxShrinkMb(drive);
-                Dispatcher.Invoke(() => {
-                    if (_selectedPartition?.DriveLetter == drive) {
-                        _maxShrinkMb = realMax;
-                        TxtMaxShrinkInfo.Text = $"Máximo real: {realMax} MB";
-                    }
-                });
-            });
         }
 
         private async void BtnConfirmShrink_Click(object sender, RoutedEventArgs e)
@@ -729,87 +760,119 @@ namespace KitLugia.GUI.Pages
             var selected = _selectedPartition;
             if (selected == null) { ShowError("Inválido", "Selecione uma partição antes de continuar."); return; }
             if (!int.TryParse(TxtShrinkMb.Text, out int shrinkMb) || shrinkMb <= 0) { ShowError("Inválido", "Digite um valor positivo em MB."); return; }
-            if (ChkEmergencyPreBoot.IsChecked != true && shrinkMb > _maxShrinkMb) { ShowError("Inválido", $"Máximo para redução normal: {_maxShrinkMb} MB (use Emergency para bypass)."); return; }
             OverlayShrink.Visibility = Visibility.Collapsed;
 
-            if (ChkEmergencyPreBoot.IsChecked == true)
-            {
-                var result = System.Windows.MessageBox.Show(
-                    $"🚨 EMERGENCY PRE-BOOT (WinRE)\n\n" +
-                    $"O KitLugia vai:\n" +
-                    $"1. Modificar o Windows RE via DISM ({shrinkMb}MB de shrink)\n" +
-                    $"2. Configurar boot automatico no WinRE\n" +
-                    $"3. REINICIAR o sistema\n\n" +
-                    $"Apos o boot, o WinRE executara o diskpart, reduzira {selected.DriveLetter}: em {shrinkMb}MB e criara a particao KITLUGIA.\n" +
-                    $"Quando terminar, o Windows reiniciara normalmente.\n\n" +
-                    $"Deseja continuar?",
-                    "Emergency Pre-Boot — KitLugia",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
+            var confirmHop = MessageBox.Show(
+                $"REDUÇÃO OFFLINE NTFS — HOP\n\n" +
+                $"Alvo: {selected.DriveLetter}:\\\nRedução solicitada: {shrinkMb:N0} MB\n\n" +
+                "O KitLugia usará o Linux mínimo integrado para realocar os arquivos NTFS fora do Windows. " +
+                "O processo cria uma entrada UEFI temporária e reinicia uma vez. " +
+                "Não desativa hibernação, não altera pagefile e não remove snapshots/pontos de restauração.\n\n" +
+                "Requisitos: UEFI, GPT, NTFS totalmente descriptografado e alimentação estável. " +
+                "Faça backup antes de continuar e não desligue o PC durante o processo.\n\nDeseja continuar?",
+                "Redução offline — Hop", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (confirmHop != MessageBoxResult.Yes) return;
 
-                if (result != MessageBoxResult.Yes) return;
-
-                StartCriticalOperation();
-                SetActionBusy(true, "Implantando Emergency WinRE...", active: _selectedPartition);
-
-                string epbTaskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Emergency Pre-Boot (WinRE)", "Partitions");
-                try
-                {
-                    (bool ok, string msg) = await EmergencyUEFIManager.DeployAsync(
-                        (int)selected.DiskIndex,
-                        (int)selected.Index,
-                        (long)selected.Size,
-                        selected.DriveLetter,
-                        shrinkMb,
-                        WinbootManager.WINBOOT_LABEL,
-                        UpdateProgress
-                    );
-
-                    if (!ok) throw new Exception(msg);
-
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(epbTaskId, true, "UEFI Recovery implantado");
-                    ShowSuccess("Sucesso", msg + "\n\nO sistema sera reiniciado AGORA.");
-
-                    await EmergencyUEFIManager.TriggerReboot();
-                }
-                catch (Exception ex)
-                {
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(epbTaskId, false, ex.Message);
-                    ShowError("Erro", ex.Message);
-                }
-                finally
-                {
-                    SetActionBusy(false);
-                    EndCriticalOperation();
-                    LoadDisks();
-                }
-                return;
-            }
-
-            SetActionBusy(true, "Redimensionando...", active: _selectedPartition);
-
-            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Reduzindo {selected.DriveLetter}", "Partitions");
-
+            StartCriticalOperation();
+            SetActionBusy(true, "Preparando redução offline Hop...", active: selected);
+            string hopTaskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Redução Hop {selected.DriveLetter}", "Partitions");
             try
             {
-                bool ok = await PartitionManager.ShrinkPartition(selected.DiskIndex, selected.Index, selected.DriveLetter, shrinkMb, UpdateProgress);
-                SetActionBusy(false);
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, ok, ok ? "Volume reduzido com sucesso" : "Falha ao reduzir volume");
-                if (ok) ShowSuccess("Sucesso", "Volume reduzido.");
-                else ShowOpError($"Não foi possível reduzir {selected.DriveLetter} em {shrinkMb} MB.");
+                var (ok, message) = await HopOfflineShrinkManager.PrepareAsync(
+                    selected.DriveLetter, shrinkMb, UpdateProgress);
+                Services.BackgroundTaskTracker.Instance.CompleteTask(hopTaskId, ok, message);
+                if (ok) ShowSuccess("Redução Hop preparada", message);
+                else ShowError("Não foi possível preparar a redução Hop", message);
             }
             catch (Exception ex)
             {
-                SetActionBusy(false);
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, ex.Message);
-                ShowError("Erro", ex.Message);
+                Services.BackgroundTaskTracker.Instance.CompleteTask(hopTaskId, false, ex.Message);
+                ShowError("Falha na redução Hop", ex.Message);
             }
-            LoadDisks();
+            finally
+            {
+                SetActionBusy(false);
+                EndCriticalOperation();
+                LoadDisks();
+            }
         }
 
-        private void ChkEmergencyPreBoot_Checked(object sender, RoutedEventArgs e) { TxtEmergencyWarning.Visibility = Visibility.Visible; }
-        private void ChkEmergencyPreBoot_Unchecked(object sender, RoutedEventArgs e) { TxtEmergencyWarning.Visibility = Visibility.Collapsed; }
+        private void BtnOpenWinpeTools_Click(object sender, RoutedEventArgs e)
+        {
+            if (Application.Current.MainWindow is MainWindow mainWindow)
+                mainWindow.NavigateToPage(PageType.WinpeTools);
+        }
 
+        private async void BtnExperimentalMft_Click(object sender, RoutedEventArgs e)
+        {
+            var selected = _selectedPartition;
+            if (selected == null || selected.IsUnallocated ||
+                !string.Equals(selected.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(selected.DriveLetter))
+            {
+                ShowError("Alvo inválido", "Selecione uma partição NTFS montada com letra de unidade.");
+                return;
+            }
+
+            var disk = _disks?.FirstOrDefault(d => d.Index == selected.DiskIndex);
+            if (disk == null || disk.HealthIsBad)
+            {
+                ShowError("Experimento bloqueado", disk == null
+                    ? "Não foi possível confirmar o disco físico da partição."
+                    : $"O disco reporta saúde '{disk.Health}'. Não é seguro tentar movimentar metadados NTFS.");
+                return;
+            }
+
+            char drive = char.ToUpperInvariant(selected.DriveLetter.TrimEnd(':')[0]);
+            string target = $"{drive}: (Disco {selected.DiskIndex}, partição {selected.Index})";
+            var first = MessageBox.Show(
+                $"⚠️ EXPERIMENTO DE ALTO RISCO\n\nAlvo: {target}\n\n" +
+                "O KitLugia tentará mover clusters de $MFT::$BITMAP com o Windows em execução. " +
+                "Uma falha, travamento ou desligamento pode corromper o NTFS, deixar a unidade inacessível " +
+                "ou causar perda de dados. Não há rollback seguro e o método não garante aumentar o limite de redução.\n\n" +
+                "Use SOMENTE em VM descartável com snapshot restaurável e backup integral. Não execute no disco de produção.\n\nDeseja continuar?",
+                "⚠️ Movimento experimental de metadados NTFS", MessageBoxButton.YesNo, MessageBoxImage.Error, MessageBoxResult.No);
+            if (first != MessageBoxResult.Yes) return;
+
+            string? typed = await ShowInputOverlay(
+                "CONFIRMAÇÃO DE ALTO RISCO",
+                $"Para confirmar que selecionou {target} e aceita o risco de perda de dados, digite exatamente:\n\nMOVER {drive}:",
+                "");
+            if (!string.Equals(typed?.Trim(), $"MOVER {drive}:", StringComparison.OrdinalIgnoreCase))
+            {
+                ShowError("Experimento cancelado", "A confirmação digitada não corresponde ao volume selecionado.");
+                return;
+            }
+
+            StartCriticalOperation();
+            SetActionBusy(true, $"Movendo $MFT::$BITMAP em {drive}: — não interrompa...", active: selected);
+            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Experimento $MFT {drive}:", "Partitions");
+            try
+            {
+                var result = await Task.Run(() =>
+                {
+                    long moved = NtfsMover.MoveDown(drive.ToString(), "$Mft::$BITMAP", 0.5, 900);
+                    return (Moved: moved, Failure: NtfsMover.LastFailure);
+                });
+                string message = $"Experimento em {target} concluído.\nClusters movidos: {result.Moved:N0}\n" +
+                    $"Detalhes/recusas: {(string.IsNullOrWhiteSpace(result.Failure) ? "nenhuma informada" : result.Failure)}\n\n" +
+                    "O método não remove VSS intencionalmente. Porém, uma corrupção do NTFS pode tornar arquivos e pontos de restauração inacessíveis. " +
+                    "O número de clusters movidos não garante que o limite de redução aumentou.";
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, message);
+                ShowSuccess("Experimento $MFT finalizado", message);
+            }
+            catch (Exception ex)
+            {
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, ex.Message);
+                ShowError("Falha no experimento $MFT", ex.Message);
+            }
+            finally
+            {
+                SetActionBusy(false);
+                EndCriticalOperation();
+                LoadDisks();
+            }
+        }
         private void BtnShrinkPercent_Click(object sender, RoutedEventArgs e) { if (sender is Button btn && int.TryParse(btn.Tag?.ToString(), out int percent)) { long targetMb = (_maxShrinkMb * percent) / 100; TxtShrinkMb.Text = targetMb.ToString(); } }
         private void BtnShrinkMax_Click(object sender, RoutedEventArgs e) => TxtShrinkMb.Text = _maxShrinkMb.ToString();
         private void BtnCancelShrink_Click(object sender, RoutedEventArgs e) => OverlayShrink.Visibility = Visibility.Collapsed;private void BtnExtend_Click(object sender, RoutedEventArgs e)
@@ -1003,7 +1066,7 @@ namespace KitLugia.GUI.Pages
                         }
                         else
                         {
-                            UpdateProgress(-1, "A vizinha não pode ser reduzida além do limite do Windows. Sugestão: marque 'Mesclar vizinha (DISM)' ou use Emergency Pre-Boot.");
+                    UpdateProgress(-1, "A vizinha não pode ser reduzida além do limite do Windows. Selecione a partição e use a redução offline Hop.");
                             SetActionBusy(false);
 
                             Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, "Falha ao transferir espaço");
@@ -1234,8 +1297,8 @@ namespace KitLugia.GUI.Pages
             BtnShrinkDiag.IsEnabled = false;
             BtnShrinkDiag.Content = "🔍 ANALISANDO...";
             TxtShrinkBlockerLabel.Text = "Bloqueador: analisando...";
-            TxtShrinkMaxLabel.Text = "Máx. encolhível: analisando...";
-            TxtStatusBar.Text = $"Analisando bloqueios do shrink em {drive}: (somente leitura)...";
+            TxtShrinkMaxLabel.Text = "Limite online do Windows: analisando...";
+            TxtStatusBar.Text = $"Analisando o volume {drive}: pelo Windows (somente leitura)...";
 
             try
             {
@@ -1254,11 +1317,11 @@ namespace KitLugia.GUI.Pages
                     ? "nenhum arquivo bloqueador reportado"
                     : $"{rep.Blocker.FilePath}  ({rep.Blocker.Kind}{(rep.Blocker.ClearableOnline ? "" : " — só offline")})";
                 TxtShrinkBlockerLabel.Text = "Bloqueador: " + blk;
-                TxtShrinkMaxLabel.Text = $"Máx. encolhível: {rep.MaxShrinkMb:N0} MB   |   Livre: {rep.FreePercent}";
+                TxtShrinkMaxLabel.Text = $"Limite online do Windows: {rep.MaxShrinkMb:N0} MB   |   Livre: {rep.FreePercent}";
 
                 BtnSaveShrinkReport.IsEnabled = true;
                 BtnCopyShrinkReport.IsEnabled = true;
-                TxtStatusBar.Text = $"Análise de {drive}: concluída — máx. encolhível {rep.MaxShrinkMb:N0} MB.";
+                TxtStatusBar.Text = $"Diagnóstico de {drive}: concluído — o limite online do Windows é {rep.MaxShrinkMb:N0} MB. O Hop usa o redimensionamento offline.";
                 Logger.Log($"[SHRINK-DIAG] {drive}: bloqueador={blk} maxMb={rep.MaxShrinkMb} " +
                            $"hiberfil={rep.HiberfilBytes} pagefile={rep.PagefileBytes}");
             }
@@ -1272,7 +1335,7 @@ namespace KitLugia.GUI.Pages
             {
                 _shrinkDiagBusy = false;
                 BtnShrinkDiag.IsEnabled = true;
-                BtnShrinkDiag.Content = "🔍 DIAGNOSTICAR BLOQUEIO";
+                BtnShrinkDiag.Content = "🔍 DIAGNOSTICAR VOLUME";
             }
         }
 
@@ -1310,317 +1373,5 @@ namespace KitLugia.GUI.Pages
 
 
         // ══════════════════════════════════════════════════════════════════
-        // DEEP SHRINK — método do hop (defrag + retry, ou cascata completa)
-        // ⚠️ O modo completo ALTERA o sistema. O modo "só defrag" não apaga nada.
-        // ══════════════════════════════════════════════════════════════════
-        private string _lastDeepReport = "";
-        private bool _deepBusy;
-
-        private async void BtnDeepShrink_Click(object sender, RoutedEventArgs e)
-        {
-            var r = MessageBox.Show(
-                "DEEP SHRINK (método hop)\n\n" +
-                "Este fluxo ALTERA o sistema:\n" +
-                "  • desliga a hibernação (powercfg /h off)\n" +
-                "  • remove o pagefile da configuração\n" +
-                "  • PODE APAGAR os pontos de restauração (vssadmin delete shadows)\n" +
-                "  • remove o journal USN\n" +
-                "  • roda defrag com até 4 tentativas (15 min)\n\n" +
-                "Os pontos de restauração NÃO voltam. Use numa VM com snapshot.\n\n" +
-                "Continuar?",
-                "Deep Shrink — confirmação",
-                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
-            if (r != MessageBoxResult.Yes) return;
-            await RunDeepShrinkAsync(allowDestructive: true, defragOnly: false);
-        }
-
-        private async void BtnDeepShrinkDefragOnly_Click(object sender, RoutedEventArgs e)
-        {
-            await RunDeepShrinkAsync(allowDestructive: false, defragOnly: true);
-        }
-
-        private async Task RunDeepShrinkAsync(bool allowDestructive, bool defragOnly)
-        {
-            if (_deepBusy) return;
-            _deepBusy = true;
-            BtnDeepShrink.IsEnabled = false;
-            BtnDeepShrinkDefragOnly.IsEnabled = false;
-            TxtDeepLog.Text = "";
-            char drive = _shrinkDiagDrive;
-
-            IProgress<string> progress = new Progress<string>(msg =>
-            {
-                TxtDeepLog.Text += msg + "\n";
-                TxtDeepLog.ScrollToEnd();
-                TxtStatusBar.Text = msg;
-            });
-
-            try
-            {
-                DeepShrink.RunResult result;
-                if (defragOnly)
-                {
-                    progress.Report($"Só defrag em {drive}: (não apaga nada)...");
-                    var (ok, before) = await DeepShrink.TryGetMaxShrinkMbAsync(drive);
-                    var step = await DeepShrink.InvokeDefragAsync(drive, before, progress);
-                    result = new DeepShrink.RunResult
-                    {
-                        Drive = drive,
-                        MaxShrinkMbStart = before,
-                        MaxShrinkMbEnd = step.MaxShrinkMbAfter
-                    };
-                    result.Steps.Add(step);
-                    result.BlockerAtEnd = (await ShrinkDiagnostics.AnalyzeAsync(drive)).Blocker?.FilePath ?? "";
-                    progress.Report(step.ToString());
-                }
-                else
-                {
-                    result = await DeepShrink.RunAsync(drive, allowDestructive, progress);
-                }
-
-                _lastDeepReport = result.ToText();
-                TxtDeepLog.Text += "\n" + result.ToText();
-                TxtDeepLog.ScrollToEnd();
-                BtnSaveDeepReport.IsEnabled = true;
-                TxtStatusBar.Text = $"Deep Shrink concluído: {result.MaxShrinkMbStart:N0} → {result.MaxShrinkMbEnd:N0} MB";
-                Logger.Log($"[DEEP-SHRINK] {drive}: {result.MaxShrinkMbStart} -> {result.MaxShrinkMbEnd} MB, " +
-                           $"bloqueador final={result.BlockerAtEnd}, offline={result.NeedsOffline}");
-            }
-            catch (Exception ex)
-            {
-                TxtDeepLog.Text += $"\nERRO: {ex.Message}\n";
-                TxtStatusBar.Text = $"Deep Shrink falhou: {ex.Message}";
-                Logger.Log($"[DEEP-SHRINK] Exceção: {ex}");
-            }
-            finally
-            {
-                _deepBusy = false;
-                BtnDeepShrink.IsEnabled = true;
-                BtnDeepShrinkDefragOnly.IsEnabled = true;
-            }
-        }
-
-        private void BtnSaveDeepReport_Click(object sender, RoutedEventArgs e)
-        {
-            if (string.IsNullOrWhiteSpace(_lastDeepReport)) return;
-            try
-            {
-                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                string file = Path.Combine(desktop, $"deep-shrink-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
-                File.WriteAllText(file, _lastDeepReport, new System.Text.UTF8Encoding(true));
-                TxtStatusBar.Text = $"Resultado salvo em: {file}";
-            }
-            catch (Exception ex) { TxtStatusBar.Text = $"Não foi possível salvar: {ex.Message}"; }
-        }
-
-        // ================================================================
-        // LAB HOP - metodos do repo hop (github.com/Arjun-Ingole/hop, MIT)
-        // Operam na PARTICAO SELECIONADA. Testar em VM com snapshot.
-        // ================================================================
-        private readonly System.Text.StringBuilder _hopLog = new();
-        private bool _hopBusy;
-
-        /// <summary>Letra do volume da particao selecionada; cai para o drive do sistema.</summary>
-        private char HopDrive()
-        {
-            if (GridPartitions.SelectedItem != null)
-            {
-                var raw = GridPartitions.SelectedItem.GetType()
-                    .GetProperty("DriveLetter")?.GetValue(GridPartitions.SelectedItem)?.ToString() ?? "";
-                raw = raw.Trim().TrimEnd(':');
-                if (raw.Length == 1 && char.IsLetter(raw[0])) return char.ToUpperInvariant(raw[0]);
-            }
-            var sys = (Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\").TrimEnd('\\', ':');
-            return string.IsNullOrEmpty(sys) ? 'C' : sys[0];
-        }
-
-        private void HopLog(string msg)
-        {
-            _hopLog.AppendLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
-            TxtHopLog.Text = _hopLog.ToString();
-            TxtHopLog.ScrollToEnd();
-        }
-
-        private async void BtnHopDiag_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            _hopBusy = true;
-            char d = HopDrive();
-            HopLog("Diagnostico (so leitura) em " + d + ": ...");
-            try { HopLog((await Task.Run(() => ShrinkDiagnostics.AnalyzeAsync(d))).ToText()); }
-            catch (Exception ex) { HopLog("ERRO: " + ex.Message); }
-            finally { _hopBusy = false; }
-        }
-
-        private async void BtnHopDefrag_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            _hopBusy = true;
-            char d = HopDrive();
-            HopLog("DEFRAG + RETRY em " + d + ": (nao apaga nada; ate 4 tentativas em 900s)...");
-            try
-            {
-                var (_, before) = await DeepShrink.TryGetMaxShrinkMbAsync(d);
-                HopLog("Limite antes: " + before.ToString("N0") + " MB");
-                var step = await DeepShrink.InvokeDefragAsync(d, before, new Progress<string>(HopLog));
-                HopLog(step.ToString());
-                var diag = await ShrinkDiagnostics.AnalyzeAsync(d);
-                HopLog("Bloqueador depois: " + (diag.Blocker?.FilePath ?? "(nenhum)"));
-            }
-            catch (Exception ex) { HopLog("ERRO: " + ex.Message); }
-            finally { _hopBusy = false; }
-        }
-
-        private async void BtnHopHiber_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            if (System.Windows.MessageBox.Show("Desligar a hibernacao? (reversivel com powercfg /h on)",
-                "Hibernacao", System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Question) != System.Windows.MessageBoxResult.Yes) return;
-            _hopBusy = true;
-            try
-            {
-                var (rc, outp) = await Task.Run(() => RunHopCmd("powercfg.exe", "/h off"));
-                HopLog("powercfg /h off -> rc=" + rc + " " + outp.Trim());
-            }
-            catch (Exception ex) { HopLog("ERRO: " + ex.Message); }
-            finally { _hopBusy = false; }
-        }
-
-        private async void BtnHopPagefile_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            char d = HopDrive();
-            if (System.Windows.MessageBox.Show("Remover o pagefile de " + d + ": do registro PagingFiles?\n" +
-                "(efetivo apos reboot; reversivel - o valor ANTES fica no log)",
-                "Pagefile", System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Warning) != System.Windows.MessageBoxResult.Yes) return;
-            _hopBusy = true;
-            try
-            {
-                var raw = typeof(OnlineShrinkManager)
-                    .GetMethod("ReadPagingFilesRaw", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?
-                    .Invoke(null, null) as List<string>;
-                HopLog("PagingFiles ANTES: " + string.Join(" | ", raw ?? new List<string>()));
-                var ok = typeof(OnlineShrinkManager)
-                    .GetMethod("DisablePagefile", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?
-                    .Invoke(null, new object[] { d.ToString() });
-                HopLog(ok is true ? "Pagefile removido do registro." : "Falhou - ver o log do Kit.");
-            }
-            catch (Exception ex) { HopLog("ERRO: " + ex.Message); }
-            finally { _hopBusy = false; }
-        }
-
-        private async void BtnHopVss_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            char d = HopDrive();
-            if (System.Windows.MessageBox.Show(
-                "APAGAR TODOS os pontos de restauracao de " + d + ":?\n\n" +
-                "ISSO E IRREVERSIVEL. So continue numa VM com snapshot.",
-                "VSS - irreversivel", System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Stop, System.Windows.MessageBoxResult.No)
-                != System.Windows.MessageBoxResult.Yes) return;
-            _hopBusy = true;
-            try
-            {
-                var (rc, outp) = await Task.Run(() => RunHopCmd("vssadmin.exe", "delete shadows /for=" + d + ": /all /quiet"));
-                HopLog("vssadmin delete shadows -> rc=" + rc + "\n" + outp.Trim());
-            }
-            catch (Exception ex) { HopLog("ERRO: " + ex.Message); }
-            finally { _hopBusy = false; }
-        }
-
-        private async void BtnHopUsn_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            char d = HopDrive();
-            if (System.Windows.MessageBox.Show("Remover o journal USN de " + d + ":? (o Windows recria sozinho)",
-                "USN Journal", System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Question) != System.Windows.MessageBoxResult.Yes) return;
-            _hopBusy = true;
-            try
-            {
-                var (rc, outp) = await Task.Run(() => RunHopCmd("fsutil.exe", "usn deletejournal /d " + d + ":"));
-                HopLog("fsutil usn deletejournal -> rc=" + rc + " " + outp.Trim());
-            }
-            catch (Exception ex) { HopLog("ERRO: " + ex.Message); }
-            finally { _hopBusy = false; }
-        }
-
-        // NUCLEAR: NtfsMover.MoveDown (FSCTL_MOVE_FILE). Risco de volume inmontavel.
-        private async void BtnHopNuclear_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopBusy) { HopLog("ocupado"); return; }
-            char d = HopDrive();
-            if (System.Windows.MessageBox.Show(
-                "METODO NUCLEAR - NtfsMove::MoveDown\n\n" +
-                "Move os clusters de $Mft::$BITMAP (metadado NTFS) do fim do disco\n" +
-                "para o inicio, via FSCTL_MOVE_FILE - escrita direta em clusters.\n\n" +
-                "SE FALHAR NO MEIO, O VOLUME PODE FICAR INMONTAVEL.\n" +
-                "Nao ha chkdsk que garanta recuperacao.\n\n" +
-                "Confirme que esta numa VM com snapshot tirado AGORA.",
-                "NUCLEAR - confirmacao 1/2", System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Stop, System.Windows.MessageBoxResult.No)
-                != System.Windows.MessageBoxResult.Yes) return;
-            if (System.Windows.MessageBox.Show("Ultima chance.\n\nExecutar mesmo assim?",
-                "NUCLEAR - confirmacao 2/2", System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Stop, System.Windows.MessageBoxResult.No)
-                != System.Windows.MessageBoxResult.Yes) return;
-
-            _hopBusy = true;
-            BtnHopNuclear.IsEnabled = false;
-            try
-            {
-                var (_, before) = await DeepShrink.TryGetMaxShrinkMbAsync(d);
-                HopLog("NUCLEAR em " + d + ": - limite antes: " + before.ToString("N0") + " MB");
-                string stream = "\\$Mft::$BITMAP";
-                HopLog("Movendo " + stream + " para o inicio do disco...");
-                long moved = await Task.Run(() => NtfsMover.MoveDown(d + ":", stream, 0.98, 600));
-                HopLog("Clusters movidos: " + moved);
-                if (!string.IsNullOrEmpty(NtfsMover.LastFailure))
-                    HopLog("Falhas parciais: " + NtfsMover.LastFailure);
-                var (_, after) = await DeepShrink.TryGetMaxShrinkMbAsync(d);
-                HopLog("Limite depois: " + after.ToString("N0") + " MB");
-            }
-            catch (Exception ex)
-            {
-                HopLog("ERRO NUCLEAR: " + ex.Message);
-                Logger.Log("[HOP-NUCLEAR] " + ex);
-            }
-            finally
-            {
-                _hopBusy = false;
-                BtnHopNuclear.IsEnabled = true;
-            }
-        }
-
-        private void BtnHopSave_Click(object sender, RoutedEventArgs e)
-        {
-            if (_hopLog.Length == 0) { HopLog("nada para salvar"); return; }
-            try
-            {
-                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                string file = Path.Combine(desktop, "hop-lab-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
-                File.WriteAllText(file, _hopLog.ToString(), new System.Text.UTF8Encoding(true));
-                HopLog("Salvo em: " + file);
-            }
-            catch (Exception ex) { HopLog("Nao foi possivel salvar: " + ex.Message); }
-        }
-
-        private static (int rc, string output) RunHopCmd(string file, string args)
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo(file, args)
-            {
-                RedirectStandardOutput = true, RedirectStandardError = true,
-                UseShellExecute = false, CreateNoWindow = true
-            };
-            using var p = System.Diagnostics.Process.Start(psi);
-            if (p == null) return (-1, "");
-            string o = p.StandardOutput.ReadToEnd(), er = p.StandardError.ReadToEnd();
-            p.WaitForExit(120000);
-            return (p.ExitCode, o + (string.IsNullOrWhiteSpace(er) ? "" : "\n" + er));
-        }
-
     }
 }

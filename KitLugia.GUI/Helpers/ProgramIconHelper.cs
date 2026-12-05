@@ -325,12 +325,13 @@ namespace KitLugia.GUI.Helpers
                         IntPtr hr = SHGetFileInfo(cleanPath, 0, ref shfi, (uint)Marshal.SizeOf(shfi), flags2);
                         if (hr != IntPtr.Zero && shfi.hIcon != IntPtr.Zero)
                         {
-                            using (var icon = System.Drawing.Icon.FromHandle(shfi.hIcon))
+                            try
                             {
+                                using var icon = System.Drawing.Icon.FromHandle(shfi.hIcon);
                                 var bmp = IconToBitmapSource(icon);
-                                DestroyIcon(shfi.hIcon);
                                 if (bmp != null) result = bmp;
                             }
+                            finally { DestroyIcon(shfi.hIcon); }
                         }
                     }
                     catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -350,8 +351,12 @@ namespace KitLugia.GUI.Helpers
                         var handle = ExtractAssociatedIcon(IntPtr.Zero, sb, ref index);
                         if (handle != IntPtr.Zero)
                         {
-                            using (var icon = System.Drawing.Icon.FromHandle(handle))
-                            result = IconToBitmapSource(icon);
+                            try
+                            {
+                                using var icon = System.Drawing.Icon.FromHandle(handle);
+                                result = IconToBitmapSource(icon);
+                            }
+                            finally { DestroyIcon(handle); }
                         }
                     }
                     catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -715,16 +720,17 @@ namespace KitLugia.GUI.Helpers
                     IntPtr result = SHGetFileInfo(imageres, 0, ref shfi, (uint)Marshal.SizeOf(shfi), SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
                     if (result != IntPtr.Zero && shfi.hIcon != IntPtr.Zero)
                     {
-                        using (var icon = System.Drawing.Icon.FromHandle(shfi.hIcon))
+                        try
                         {
+                            using var icon = System.Drawing.Icon.FromHandle(shfi.hIcon);
                             var bmp = IconToBitmapSource(icon);
-                            DestroyIcon(shfi.hIcon);
                             if (bmp != null)
                             {
                                 _genericIcon = bmp;
                                 return bmp;
                             }
                         }
+                        finally { DestroyIcon(shfi.hIcon); }
                     }
                 }
             }

@@ -1,4 +1,4 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -672,20 +672,14 @@ namespace KitLugia.Core
         {
             var tweaks = new Dictionary<string, string>();
 
-            // Timer Coalescing: so vale desligar quando a carga REAL de DPC e relevante.
-            tweaks["TimerCoalescing"] = baseline.DpcPercent > 0.5 ? "AGGRESSIVE_0" : "DEFAULT";
+            // Não sugerir gravações genéricas em timer coalescing, SystemResponsiveness
+            // ou GlobalTimerResolutionRequests: não são um mecanismo universal de
+            // latência e podem não ter efeito no processo/jogo alvo.
+            if (hardware.CpuCores >= 6 && baseline.SampleCount >= 20)
+                tweaks["CoreParking"] = "TEST_AC_100";
 
-            // Win32PrioritySeparation pelo numero real de cores logicos.
-            tweaks["Win32PrioritySeparation"] = hardware.CpuCores >= 8 ? "0x26"
-                                              : hardware.CpuCores >= 4 ? "0x1A"
-                                              : "0x18";
-
-            tweaks["CoreParking"] = hardware.CpuCores >= 6 ? "DISABLE" : "ENABLE";
-            tweaks["SystemResponsiveness"] = "0";
-
-            // GPU detectada de verdade (Win32_VideoController), nao por lista simulada de drivers.
-            if (hardware.HasNvidia) tweaks["NvidiaOptimizations"] = "APPLY";
-            if (hardware.IsWindows11) tweaks["Win11Optimizations"] = "APPLY";
+            if (baseline.DpcPercent >= 0.5 || baseline.IsrPercent >= 0.5)
+                tweaks["DriverAnalysis"] = "ETW";
 
             return tweaks;
         }
@@ -701,8 +695,8 @@ namespace KitLugia.Core
             // O numero que domina a responsividade e a quantizacao do timer.
             if (baseline.TimerResolutionMs >= 15.0)
             {
-                rec.Add($"🔴 Resolucao do timer em {baseline.TimerResolutionMs:F2} ms (padrao do Windows): a thread so acorda no proximo tick, entao o despertar fica preso em ~{wakeMs:F2} ms.");
-                rec.Add($"💡 O Windows suporta ate {baseline.TimerFinestMs:F2} ms. Ativar 'Global Timer Resolution Requests' (perfil CONSERVADOR ou acima) derruba a latencia de resposta de entrada.");
+                rec.Add($"ℹ️ Resolução atual do timer: {baseline.TimerResolutionMs:F2} ms. A sonda Sleep(1) pode acordar no próximo tick (~{wakeMs:F2} ms); isso descreve o despertar desta thread, não o input lag do jogo.");
+                rec.Add($"💡 timeBeginPeriod é uma solicitação por processo desde Windows 10 2004. O jogo precisa solicitar a resolução de que necessita e o Windows precisa honrar esse pedido; uma chave global de Registro não substitui isso.");
             }
             else if (baseline.TimerResolutionMs > 1.0)
             {
@@ -764,80 +758,11 @@ namespace KitLugia.Core
         {
             try
             {
-                Logger.Log("Iniciando otimização automática baseada em análise...");
-
-                // Gera relatório
-                var report = await GenerateOptimizationReportAsync(cancellationToken);
-
-                // Aplica tweaks recomendados
-                int appliedCount = 0;
-                var results = new List<string>();
-
-                foreach (var tweak in report.SuggestedTweaks)
-                {
-                    if (cancellationToken.IsCancellationRequested) break;
-
-                    try
-                    {
-                        switch (tweak.Key)
-                        {
-                            case "TimerCoalescing":
-                                if (tweak.Value == "AGGRESSIVE_0")
-                                {
-                                    SystemTweaks.DisableTimerCoalescing();
-                                    appliedCount++;
-                                }
-                                break;
-
-                            case "CoreParking":
-                                if (tweak.Value == "DISABLE")
-                                {
-                                    SystemTweaks.DisableCoreParking();
-                                    appliedCount++;
-                                }
-                                break;
-
-                            case "SystemResponsiveness":
-                                SystemTweaks.OptimizeSystemResponsiveness();
-                                appliedCount++;
-                                break;
-
-                            case "Win11Optimizations":
-                                if (tweak.Value == "APPLY")
-                                {
-                                    SystemTweaks.OptimizeEnergySaver();
-                                    appliedCount++;
-                                }
-                                break;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        results.Add($"❌ {tweak.Key}: {ex.Message}");
-                    }
-                }
-
-                // Aguarda sistema estabilizar
-                await Task.Delay(2000, cancellationToken);
-
-                // Mede novamente
-                var afterMeasurement = await MeasureLatencyAsync(5, cancellationToken);
-
-                double improvement = report.Baseline.AvgLatencyUs > 0
-                    ? ((report.Baseline.AvgLatencyUs - afterMeasurement.AvgLatencyUs) / report.Baseline.AvgLatencyUs) * 100
-                    : 0;
-                
-                string message = $"Otimização concluída!\n\n" +
-                               $"Tweaks aplicados: {appliedCount}\n" +
-                               $"Latência antes: {report.Baseline.AvgLatencyUs:F2}µs\n" +
-                               $"Latência depois: {afterMeasurement.AvgLatencyUs:F2}µs\n" +
-                               $"Melhoria: {improvement:F1}%\n" +
-                               $"DPC: {afterMeasurement.DpcPercent:F2}% | ISR: {afterMeasurement.IsrPercent:F2}% | timer: {afterMeasurement.TimerResolutionMs:F2}ms\n\n" +
-                               $"Recomendações:\n{report.Recommendation}";
-
-                Logger.Log($"Auto-otimização concluída. Melhoria: {improvement:F1}%");
-
-                return (true, message, afterMeasurement);
+                // Mantém um único caminho de aplicação: teste A/B real, reversível
+                // e limitado ao Core Parking AC. Não aplica valores de registro
+                // especulativos nem contabiliza chamadas que engoliram exceções.
+                var result = await RunIntelligentBenchmarkAsync(null, cancellationToken).ConfigureAwait(false);
+                return (result.Success, result.Report, result.Best.Measurement);
             }
             catch (Exception ex)
             {
@@ -854,15 +779,6 @@ namespace KitLugia.Core
         {
             public string Name { get; set; } = "";
             public string Description { get; set; } = "";
-            public int Win32Priority { get; set; }
-            public bool DisableCoreParking { get; set; }
-            public bool DisableTimerCoalescing { get; set; }
-            public bool OptimizeInputQueue { get; set; }
-            public bool EnableGlobalTimer { get; set; }
-            public bool OptimizeSystemResponsiveness { get; set; }
-            public bool DisableNetworkThrottling { get; set; }
-            public bool DisableGdiScaling { get; set; }
-            public bool DisablePowerThrottling { get; set; }
         }
 
         public class BenchmarkResult
@@ -873,384 +789,133 @@ namespace KitLugia.Core
             public bool IsStable { get; set; }
         }
 
-        public class SystemStateSnapshot
-        {
-            public bool CoreParking { get; set; }
-            public bool TimerCoalescing { get; set; }
-            public bool InputQueue { get; set; }
-            public bool GlobalTimer { get; set; }
-            public bool SystemResponsiveness { get; set; }
-            public bool NetworkThrottling { get; set; }
-            public bool GdiScaling { get; set; }
-            public bool PowerThrottling { get; set; }
-            public int Win32Priority { get; set; }
-        }
-
-        private static SystemStateSnapshot SaveCurrentState()
-        {
-            var status = SystemTweaks.CheckGamingLatencyStatus();
-            return new SystemStateSnapshot
-            {
-                CoreParking = status["CoreParking"],
-                TimerCoalescing = status["TimerCoalescing"],
-                InputQueue = status["InputQueue"],
-                GlobalTimer = status["GlobalTimerResolution"],
-                SystemResponsiveness = status["SystemResponsiveness"],
-                NetworkThrottling = SystemTweaks.IsNetworkThrottlingDisabled(),
-                GdiScaling = SystemTweaks.IsGdiScalingDisabled(),
-                PowerThrottling = SystemTweaks.IsPowerThrottlingDisabled(),
-                Win32Priority = GetCurrentWin32Priority()
-            };
-        }
-
-        private static int GetCurrentWin32Priority()
-        {
-            try
-            {
-                var value = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 24);
-                return value is int intVal ? intVal : 24;
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return 24; }
-        }
-
-        private static void RestoreState(SystemStateSnapshot state)
-        {
-            try
-            {
-                // Restore Core Parking
-                if (state.CoreParking)
-                    SystemTweaks.DisableCoreParking();
-                else
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\0cc5b647-c1df-4637-891a-dec35c318583", true);
-                    key?.SetValue("Attributes", 1, RegistryValueKind.DWord);
-                }
-
-                // Restore Timer Coalescing
-                if (!state.TimerCoalescing)
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", true);
-                    key?.DeleteValue("CoalescingTimerInterval", false);
-                }
-
-                // Restore Input Queue
-                if (!state.InputQueue)
-                {
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 100, RegistryValueKind.DWord);
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 100, RegistryValueKind.DWord);
-                }
-
-                // Restore Global Timer
-                if (!state.GlobalTimer)
-                {
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "GlobalTimerResolutionRequests", 0, RegistryValueKind.DWord);
-                }
-
-                // Restore System Responsiveness
-                if (!state.SystemResponsiveness)
-                {
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20, RegistryValueKind.DWord);
-                }
-
-                // Restore Win32Priority
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", state.Win32Priority, RegistryValueKind.DWord);
-
-                Logger.Log("Estado do sistema restaurado");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("RestoreState", ex.Message);
-            }
-        }
-
-        private static void ResetToDefaults()
-        {
-            try
-            {
-                // Reverte todos os tweaks para padrão
-                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\0cc5b647-c1df-4637-891a-dec35c318583", true))
-                    key?.SetValue("Attributes", 1, RegistryValueKind.DWord);
-
-                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", true))
-                    key?.DeleteValue("CoalescingTimerInterval", false);
-
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 100, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 100, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "GlobalTimerResolutionRequests", 0, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 24, RegistryValueKind.DWord);
-
-                Logger.Log("Sistema resetado para valores padrão");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ResetToDefaults", ex.Message);
-            }
-        }
-
-        private static void ApplyProfile(BenchmarkProfile profile)
-        {
-            try
-            {
-                // Win32Priority
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", profile.Win32Priority, RegistryValueKind.DWord);
-
-                // Core Parking
-                if (profile.DisableCoreParking)
-                    SystemTweaks.DisableCoreParking();
-
-                // Timer Coalescing
-                if (profile.DisableTimerCoalescing)
-                    SystemTweaks.DisableTimerCoalescing();
-
-                // Input Queue
-                if (profile.OptimizeInputQueue)
-                    SystemTweaks.OptimizeInputQueue();
-
-                // Global Timer
-                if (profile.EnableGlobalTimer)
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "GlobalTimerResolutionRequests", 1, RegistryValueKind.DWord);
-
-                // System Responsiveness
-                if (profile.OptimizeSystemResponsiveness)
-                    SystemTweaks.OptimizeSystemResponsiveness();
-
-                // Network Throttling
-                if (profile.DisableNetworkThrottling)
-                    SystemTweaks.DisableNetworkThrottling();
-
-                // GDI Scaling
-                if (profile.DisableGdiScaling)
-                    SystemTweaks.DisableGdiScaling();
-
-                // Power Throttling
-                if (profile.DisablePowerThrottling)
-                    SystemTweaks.DisablePowerThrottling();
-
-                Logger.Log($"Perfil '{profile.Name}' aplicado");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError($"ApplyProfile_{profile.Name}", ex.Message);
-            }
-        }
-
         public static async Task<(bool Success, List<BenchmarkResult> Results, BenchmarkResult Best, string Report)> RunIntelligentBenchmarkAsync(
             IProgress<string>? progress = null, 
             CancellationToken cancellationToken = default)
         {
             var results = new List<BenchmarkResult>();
-            SystemStateSnapshot? originalState = null;
-
+            bool adjustmentApplied = false;
+            bool keepAdjustment = false;
+            string adjustmentMessage = "";
             try
             {
-                progress?.Report("Salvando estado atual...");
-                originalState = SaveCurrentState();
+                progress?.Report("Medindo o estado atual: despertar do scheduler, DPC/ISR e timer...");
+                var baseline = await MeasureLatencyAsync(8, cancellationToken).ConfigureAwait(false);
+                var baselineResult = CreateBenchmarkResult("ATUAL", "Configuração original do plano de energia", baseline);
+                results.Add(baselineResult);
 
-                // Define perfis de teste
-                var profiles = new List<BenchmarkProfile>
+                progress?.Report($"Estado atual: despertar {baseline.AvgLatencyUs / 1000.0:F2} ms | DPC {baseline.DpcPercent:F2}% | ISR {baseline.IsrPercent:F2}%.");
+
+                bool canApply = GamingLatencyPowerProfile.TryApplyAcLowLatency(out adjustmentApplied, out adjustmentMessage);
+                if (canApply && adjustmentApplied)
                 {
-                    new BenchmarkProfile
+                    try
                     {
-                        Name = "PADRÃO",
-                        Description = "Configurações originais do Windows",
-                        Win32Priority = 24,
-                        DisableCoreParking = false,
-                        DisableTimerCoalescing = false,
-                        OptimizeInputQueue = false,
-                        EnableGlobalTimer = false,
-                        OptimizeSystemResponsiveness = false,
-                        DisableNetworkThrottling = false,
-                        DisableGdiScaling = false,
-                        DisablePowerThrottling = false
-                    },
-                    new BenchmarkProfile
-                    {
-                        Name = "CONSERVADOR",
-                        Description = "Otimizações seguras, mínimo risco",
-                        Win32Priority = 26,
-                        DisableCoreParking = true,
-                        DisableTimerCoalescing = false,
-                        OptimizeInputQueue = true,
-                        EnableGlobalTimer = true,
-                        OptimizeSystemResponsiveness = true,
-                        DisableNetworkThrottling = false,
-                        DisableGdiScaling = false,
-                        DisablePowerThrottling = false
-                    },
-                    new BenchmarkProfile
-                    {
-                        Name = "EQUILIBRADO",
-                        Description = "Balanceamento performance/estabilidade",
-                        Win32Priority = 38,
-                        DisableCoreParking = true,
-                        DisableTimerCoalescing = true,
-                        OptimizeInputQueue = true,
-                        EnableGlobalTimer = true,
-                        OptimizeSystemResponsiveness = true,
-                        DisableNetworkThrottling = true,
-                        DisableGdiScaling = true,
-                        DisablePowerThrottling = true
-                    },
-                    new BenchmarkProfile
-                    {
-                        Name = "AGRESSIVO",
-                        Description = "Máxima performance, tweaks avançados",
-                        Win32Priority = 42,
-                        DisableCoreParking = true,
-                        DisableTimerCoalescing = true,
-                        OptimizeInputQueue = true,
-                        EnableGlobalTimer = true,
-                        OptimizeSystemResponsiveness = true,
-                        DisableNetworkThrottling = true,
-                        DisableGdiScaling = true,
-                        DisablePowerThrottling = true
+                        progress?.Report("Teste A/B: Core Parking mínimo AC em 100% (valor original salvo para reversão)...");
+                        await Task.Delay(1500, cancellationToken).ConfigureAwait(false);
+                        var candidate = await MeasureLatencyAsync(8, cancellationToken).ConfigureAwait(false);
+                        var candidateResult = CreateBenchmarkResult("CORE PARKING AC 100%", "Todos os núcleos disponíveis no plano AC", candidate);
+                        results.Add(candidateResult);
+
+                        bool countersAcceptable = !baseline.HasDpcData ||
+                            (candidate.HasDpcData &&
+                             candidate.DpcPercent <= baseline.DpcPercent + 0.25 &&
+                             candidate.IsrPercent <= baseline.IsrPercent + 0.25);
+                        bool measurableGain = baseline.SampleCount >= 20 && candidate.SampleCount >= 20 &&
+                            baseline.AvgLatencyUs > 0 &&
+                            candidate.AvgLatencyUs <= baseline.AvgLatencyUs * 0.97 &&
+                            (baseline.P95LatencyUs <= 0 || candidate.P95LatencyUs <= baseline.P95LatencyUs * 1.03) &&
+                            countersAcceptable;
+
+                        if (measurableGain)
+                        {
+                            keepAdjustment = true;
+                            adjustmentMessage = $"Ajuste mantido: despertar médio melhorou de {baseline.AvgLatencyUs / 1000.0:F2} ms para {candidate.AvgLatencyUs / 1000.0:F2} ms, sem regressão relevante nos contadores DPC/ISR. O backup permite reverter.";
+                        }
+                        else
+                        {
+                            adjustmentMessage = "O teste não demonstrou ganho consistente (média/P95/DPC/ISR). O Kit restaurou automaticamente o valor original do plano de energia.";
+                        }
                     }
-                };
-
-                // Testa cada perfil
-                foreach (var profile in profiles)
-                {
-                    if (cancellationToken.IsCancellationRequested) break;
-
-                    progress?.Report($"Testando perfil: {profile.Name}...");
-                    
-                    // Reseta para padrão e aplica perfil
-                    ResetToDefaults();
-                    await Task.Delay(500, cancellationToken); // Aguarda estabilizar
-                    ApplyProfile(profile);
-                    await Task.Delay(1000, cancellationToken); // Aguarda aplicar
-
-                    // Mede performance
-                    var measurement = await MeasureLatencyAsync(8, cancellationToken);
-                    
-                    // Score real: latencia de despertar (menor = melhor) atenuada pela
-                    // carga de DPC/ISR medida na MESMA janela (maior = pior).
-                    double baseScore = 1_000_000.0 / (measurement.AvgLatencyUs + 50.0);
-                    double loadFactor = 1.0 + (measurement.DpcPercent + measurement.IsrPercent) / 100.0 * 10.0;
-                    double score = baseScore / loadFactor;
-                    // Estavel = amostras suficientes + variacao relativa baixa (CV < 1.0).
-                    bool isStable = measurement.SampleCount >= 20 && measurement.AvgLatencyUs > 0 &&
-                                    (measurement.StdDevLatencyUs / measurement.AvgLatencyUs) < 1.0;
-
-                    var result = new BenchmarkResult
+                    finally
                     {
-                        Profile = profile,
-                        Measurement = measurement,
-                        Score = score,
-                        IsStable = isStable
-                    };
-
-                    results.Add(result);
-                    progress?.Report($"{profile.Name}: despertar {measurement.AvgLatencyUs:F1}us | DPC {measurement.DpcPercent:F2}% | ISR {measurement.IsrPercent:F2}% (Score: {score:F0})");
-                    
-                    Logger.Log($"Benchmark {profile.Name}: despertar={measurement.AvgLatencyUs:F2}us, DPC={measurement.DpcPercent:F2}%, ISR={measurement.IsrPercent:F2}%, timer={measurement.TimerResolutionMs:F2}ms, Score={score:F2}, Estavel={isStable}");
+                        if (!keepAdjustment)
+                        {
+                            bool restored = GamingLatencyPowerProfile.TryRestore(out string restoreMessage);
+                            if (!restored) adjustmentMessage += " ATENÇÃO: " + restoreMessage;
+                        }
+                    }
                 }
-
-                // Cancelado no meio do caminho: nao escolhe perfil nenhum e devolve o
-                // estado que o usuario tinha antes (antes aplicava um 'melhor' parcial).
-                if (cancellationToken.IsCancellationRequested || results.Count == 0)
+                else if (!canApply)
                 {
-                    if (originalState != null) RestoreState(originalState);
-                    return (false, results, new BenchmarkResult(), "Benchmark cancelado - configuracoes originais restauradas.");
+                    adjustmentMessage = string.IsNullOrWhiteSpace(adjustmentMessage)
+                        ? "Nenhum ajuste automático foi aplicado."
+                        : adjustmentMessage;
+                }
+                else
+                {
+                    adjustmentMessage = string.IsNullOrWhiteSpace(adjustmentMessage)
+                        ? "Core Parking AC já está em 100%; nenhum ajuste adicional foi necessário."
+                        : adjustmentMessage;
                 }
 
-                // Encontra o melhor perfil (maior score entre os estaveis)
-                var validResults = results.Where(r => r.IsStable).ToList();
-                if (validResults.Count == 0) validResults = results; // Se nenhum estavel, usa todos
+                cancellationToken.ThrowIfCancellationRequested();
 
-                var best = validResults.OrderByDescending(r => r.Score).First();
-
-                // Gera relatório
-                var report = GenerateBenchmarkReport(results, best, originalState);
-
-                // Restaura o melhor perfil
-                progress?.Report($"Aplicando melhor perfil: {best.Profile.Name}...");
-                ResetToDefaults();
-                await Task.Delay(500, cancellationToken);
-                ApplyProfile(best.Profile);
-
+                var best = keepAdjustment && results.Count > 1 ? results[1] : baselineResult;
+                var report = GenerateMeasuredAdjustmentReport(baseline, results.Count > 1 ? results[1].Measurement : null,
+                    keepAdjustment, adjustmentMessage);
+                progress?.Report(keepAdjustment ? "Ajuste validado e mantido." : "Análise concluída; nenhuma alteração sem ganho foi mantida.");
+                Logger.Log($"Latency A/B concluído: mantido={keepAdjustment}; baseline={baseline.AvgLatencyUs:F1}us; candidate={(results.Count > 1 ? results[1].Measurement.AvgLatencyUs : 0):F1}us.");
                 return (true, results, best, report);
             }
             catch (Exception ex)
             {
                 Logger.LogError("RunIntelligentBenchmark", ex.Message);
-                
-                // Restaura estado original em caso de erro
-                if (originalState != null)
-                {
-                    RestoreState(originalState);
-                }
-                
+                if (adjustmentApplied && !keepAdjustment)
+                    GamingLatencyPowerProfile.TryRestore(out _);
                 return (false, results, new BenchmarkResult(), $"Erro no benchmark: {ex.Message}");
             }
         }
 
-        private static string GenerateBenchmarkReport(List<BenchmarkResult> results, BenchmarkResult best, SystemStateSnapshot original)
+        private static BenchmarkResult CreateBenchmarkResult(string name, string description, LatencyMeasurement measurement)
         {
-            var sb = new System.Text.StringBuilder(4096);
-            sb.AppendLine("┌──────────────────────────────────────────────────────────────┐");
-            sb.AppendLine("│  LATENCIA - MEDICAO REAL (nenhum valor estimado)             │");
-            sb.AppendLine("└──────────────────────────────────────────────────────────────┘");
-            sb.AppendLine("Fontes: NtQuerySystemInformation(8/23/2) + NtQueryTimerResolution");
-            sb.AppendLine("        + sonda de despertar QPC (QueryPerformanceCounter + Sleep 1ms)");
-            sb.AppendLine();
-            sb.AppendLine($"{"Perfil",-14}│{"Despertar",-16}│{"P95",-9}│{"Max",-9}│{"DPC%",-6}│{"ISR%",-6}│{"Score",-6}");
-            sb.AppendLine("──────────────┼────────────────┼─────────┼─────────┼──────┼──────┼──────");
-
-            foreach (var r in results)
+            double score = measurement.AvgLatencyUs > 0 ? 1_000_000.0 / measurement.AvgLatencyUs : 0;
+            bool stable = measurement.SampleCount >= 20 && measurement.AvgLatencyUs > 0 &&
+                          measurement.StdDevLatencyUs / measurement.AvgLatencyUs < 1.0;
+            return new BenchmarkResult
             {
-                string marker = r.Profile.Name == best.Profile.Name ? "★" : " ";
-                string wake = $"{r.Measurement.AvgLatencyUs / 1000.0:F2} ms";
-                string p95 = $"{r.Measurement.P95LatencyUs / 1000.0:F2} ms";
-                string max = $"{r.Measurement.MaxLatencyUs / 1000.0:F2} ms";
-                string dpc = $"{r.Measurement.DpcPercent:F2}";
-                string isr = $"{r.Measurement.IsrPercent:F2}";
-                string score = $"{r.Score:F0}";
-                sb.AppendLine($"{marker + r.Profile.Name,-14}│{wake,-16}│{p95,-9}│{max,-9}│{dpc,-6}│{isr,-6}│{score,-6}");
-            }
-
-            sb.AppendLine();
-            sb.AppendLine($"🏆 MELHOR PERFIL: {best.Profile.Name} - {best.Profile.Description}");
-
-            var baseline = results.FirstOrDefault(r => r.Profile.Name == "PADRÃO");
-            if (baseline != null && baseline.Measurement.AvgLatencyUs > 0)
-            {
-                double delta = CalculateImprovement(baseline, best);
-                sb.AppendLine(delta > 0.5
-                    ? $"✅ Despertar {delta:F1}% mais rapido que o perfil PADRAO ({baseline.Measurement.AvgLatencyUs / 1000.0:F2} ms -> {best.Measurement.AvgLatencyUs / 1000.0:F2} ms)."
-                    : $"⚠️ Diferenca dentro do ruido (~{Math.Abs(delta):F1}%) - o ganho real vem da resolucao do timer.");
-            }
-
-            var b = best.Measurement;
-            sb.AppendLine();
-            sb.AppendLine("Numeros do melhor perfil:");
-            sb.AppendLine($"   • Despertar: min {b.MinLatencyUs / 1000.0:F2} ms | media {b.AvgLatencyUs / 1000.0:F2} ms | p95 {b.P95LatencyUs / 1000.0:F2} ms | max {b.MaxLatencyUs / 1000.0:F2} ms ({b.SampleCount} amostras)");
-            sb.AppendLine($"   • Resolucao do timer: {b.TimerResolutionMs:F2} ms (minima suportada {b.TimerFinestMs:F2} ms)");
-            if (b.HasDpcData)
-                sb.AppendLine($"   • DPC: {b.DpcPercent:F2}% da CPU ({b.DpcTimeUs:F0} us/s) | ISR: {b.IsrPercent:F2}% ({b.IsrTimeUs:F0} us/s) | interrupcoes: {b.InterruptsPerSec:F0}/s");
-            if (b.ContextSwitchesPerSec > 0)
-                sb.AppendLine($"   • Context switches: {b.ContextSwitchesPerSec:F0}/s | DPCs: {b.DpcsPerSec:F0}/s | page faults: {b.PageFaultsPerSec:F0}/s");
-            if (b.HardPageFaultsPerSec > 0)
-                sb.AppendLine($"   • Hard page faults: {b.HardPageFaultsPerSec:F0}/s (pico {b.MaxHardPageFaultsPerSec:F0}/s) | pior janela: DPC {b.WorstDpcWindowPercent:F2}% / ISR {b.WorstIsrWindowPercent:F2}% ({b.SpikeWindowMs}ms)");
-            if (b.Cpus.Count > 0 && b.Cpus[0].MaxMhz > 0)
-                sb.AppendLine($"   • CPU: {b.Cpus[0].CurrentMhz:F0} MHz agora (max {b.Cpus[0].MaxMhz:F0} MHz)");
-            if (b.Cpus.Count > 0)
-                sb.AppendLine($"   • CPU mais carregada: #{b.Cpus[0].Index} (DPC {b.Cpus[0].DpcPercent:F2}% + ISR {b.Cpus[0].IsrPercent:F2}%)");
-
-            sb.AppendLine();
-            sb.AppendLine("Configuracoes aplicadas:");
-            sb.AppendLine($"   • Win32PrioritySeparation: 0x{best.Profile.Win32Priority:X2} ({best.Profile.Win32Priority})");
-            sb.AppendLine($"   • Core Parking: {(best.Profile.DisableCoreParking ? "Desativado" : "Ativado")} | Timer Coalescing: {(best.Profile.DisableTimerCoalescing ? "Desativado" : "Ativado")}");
-            sb.AppendLine($"   • Input Queue: {(best.Profile.OptimizeInputQueue ? "Otimizado (30)" : "Padrao (100)")} | Global Timer: {(best.Profile.EnableGlobalTimer ? "Ativado" : "Desativado")}");
-            sb.AppendLine($"   • System Responsiveness: {(best.Profile.OptimizeSystemResponsiveness ? "0 (Max)" : "20 (Padrao)")}");
-
-            return sb.ToString();
+                Profile = new BenchmarkProfile { Name = name, Description = description },
+                Measurement = measurement,
+                Score = score,
+                IsStable = stable
+            };
         }
 
-        private static double CalculateImprovement(BenchmarkResult baseline, BenchmarkResult improved)
+        private static string GenerateMeasuredAdjustmentReport(
+            LatencyMeasurement baseline,
+            LatencyMeasurement? candidate,
+            bool kept,
+            string adjustmentMessage)
         {
-            return ((baseline.Measurement.AvgLatencyUs - improved.Measurement.AvgLatencyUs) / baseline.Measurement.AvgLatencyUs) * 100;
+            var sb = new System.Text.StringBuilder(2048);
+            sb.AppendLine("ANÁLISE REAL — DESPERTAR DO SCHEDULER E DPC/ISR");
+            sb.AppendLine("A sonda QPC + Sleep(1) mede tempo de despertar de uma thread; não é medição de ping, áudio ou latência física do mouse.");
+            sb.AppendLine();
+            sb.AppendLine($"Estado inicial: média {baseline.AvgLatencyUs / 1000.0:F2} ms | P95 {baseline.P95LatencyUs / 1000.0:F2} ms | máximo {baseline.MaxLatencyUs / 1000.0:F2} ms | amostras {baseline.SampleCount}");
+            sb.AppendLine($"DPC {baseline.DpcPercent:F2}% | ISR {baseline.IsrPercent:F2}% | timer {baseline.TimerResolutionMs:F3} ms");
+            if (candidate != null)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"Teste Core Parking AC 100%: média {candidate.AvgLatencyUs / 1000.0:F2} ms | P95 {candidate.P95LatencyUs / 1000.0:F2} ms | máximo {candidate.MaxLatencyUs / 1000.0:F2} ms");
+                sb.AppendLine($"DPC {candidate.DpcPercent:F2}% | ISR {candidate.IsrPercent:F2}% | timer {candidate.TimerResolutionMs:F3} ms");
+            }
+            sb.AppendLine();
+            sb.AppendLine(kept ? "AJUSTE APLICADO E VALIDADO" : "NENHUM AJUSTE SEM GANHO FOI MANTIDO");
+            sb.AppendLine(adjustmentMessage);
+            sb.AppendLine();
+            sb.AppendLine("O ajuste só altera Core Parking mínimo no plano AC ativo. O perfil DC/bateria e os pedidos de timer de outros processos não são alterados.");
+            sb.AppendLine("Para desfazer um ajuste mantido, use REVERTER AJUSTE TESTADO. DPC/ISR altos exigem identificar o driver causador (DRIVERS ETW) e corrigir/atualizar esse driver; não existe chave universal que elimine essa latência.");
+            return sb.ToString();
         }
 
         #endregion

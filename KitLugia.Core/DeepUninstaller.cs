@@ -42,6 +42,9 @@ namespace KitLugia.Core
         public class UninstallResult
         {
             public bool UninstallSuccess { get; set; }
+            // The installer exceeded its bounded wait but was deliberately not killed.
+            // Do not scan or remove the app from the list while that process may still run.
+            public bool UninstallPending { get; set; }
             public string UninstallOutput { get; set; } = "";
             public List<string> LeftoverFiles { get; set; } = new();
             public List<string> LeftoverRegistry { get; set; } = new();
@@ -52,6 +55,11 @@ namespace KitLugia.Core
             public int BaselineFileCount { get; set; }
             public int BaselineRegistryCount { get; set; }
             public int FilesDeleted { get; set; }
+            // Candidate descendants removed together with an ancestor directory.
+            // They are not independent deletion attempts and must not inflate counts.
+            public int FilesCoveredByParent { get; set; }
+            // Candidates that had already disappeared before cleanup reached them.
+            public int FilesAlreadyMissing { get; set; }
             public int RegistryDeleted { get; set; }
             public List<string> Errors { get; set; } = new();
             // Itens que NAO foram removidos porque o usuario recusou o dialogo
@@ -172,11 +180,12 @@ namespace KitLugia.Core
             catch { return false; }
         }
 
-        public static async Task<UninstallResult> DeepUninstallProgram(string displayName, string uninstallString, string installLocation, string publisher, string displayIcon, bool createRestorePoint = true, IProgress<string>? progress = null, bool captureBaseline = true, string quietUninstallString = "")
+        public static async Task<UninstallResult> DeepUninstallProgram(string displayName, string uninstallString, string installLocation, string publisher, string displayIcon, bool createRestorePoint = true, IProgress<string>? progress = null, bool captureBaseline = true, string quietUninstallString = "", bool preferSilent = false)
         {
             var result = new UninstallResult();
-            await RunUninstallPhaseAsync(result, displayName, uninstallString, installLocation, publisher, displayIcon, createRestorePoint, progress, captureBaseline, quietUninstallString).ConfigureAwait(false);
-            await RunScanPhaseAsync(result, displayName, uninstallString, installLocation, publisher, displayIcon, captureBaseline, progress).ConfigureAwait(false);
+            await RunUninstallPhaseAsync(result, displayName, uninstallString, installLocation, publisher, displayIcon, createRestorePoint, progress, captureBaseline, quietUninstallString, preferSilent).ConfigureAwait(false);
+            if (!result.UninstallPending)
+                await RunScanPhaseAsync(result, displayName, uninstallString, installLocation, publisher, displayIcon, captureBaseline, progress).ConfigureAwait(false);
             return result;
         }
 
@@ -186,7 +195,7 @@ namespace KitLugia.Core
         /// O escaneamento pesado fica em <see cref="RunScanPhaseAsync"/>, que pode rodar em
         /// background (BackgroundTaskTracker) enquanto o usuario desinstala outros apps.
         /// </summary>
-        public static async Task<UninstallResult> RunUninstallPhaseAsync(UninstallResult result, string displayName, string uninstallString, string installLocation, string publisher, string displayIcon, bool createRestorePoint = true, IProgress<string>? progress = null, bool captureBaseline = true, string quietUninstallString = "")
+        public static async Task<UninstallResult> RunUninstallPhaseAsync(UninstallResult result, string displayName, string uninstallString, string installLocation, string publisher, string displayIcon, bool createRestorePoint = true, IProgress<string>? progress = null, bool captureBaseline = true, string quietUninstallString = "", bool preferSilent = false)
         {
             progress?.Report("Preparando...");
             // InstallLocation frequentemente falta no registro (ex.: DuoDesk 2.5.0). Deriva a
@@ -211,11 +220,19 @@ namespace KitLugia.Core
             HashSet<string>? baselineReg = null;
             if (captureBaseline)
             {
-                // Pre-scan baseline (true Revo Uninstaller pattern): snapshot ALL
-                // directories in key file locations BEFORE the uninstaller ran.
-                progress?.Report("Snapshot de diretórios (pré-instalação)...");
-                baselineFiles = SnapshotKeyFileLocations(installLocation);
+                // Capture the same app-specific candidates that the post-scan will use.
+                // A snapshot containing only first-level profile folders falsely marked
+                // whole folders as leftovers and missed nested files.
+                progress?.Report("Mapeando resíduos existentes antes da remoção...");
+                DateTime? baselineInstallDate = GetInstallDateFromRegistry(displayName);
+                baselineFiles = new HashSet<string>(
+                    ScanLeftoverFiles(displayName, installLocation, displayIcon, uninstallString, publisher, baselineInstallDate),
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (var dataFolder in CaptureDataFoldersForApp(displayName, publisher))
+                    if (Directory.Exists(dataFolder)) baselineFiles.Add(dataFolder);
                 baselineReg = new HashSet<string>(ScanLeftoverRegistry(displayName, installLocation), StringComparer.OrdinalIgnoreCase);
+                ScanScheduledTasks(displayName, installLocation, publisher, baselineFiles, baselineReg);
+                ScanUserEnvironmentVars(displayName, installLocation, baselineReg);
                 result.BaselineFileCount = baselineFiles.Count;
                 result.BaselineRegistryCount = baselineReg.Count;
             }
@@ -224,10 +241,12 @@ namespace KitLugia.Core
 
             progress?.Report("Localizando desinstalador...");
             string? actualUninstaller = FindInstalledUninstaller(installLocation, uninstallString);
-            // Prefere o QuietUninstallString do registro quando ele já traz flag silenciosa
-            // (ex.: "...\Uninstall DuoDesk.exe" /allusers /S) — o UninstallString puro abre GUI.
-            string effectiveUninstall = actualUninstaller
-                ?? (!string.IsNullOrEmpty(quietUninstallString) && LooksSilent(quietUninstallString) ? quietUninstallString : uninstallString);
+            // O modo normal deve preservar a interface do desinstalador. Só usa o
+            // QuietUninstallString e injeta flags silenciosas quando o usuário pediu isso.
+            string fallbackUninstall = preferSilent && !string.IsNullOrEmpty(quietUninstallString) && LooksSilent(quietUninstallString)
+                ? quietUninstallString
+                : (!string.IsNullOrWhiteSpace(uninstallString) ? uninstallString : quietUninstallString);
+            string effectiveUninstall = actualUninstaller ?? fallbackUninstall;
             bool foundActualUninstaller = actualUninstaller != null;
 
             if (!string.IsNullOrEmpty(effectiveUninstall))
@@ -235,13 +254,23 @@ namespace KitLugia.Core
                 try
                 {
                     progress?.Report("Executando desinstalação...");
-                    string quietUninstall = GenerateQuietUninstallString(effectiveUninstall, installLocation);
-                    var (fileName, args) = ParseCommandLine(quietUninstall);
+                    string commandToRun = GenerateUninstallCommand(effectiveUninstall, installLocation, preferSilent);
+                    var (fileName, args) = ParseCommandLine(commandToRun);
                     if (string.IsNullOrEmpty(fileName))
                         (fileName, args) = ParseCommandLine(effectiveUninstall);
 
                     if (!string.IsNullOrEmpty(fileName))
                     {
+                        // Do not launch a normal application executable as an uninstaller.
+                        // The old generic "--uninstall" fallback could start the app itself
+                        // and then report a timeout as a failed removal.
+                        if (!foundActualUninstaller && !IsLikelyUninstallerCommand(fileName, args))
+                        {
+                            result.Errors.Add($"Comando de desinstalação não reconhecido como desinstalador: {fileName}. O executável não foi iniciado por segurança.");
+                            progress?.Report("Comando de desinstalação inválido; operação interrompida por segurança.");
+                            return result;
+                        }
+
                         var psi = new ProcessStartInfo(fileName, args)
                         {
                             UseShellExecute = true,
@@ -250,43 +279,49 @@ namespace KitLugia.Core
                         using var proc = Process.Start(psi);
                         if (proc != null)
                         {
-                            // Silent uninstallers (msiexec /qn, Inno /VERYSILENT, NSIS /S) can take
-                            // minutes on large MSI products (e.g. Autodesk). Killing them after 3s is
-                            // what made those apps report failure. Only the "main app exe" fallback
-                            // keeps the short kill timeout.
-                            string quietLower = quietUninstall.ToLowerInvariant();
-                            bool silentCapable = quietLower.Contains("msiexec") || quietLower.Contains("/qn") ||
-                                                 quietLower.Contains("/verysilent") || quietLower.Contains("unins000") ||
-                                                 quietLower.Contains("uninstall.exe") || quietLower.Contains("insthelper") ||
-                                                 quietLower.TrimEnd().EndsWith("/s") || quietLower.Contains("/sd");
+                            // Silent installers can take several minutes. Interactive uninstallers
+                            // also get a finite window, but are never force-killed on timeout.
+                            bool silentCapable = LooksSilent(commandToRun);
                             // Exe cujo NOME parece desinstalador ("Uninstall DuoDesk.exe", "unins000.exe")
                             // também é silencioso com /S — não depende da string conter "uninstall.exe" literal.
                             string quietExe = Path.GetFileNameWithoutExtension(fileName ?? "").ToLowerInvariant();
-                            silentCapable = silentCapable || quietExe.Contains("uninstall") || quietExe.Contains("unins");
-                            int timeoutMs = foundActualUninstaller ? 15_000 : (silentCapable ? 600_000 : 30_000);
-
-                            if (!proc.WaitForExit(timeoutMs))
+                            silentCapable = silentCapable || (preferSilent && (quietExe.Contains("uninstall") || quietExe.Contains("unins")));
+                            TimeSpan timeout = silentCapable ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(8);
+                            var uninstallTimer = Stopwatch.StartNew();
+                            var waitForUninstaller = proc.WaitForExitAsync();
+                            try
                             {
-                                if (!foundActualUninstaller && !silentCapable)
+                                while (!waitForUninstaller.IsCompleted && uninstallTimer.Elapsed < timeout)
                                 {
-                                    result.Errors.Add("Uninstall string points to main app exe - no silent uninstall available. Force-deleting.");
-                                    try { proc.Kill(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                                    proc.WaitForExit(2000);
+                                    TimeSpan remaining = timeout - uninstallTimer.Elapsed;
+                                    await Task.WhenAny(waitForUninstaller,
+                                        Task.Delay(remaining < TimeSpan.FromSeconds(15) ? remaining : TimeSpan.FromSeconds(15))).ConfigureAwait(false);
+                                    if (!waitForUninstaller.IsCompleted)
+                                        progress?.Report($"Aguardando o desinstalador de {displayName}... ({uninstallTimer.Elapsed:mm\\:ss})");
                                 }
-                                else
-                                {
-                                    result.Errors.Add("Uninstaller opened. Complete the uninstall in the window that appeared.");
-                                    for (int i = 0; i < 300 && !proc.HasExited; i++)
-                                        await Task.Delay(1000);
-                                }
+                                if (!waitForUninstaller.IsCompleted)
+                                    throw new System.TimeoutException();
+                                await waitForUninstaller.ConfigureAwait(false);
+                            }
+                            catch (System.TimeoutException)
+                            {
+                                result.UninstallPending = true;
+                                result.Errors.Add($"O desinstalador permaneceu ativo por mais de {timeout.TotalMinutes:0} minutos. Ele não foi encerrado à força; verifique a janela do instalador e tente novamente após concluir.");
+                                Logger.LogWarning("RunUninstallPhaseAsync", $"Timeout de desinstalação para '{displayName}' ({fileName}). Processo preservado.");
                             }
                             if (proc.HasExited)
-                            {
-                                result.UninstallSuccess = InterpretExitCode(proc.ExitCode, quietUninstall, result);
-                            }
-                            else if (foundActualUninstaller)
-                                result.Errors.Add("Uninstaller still open - close it when done.");
+                                result.UninstallSuccess = InterpretExitCode(proc.ExitCode, commandToRun, result);
+                            else if (!result.UninstallPending)
+                                result.Errors.Add("O processo do desinstalador não pôde ser acompanhado até o fim.");
                         }
+                        else
+                        {
+                            result.Errors.Add("O Windows não iniciou o processo do desinstalador.");
+                        }
+                    }
+                    else
+                    {
+                        result.Errors.Add("Não foi possível interpretar o executável do comando de desinstalação.");
                     }
                 }
                 catch (Exception ex)
@@ -413,40 +448,6 @@ namespace KitLugia.Core
 
             LogScanStage("RunScanPhaseAsync TOTAL", totalWatch);
             return await Task.FromResult(result);
-        }
-
-        /// <summary>
-        /// Full snapshot of top-level directories in key file system locations.
-        /// No confidence matching - captures everything for true Revo-style pre/post diff.
-        /// </summary>
-        private static HashSet<string> SnapshotKeyFileLocations(string installLocation)
-        {
-            var snapshot = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            if (!string.IsNullOrEmpty(installLocation) && Directory.Exists(installLocation))
-                snapshot.Add(installLocation);
-
-            string[] searchDirs = {
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            };
-
-            foreach (var dir in searchDirs)
-            {
-                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
-                try
-                {
-                    foreach (var sub in Directory.EnumerateDirectories(dir))
-                        snapshot.Add(sub);
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            }
-
-            return snapshot;
         }
 
         /// <summary>
@@ -670,8 +671,20 @@ namespace KitLugia.Core
 
             // Path prefixes must respect directory boundaries: C:\\Apps\\FooBar
             // is not inside C:\\Apps\\Foo. Normalize both sides before classifying.
-            if (!string.IsNullOrEmpty(installLocation) && IsSameOrChildPath(path, installLocation))
+            if (!string.IsNullOrEmpty(installLocation) && !IsTooBroadAsInstallRoot(installLocation)
+                && IsSameOrChildPath(path, installLocation))
+            {
+                // The exact install directory can be a useful container for its
+                // remaining children, but PerformCleanup deliberately refuses to
+                // move a directory directly under a protected root such as Program
+                // Files. Do not preselect an item the cleanup engine cannot remove.
+                if (string.Equals(Path.GetFullPath(path.Trim().Trim('"')).TrimEnd('\\'),
+                                  Path.GetFullPath(installLocation.Trim().Trim('"')).TrimEnd('\\'),
+                                  StringComparison.OrdinalIgnoreCase)
+                    && IsDirectlyInsideCriticalRoot(path))
+                    return CleanupSafety.Uncertain;
                 return CleanupSafety.Safe;
+            }
 
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string roamingAppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -727,6 +740,15 @@ namespace KitLugia.Core
         {
             if (string.IsNullOrEmpty(path)) return CleanupSafety.Uncertain;
 
+            if (path.StartsWith(SharedDllsRegistryPath + "\\#VALUE#", StringComparison.OrdinalIgnoreCase))
+                return CleanupSafety.Uncertain;
+
+            // Windows Installer component registrations are reference-counted/shared across
+            // products. Revo correlates product/component ownership before removing them;
+            // this scanner does not yet have a complete equivalent, so never label them safe.
+            if (IsMsiSharedComponentRegistryPath(path))
+                return CleanupSafety.Uncertain;
+
             // Uninstall key ? Safe
             if (path.Contains("\\Uninstall\\", StringComparison.OrdinalIgnoreCase) &&
                 path.IndexOf(displayName, StringComparison.OrdinalIgnoreCase) >= 0)
@@ -750,16 +772,37 @@ namespace KitLugia.Core
                 path.IndexOf(displayName, StringComparison.OrdinalIgnoreCase) >= 0)
                 return CleanupSafety.Moderate;
 
-            // Installer components referencing installLocation ? Safe
-            if (!string.IsNullOrEmpty(installLocation) &&
-                path.Contains("\\Installer\\", StringComparison.OrdinalIgnoreCase))
-                return CleanupSafety.Safe;
+            // Other Installer metadata can still be shared. Keep it review-only unless
+            // a dedicated MSI ownership check proves the exact product reference.
+            if (path.Contains("\\Installer\\", StringComparison.OrdinalIgnoreCase))
+                return CleanupSafety.Uncertain;
 
             // Name appears in path ? Moderate
             if (path.IndexOf(displayName, StringComparison.OrdinalIgnoreCase) >= 0)
                 return CleanupSafety.Moderate;
 
             return CleanupSafety.Uncertain;
+        }
+
+        private static bool IsMsiSharedComponentRegistryPath(string path)
+        {
+            return path.Contains("\\Installer\\UserData\\", StringComparison.OrdinalIgnoreCase)
+                    && path.Contains("\\Components\\", StringComparison.OrdinalIgnoreCase)
+                || path.Contains("\\Classes\\Installer\\Components\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private const string SharedDllsRegistryPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs";
+
+        private static string BuildSharedDllValuePath(string valueName) => SharedDllsRegistryPath + "\\#VALUE#" + valueName;
+
+        private static bool TryParseSharedDllValuePath(string fullPath, out string parentPath, out string valueName)
+        {
+            parentPath = SharedDllsRegistryPath;
+            valueName = "";
+            string prefix = SharedDllsRegistryPath + "\\#VALUE#";
+            if (!fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+            valueName = fullPath[prefix.Length..];
+            return !string.IsNullOrWhiteSpace(valueName);
         }
 
         // Processes that must NEVER be killed (browsers, shell, etc.)
@@ -1258,6 +1301,15 @@ namespace KitLugia.Core
             }
 
             LogScanStage("  TestForSimilarNames/Exclusions", stage);
+
+            // A normal app install directory directly below a protected shell root
+            // (for example C:\Program Files\VendorApp) is intentionally not removable
+            // as a whole by PerformCleanup: its parent is a critical root. Keep scanning
+            // its individual contents, but do not publish the container itself as a
+            // residue that the review UI can never delete.
+            if (!string.IsNullOrWhiteSpace(installLocation) && IsDirectlyInsideCriticalRoot(installLocation))
+                results.RemoveWhere(p => string.Equals(p, installLocation, StringComparison.OrdinalIgnoreCase));
+
             return results.ToList();
         }
 
@@ -2308,7 +2360,7 @@ namespace KitLugia.Core
             batches.Add(("MSI UserData", () => AddLocal(r => ScanMsiUserData(displayName, r, installLocation))));
             batches.Add(("SharedDLLs/InstallerFolders/Components", () => AddLocal(r =>
             {
-                ScanHiveForNames(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs", displayName, r, installLocation);
+                ScanSharedDlls(installLocation, r);
                 ScanInstallerFolders(installLocation, r);
                 ScanInstallerComponentsByValues(installLocation, displayName, r);
             })));
@@ -2529,9 +2581,10 @@ namespace KitLugia.Core
             }
         }
 
-        private static void ScanSoftwareRecursive(string hiveKey, string displayName, HashSet<string> results, string[]? exclusions = null, int depth = 0, string installLocation = "")
+        private static void ScanSoftwareRecursive(string hiveKey, string displayName, HashSet<string> results, string[]? exclusions = null, int depth = 0, string installLocation = "", HashSet<string>? visitedPaths = null)
         {
-            if (depth > 2) return;
+            visitedPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (depth > 5 || visitedPaths.Count >= 12_000 || !visitedPaths.Add(hiveKey)) return;
             try
             {
                 if (depth == 0)
@@ -2540,7 +2593,7 @@ namespace KitLugia.Core
                     if (native != null)
                     {
                         AddValidatedNative(native, displayName, installLocation, results);
-                        return;
+                        if (native.Count > 0) return;
                     }
                 }
 
@@ -2570,7 +2623,7 @@ namespace KitLugia.Core
                     if (nameMatch || valueMatch)
                         results.Add(full);
 
-                    ScanSoftwareRecursive(full, displayName, results, exclusions, depth + 1, installLocation);
+                    ScanSoftwareRecursive(full, displayName, results, exclusions, depth + 1, installLocation, visitedPaths);
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -3293,7 +3346,16 @@ namespace KitLugia.Core
             int totalItems = filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase).Count() + registryToDelete.Distinct(StringComparer.OrdinalIgnoreCase).Count();
             int current = 0;
 
-            foreach (var file in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
+            var removedDirectoryRoots = new List<string>();
+            // Parent directories first. When a parent is moved to the Recycle Bin,
+            // its descendants disappear with it and are recorded as covered below,
+            // not as dozens of independent successful deletions.
+            var orderedFileCandidates = filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p.Count(c => c == Path.DirectorySeparatorChar || c == Path.AltDirectorySeparatorChar))
+                .ThenBy(p => p.Length)
+                .ToList();
+
+            foreach (var file in orderedFileCandidates)
             {
                 if (ct.IsCancellationRequested)
                 {
@@ -3304,7 +3366,20 @@ namespace KitLugia.Core
                 try
                 {
                     if (!File.Exists(file) && !Directory.Exists(file))
+                    {
+                        string? coveringDirectory = removedDirectoryRoots.FirstOrDefault(root => IsSameOrChildPath(file, root));
+                        if (!string.IsNullOrEmpty(coveringDirectory))
+                        {
+                            result.FilesCoveredByParent++;
+                            logEntries.Add($"COVERED  {file} [incluído na remoção da pasta pai: {coveringDirectory}]");
+                        }
+                        else
+                        {
+                            result.FilesAlreadyMissing++;
+                            logEntries.Add($"SKIPPED  {file} [já não existia quando a limpeza chegou ao item]");
+                        }
                         continue;
+                    }
 
                     if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
                     {
@@ -3314,30 +3389,48 @@ namespace KitLugia.Core
 
                     // Self-check: never delete KitLugia's own files
                     if (IsKitLugiaSelfPath(file))
+                    {
+                        logEntries.Add($"SKIPPED  {file} [arquivo/pasta do próprio KitLugia]");
                         continue;
+                    }
 
                     // Prohibited-location check: never delete system paths
                     if (IsProhibitedLocation(file))
+                    {
+                        logEntries.Add($"SKIPPED  {file} [localização protegida do Windows]");
                         continue;
+                    }
 
                     // Defesa em profundidade: item com o PAIO direto numa raiz de
                     // sistema (ex.: C:\Program Files\somefile.dll) nunca e' residuo.
                     if (IsDirectlyInsideCriticalRoot(file))
+                    {
+                        logEntries.Add($"SKIPPED  {file} [item diretamente dentro de uma raiz crítica]");
                         continue;
+                    }
 
                     // System folder check (additional guard)
                     if (IsSystemFolder(file))
+                    {
+                        logEntries.Add($"SKIPPED  {file} [pasta de sistema/compartilhada]");
                         continue;
+                    }
 
                     // Too-broad check: never delete the root of user shell folders or shallow paths
                     if (IsTooBroadForDeletion(file))
+                    {
+                        logEntries.Add($"SKIPPED  {file} [caminho amplo/protegido]");
                         continue;
+                    }
 
                     // Exclusao do usuario, agora tambem na DELECAO (antes so o
                     // scan consultava: um item excluido podia ser apagado se
                     // chegasse por outro lote).
                     if (IsExcludedPath(file))
+                    {
+                        logEntries.Add($"SKIPPED  {file} [exclusão definida pelo usuário]");
                         continue;
+                    }
 
                     // Backup file before deletion.
                     // O backup e' a UNICA rede de seguranca quando o item vai
@@ -3385,10 +3478,12 @@ namespace KitLugia.Core
                         {
                             case RecycleBinOp.RecycleResult.Recycled:
                                 result.FilesDeleted++;
+                                removedDirectoryRoots.Add(file);
                                 logEntries.Add($"REMOVED  {file} [to Recycle Bin]");
                                 break;
                             case RecycleBinOp.RecycleResult.DeletedPermanently:
                                 result.FilesDeleted++;
+                                removedDirectoryRoots.Add(file);
                                 logEntries.Add($"REMOVED  {file} [permanent - pedido pelo usuario]");
                                 break;
                             case RecycleBinOp.RecycleResult.CancelledByUser:
@@ -3445,6 +3540,31 @@ namespace KitLugia.Core
                 {
                     result.Errors.Add($"File: {file} -> {ex.Message}");
                     logEntries.Add($"FAILED   {file} -> {ex.Message}");
+                }
+            }
+
+            // Reconcile the requested candidates against the filesystem before moving on.
+            // Several defensive branches above intentionally skip an item (excluded path,
+            // protected root, backup failure, recycle-bin failure, exception, or cancellation)
+            // without throwing. Every candidate that still exists must remain visible in the
+            // Residues review queue; only paths that are actually gone may disappear.
+            result.FilesKept ??= new List<string>();
+            var keptPaths = new HashSet<string>(result.FilesKept, StringComparer.OrdinalIgnoreCase);
+            foreach (var candidate in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if ((File.Exists(candidate) || Directory.Exists(candidate)) && keptPaths.Add(candidate))
+                    {
+                        result.FilesKept.Add(candidate);
+                        logEntries.Add($"KEPT     {candidate} [ainda existe após a limpeza; preservado para revisão]");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // If existence cannot be checked reliably, fail closed and keep it visible.
+                    if (keptPaths.Add(candidate)) result.FilesKept.Add(candidate);
+                    logEntries.Add($"KEPT     {candidate} [não foi possível confirmar a remoção: {ex.Message}]");
                 }
             }
 
@@ -3799,6 +3919,37 @@ namespace KitLugia.Core
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
+        /// <summary>
+        /// SharedDLLs stores the shared file path as a VALUE NAME and a DWORD reference
+        /// count as its data. Revo treats this specially; scanning only subkey names misses
+        /// the entries, while deleting the whole key would damage unrelated applications.
+        /// The encoded marker keeps the full value name unambiguous for backup/deletion.
+        /// </summary>
+        private static void ScanSharedDlls(string installLocation, HashSet<string> results)
+        {
+            if (string.IsNullOrWhiteSpace(installLocation)) return;
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs", writable: false);
+                if (key == null) return;
+
+                foreach (string valueName in key.GetValueNames())
+                {
+                    if (string.IsNullOrWhiteSpace(valueName)) continue;
+                    string candidate = Environment.ExpandEnvironmentVariables(valueName.Trim().Trim('"'));
+                    if (!IsSameOrChildPath(candidate, installLocation)) continue;
+                    try
+                    {
+                        if (key.GetValueKind(valueName) != RegistryValueKind.DWord) continue;
+                    }
+                    catch { continue; }
+                    results.Add(BuildSharedDllValuePath(valueName));
+                }
+            }
+            catch { Logger.LogWarning("ScanSharedDlls", "Falha ao enumerar SharedDLLs; nenhuma entrada foi adicionada."); }
+        }
+
         // -- Helpers ------------------------------------------------
 
         private static RegistryKey? ResolveHive(string fullPath, out string subKey)
@@ -3821,6 +3972,18 @@ namespace KitLugia.Core
         public static bool RegistryItemStillExists(string fullPath)
         {
             if (string.IsNullOrWhiteSpace(fullPath)) return false;
+
+            if (TryParseSharedDllValuePath(fullPath, out string sharedParent, out string sharedValueName))
+            {
+                var sharedHive = ResolveHive(sharedParent, out string sharedSubKey);
+                if (sharedHive == null || string.IsNullOrEmpty(sharedSubKey)) return false;
+                try
+                {
+                    using var sharedKey = sharedHive.OpenSubKey(sharedSubKey, writable: false);
+                    return sharedKey != null && sharedKey.GetValueNames().Contains(sharedValueName, StringComparer.OrdinalIgnoreCase);
+                }
+                catch { return true; }
+            }
 
             // Caminho de VALOR: a chave pai existe mas o valor pode ter saído.
             if (IsRegistryValuePath(fullPath))
@@ -3870,6 +4033,23 @@ namespace KitLugia.Core
             int space = cmd.IndexOf(' ');
             if (space > 0) return (cmd[..space], cmd[(space + 1)..].TrimStart());
             return (cmd, "");
+        }
+
+        internal static bool IsLikelyUninstallerCommand(string fileName, string arguments)
+        {
+            if (string.IsNullOrWhiteSpace(fileName)) return false;
+            string exe = Path.GetFileNameWithoutExtension(fileName).ToLowerInvariant();
+            string args = arguments ?? "";
+            if (exe.Contains("msiexec") || exe.Contains("uninstall") || exe.Contains("unins") ||
+                exe.Contains("uninst") || exe.Contains("isuninst"))
+                return true;
+
+            // Setup.exe is ambiguous: accept it only when the registry command explicitly
+            // identifies an uninstall/remove operation.
+            if (exe.Equals("setup", StringComparison.OrdinalIgnoreCase) || exe.Equals("installer", StringComparison.OrdinalIgnoreCase))
+                return Regex.IsMatch(args, @"(?i)(/uninstall|--uninstall|/remove|--remove|/x\s|/x$)");
+
+            return Regex.IsMatch(args, @"(?i)(--uninstall|/uninstall|--remove|/remove|/uninstall=|--mode\s+uninstall)");
         }
 
         private static string SanitizeName(string name)
@@ -3956,6 +4136,12 @@ namespace KitLugia.Core
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+
+            // setup.exe is also commonly the original installer. Only accept it as an
+            // uninstaller when the registered command explicitly says uninstall/remove.
+            candidates.RemoveAll(c => c.name.Equals("setup.exe", StringComparison.OrdinalIgnoreCase)
+                && (!regFileName.Equals("setup.exe", StringComparison.OrdinalIgnoreCase)
+                    || !IsLikelyUninstallerCommand(regFile, regArgs)));
 
             // If the registry already points to a known uninstaller INSIDE the install dir,
             // prefer the registry version (it may have important switches).
@@ -4095,7 +4281,11 @@ namespace KitLugia.Core
                 SRSetRestorePointW(ref info, out _);
                 return true;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("TryCreateRestorePoint", $"Não foi possível criar ponto de restauração: {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
         }
 
         // -- Registry .reg Backup ---------------------------------
@@ -4303,6 +4493,7 @@ namespace KitLugia.Core
         {
             try
             {
+                if (TryParseSharedDllValuePath(fullPath, out _, out _)) return true;
                 int lastSep = fullPath.LastIndexOf('\\');
                 if (lastSep < 0) return false;
                 string parentPath = fullPath[..lastSep];
@@ -4328,10 +4519,15 @@ namespace KitLugia.Core
                 if (!Directory.Exists(RegistryBackupDir))
                     Directory.CreateDirectory(RegistryBackupDir);
 
-                int lastSep = fullPath.LastIndexOf('\\');
-                if (lastSep < 0) return null;
-                string parentPath = fullPath[..lastSep];
-                string valueName = fullPath[(lastSep + 1)..];
+                string parentPath;
+                string valueName;
+                if (!TryParseSharedDllValuePath(fullPath, out parentPath, out valueName))
+                {
+                    int lastSep = fullPath.LastIndexOf('\\');
+                    if (lastSep < 0) return null;
+                    parentPath = fullPath[..lastSep];
+                    valueName = fullPath[(lastSep + 1)..];
+                }
 
                 string safeName = fullPath.Replace('\\', '_').Replace('/', '_').Replace(':', '_').Trim('_');
                 if (safeName.Length > 200) safeName = safeName[^200..];
@@ -4392,6 +4588,24 @@ namespace KitLugia.Core
             try
             {
                 ct.ThrowIfCancellationRequested();
+
+                if (TryParseSharedDllValuePath(reg, out string sharedParent, out string sharedValueName))
+                {
+                    // The scanner has not yet captured the pre/post reference-count delta.
+                    // Revo uses that delta to know whether the app already decremented it;
+                    // never decrement blindly or risk breaking another installed product.
+                    logEntries.Add($"SKIPPED  {reg} [SharedDLLs reference count delta not proven]");
+                    return;
+                }
+
+                if (reg.Contains("\\Installer\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    string reason = IsMsiSharedComponentRegistryPath(reg)
+                        ? "MSI shared component; ownership/reference count not proven"
+                        : "Windows Installer metadata; product ownership not proven";
+                    logEntries.Add($"SKIPPED  {reg} [{reason}]");
+                    return;
+                }
 
                 // PATH special handling: surgically remove app entries, never delete the whole variable
                 if (reg.Equals(@"HKEY_CURRENT_USER\Environment\PATH", StringComparison.OrdinalIgnoreCase))
@@ -5265,6 +5479,11 @@ namespace KitLugia.Core
             try
             {
                 if (!Directory.Exists(dirPath)) return true;
+                // Known-folder aliases/junctions (Application Data, History, etc.)
+                // can point outside the scanned tree and commonly deny enumeration.
+                // Never follow reparse points while deciding whether a folder is empty.
+                var attributes = File.GetAttributes(dirPath);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
                 // EnumerateFiles().Any() para na primeira ocorrencia (GetFiles().Length
                 // materializa o array inteiro da pasta so para saber se ha 1 arquivo)
                 if (Directory.EnumerateFiles(dirPath).Any()) return false;
@@ -5274,7 +5493,19 @@ namespace KitLugia.Core
                 }
                 return true;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
+            catch (UnauthorizedAccessException)
+            {
+                // Protected Windows folders are expected during a non-elevated scan.
+                // Conservatively keep them without flooding the log on every app scan.
+                return false;
+            }
+            catch (Exception ex)
+            {
+                // Inaccessible folders are conservatively treated as non-empty. Keep
+                // the scan moving, but identify the actual path/reason in diagnostics.
+                Logger.LogWarning("IsEmptyDirectory", $"Não foi possível inspecionar '{dirPath}': {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
         }
 
         /// <summary>
@@ -5323,6 +5554,26 @@ namespace KitLugia.Core
 
         // -- Quiet Uninstall String Generation ---------------------
 
+        private static string GenerateUninstallCommand(string uninstallString, string installLocation, bool preferSilent)
+        {
+            if (string.IsNullOrWhiteSpace(uninstallString)) return uninstallString;
+            if (preferSilent) return GenerateQuietUninstallString(uninstallString, installLocation);
+
+            // MSI registry entries frequently use /I{ProductCode} even in the uninstall
+            // registration. Convert to /x but deliberately omit /qn so the normal action
+            // displays the installer's UI and allows the user to confirm/choose options.
+            string lower = uninstallString.ToLowerInvariant();
+            if (lower.Contains("msiexec") || lower.Contains(".msi"))
+            {
+                var guid = NativeRegex.Match(uninstallString, @"\{[0-9A-Fa-f\-]{36}\}");
+                if (guid.Success) return $"msiexec /x {guid.Value}";
+                var (fileName, _) = ParseCommandLine(uninstallString);
+                if (!string.IsNullOrWhiteSpace(fileName) && fileName.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+                    return $"msiexec /x \"{fileName}\"";
+            }
+            return uninstallString;
+        }
+
         /// <summary>
         /// Generates a quiet/silent uninstall string for known installer types.
         /// Falls back to the original string if the type is unknown.
@@ -5334,7 +5585,7 @@ namespace KitLugia.Core
             string l = cmd.ToLowerInvariant();
             return l.Contains("/qn") || l.Contains("/quiet") || l.Contains("/verysilent") ||
                    l.Contains("/suppressmsgboxes") || l.Contains("/sd") ||
-                   l.Contains("/s ") || l.TrimEnd().EndsWith("/s");
+                   Regex.IsMatch(cmd, @"(?i)(?:^|\s)(?:/S|-s|/SMS)(?:\s|$)");
         }
 
         private static string GenerateQuietUninstallString(string uninstallString, string installLocation)
@@ -5344,9 +5595,14 @@ namespace KitLugia.Core
             string lower = uninstallString.ToLowerInvariant();
             string trimmed = uninstallString.TrimEnd();
             // Nome do exe do comando (para casar "Uninstall DuoDesk.exe", não só "uninstall.exe" literal)
-            var (cmdExe, _) = ParseCommandLine(uninstallString);
+            var (cmdExe, cmdArgs) = ParseCommandLine(uninstallString);
             string exeFile = Path.GetFileName(cmdExe ?? "").ToLowerInvariant();
             bool exeIsUninstaller = exeFile.Contains("uninstall") || exeFile.Contains("unins");
+            bool hasVerySilent = Regex.IsMatch(cmdArgs ?? "", @"(?i)(?:^|\s)/VERYSILENT(?:\s|$)");
+            bool hasNsisSilent = Regex.IsMatch(cmdArgs ?? "", @"(?i)(?:^|\s)/S(?:\s|$)");
+            bool hasDashSilent = Regex.IsMatch(cmdArgs ?? "", @"(?i)(?:^|\s)-s(?:\s|$)");
+            bool hasSuppressMessages = Regex.IsMatch(cmdArgs ?? "", @"(?i)(?:^|\s)/SUPPRESSMSGBOXES(?:\s|$)");
+            bool hasNoRestart = Regex.IsMatch(cmdArgs ?? "", @"(?i)(?:^|\s)/NORESTART(?:\s|$)");
 
             // MSI-based: msiexec /x {product-code} /qn
             if (lower.Contains("msiexec") || lower.Contains(".msi"))
@@ -5362,45 +5618,29 @@ namespace KitLugia.Core
             }
 
             // Inno Setup: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-            if (lower.Contains("/verysilent") || lower.Contains("unins000"))
+            if (hasVerySilent)
+                return trimmed + (hasSuppressMessages ? "" : " /SUPPRESSMSGBOXES") + (hasNoRestart ? "" : " /NORESTART");
+            if (lower.Contains("unins000"))
                 return $"{trimmed} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
 
             // NSIS: /S (silent), /SD (silent with default answers)
-            if (lower.Contains("/s") || exeIsUninstaller || lower.Contains("insthelper"))
+            if (hasNsisSilent)
+                return Regex.IsMatch(cmdArgs ?? "", @"(?i)(?:^|\s)/SD(?:\s|$)") ? trimmed : $"{trimmed} /SD";
+            if (exeIsUninstaller || lower.Contains("insthelper"))
                 return $"{trimmed} /S /SD";
 
             // InstallShield: -s /s /sms. O teste de "-s" olha só os ARGUMENTOS do
             // comando: olhar a string inteira casava caminhos como "C:\...\Some-Soft\..."
             // e mandava desinstaladores não-InstallShield para o ramo com -f1"...iss".
             var (isExe, isArgs) = ParseCommandLine(uninstallString);
-            bool hasDashSArg = isArgs != null && isArgs.Contains("-s", StringComparison.OrdinalIgnoreCase);
+            bool hasDashSArg = hasDashSilent || (isArgs != null && isArgs.Contains("-s", StringComparison.OrdinalIgnoreCase));
             if (lower.Contains("isuninst.exe") || hasDashSArg ||
                 lower.Contains("setup.exe"))
                 return $"{trimmed} -s -f1\"{installLocation}\\uninstall.iss\"";
 
             // Wise Installation System: /s
-            if (lower.Contains("wise") || lower.Contains("/s"))
+            if (lower.Contains("wise"))
                 return $"{trimmed} /s";
-
-            // Generic app exe uninstall switches (when no known installer type is detected)
-            // Some apps use their own exe as the uninstaller with special switches
-            {
-                var (fName, fArgs) = ParseCommandLine(uninstallString);
-                if (!string.IsNullOrEmpty(fName) && fName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    string fLower = fName.ToLowerInvariant();
-                    string baseName = Path.GetFileNameWithoutExtension(fLower);
-                    // Only add --uninstall if the exe name doesn't already look like a known uninstaller
-                    if (string.IsNullOrEmpty(fArgs) &&
-                        !fLower.Contains("unins") &&
-                        !baseName.Contains("uninstall") &&
-                        !baseName.Contains("uninst") &&
-                        !fLower.Contains("msiexec"))
-                    {
-                        return $"\"{fName}\" --uninstall";
-                    }
-                }
-            }
 
             return uninstallString;
         }

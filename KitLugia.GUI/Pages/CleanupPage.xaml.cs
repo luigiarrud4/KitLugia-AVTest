@@ -22,6 +22,7 @@ namespace KitLugia.GUI.Pages
         private bool _isCleaning = false;
         private bool _isCleanupOperation;
         private bool _isCleanedUp;
+        private List<CleanupBlockedPath> _lastCleanupBlockedPaths = new();
         private List<KitLugia.Core.RegistryCleaner.RegistryIssue>? _registryIssues;
         private List<RegistryIssueViewModel> _registryIssueViewModels = new();
 
@@ -64,6 +65,57 @@ namespace KitLugia.GUI.Pages
             LogScroller.ScrollToBottom();
         }
 
+        private async void BtnDiagnoseBlocked_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isCleaning || _isCleanupOperation) return;
+
+            var blockedPaths = _lastCleanupBlockedPaths.ToArray();
+            if (blockedPaths.Length == 0)
+            {
+                AddLog("Nenhum bloqueio de arquivo disponível para diagnóstico. Execute uma limpeza primeiro.");
+                return;
+            }
+
+            _isCleanupOperation = true;
+            BtnDiagnoseBlocked.IsEnabled = false;
+            AddLog($"Consultando o Windows sobre {blockedPaths.Length} arquivo(s) bloqueado(s)...");
+            try
+            {
+                var analysis = await Task.Run(() => CleanupLockDiagnostics.Analyze(blockedPaths));
+                AddLog(analysis.Message);
+
+                foreach (var process in analysis.Processes)
+                {
+                    string exe = string.IsNullOrWhiteSpace(process.ExecutablePath)
+                        ? "caminho do executável indisponível"
+                        : process.ExecutablePath;
+                    AddLog($"  • {process.ProcessName} (PID {process.ProcessId}, sessão {process.SessionId}) — {exe}");
+                }
+
+                if (analysis.Processes.Count > 0)
+                    AddLog("Feche o aplicativo normalmente e tente a limpeza novamente. Nenhum processo foi encerrado pelo Kit.");
+                else
+                    AddLog("O diagnóstico é somente leitura. Bloqueios de permissão/ACL não são resolvidos encerrando processos.");
+            }
+            catch (Exception ex)
+            {
+                AddLog($"Falha no diagnóstico de bloqueios: {ex.Message}");
+            }
+            finally
+            {
+                _isCleanupOperation = false;
+                BtnDiagnoseBlocked.IsEnabled = _lastCleanupBlockedPaths.Count > 0;
+            }
+        }
+
+        private void RememberBlockedPaths(IReadOnlyList<CleanupBlockedPath> blockedPaths)
+        {
+            _lastCleanupBlockedPaths = blockedPaths.ToList();
+            BtnDiagnoseBlocked.IsEnabled = _lastCleanupBlockedPaths.Count > 0;
+            if (_lastCleanupBlockedPaths.Count > 0)
+                AddLog($"{_lastCleanupBlockedPaths.Count} caminho(s) com bloqueio de compartilhamento foram guardados para diagnóstico (amostra limitada a 256).");
+        }
+
         // ─── Limpeza de Arquivos Temporários ────────────────────────────────────
 
         private async void BtnCleanTemp_Click(object sender, RoutedEventArgs e)
@@ -75,12 +127,19 @@ namespace KitLugia.GUI.Pages
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza de Temporários", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => Toolbox.CleanTemporaryFiles(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
                 foreach (var line in result.Log) AddLog(line);
-                AddLog($"✅ Concluído. {result.TotalBytesFreed / 1024 / 1024:N1} MB liberados.");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
+                bool hasWarnings = HasCleanupWarnings(result.Log);
+                string freed = $"{result.TotalBytesFreed / 1024 / 1024:N1} MB liberados";
+                AddLog($"{(hasWarnings ? "⚠" : "✅")} {(hasWarnings ? "Concluído com avisos" : "Concluído")}. {freed}.");
+                // Arquivos recentes/bloqueados são preservados por projeto; isso é
+                // uma conclusão parcial válida, não uma falha da tarefa em background.
+                Services.BackgroundTaskTracker.Instance.CompleteTask(
+                    taskId, true, hasWarnings ? $"Concluída com avisos — {freed}. Alguns itens foram preservados." : $"Concluída — {freed}.");
             }
             catch (Exception ex)
             {
@@ -96,18 +155,33 @@ namespace KitLugia.GUI.Pages
         private async void BtnCleanUpdate_Click(object sender, RoutedEventArgs e)
         {
             if (_isCleaning) return;
+            var mainWindow = Application.Current.MainWindow as MainWindow;
+            if (mainWindow == null || !await mainWindow.ShowConfirmationDialog(
+                "Limpar arquivos com mais de 24 horas em C:\\Windows\\SoftwareDistribution\\Download?\n\nSe o Windows Update estiver baixando ou instalando atualizações, adie esta ação. Arquivos bloqueados serão preservados; o Windows poderá baixar novamente os removidos."))
+                return;
+
             _isCleaning = true;
             TxtLog.Text = "[Iniciando] Limpeza de Windows Update...";
 
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza de Windows Update", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => Toolbox.CleanWindowsUpdateCache(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
                 foreach (var line in result.Log) AddLog(line);
-                AddLog($"✅ Concluído. {result.TotalBytesFreed / 1024 / 1024:N1} MB liberados.");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
+                bool hasWarnings = HasCleanupWarnings(result.Log);
+                string freed = $"{result.TotalBytesFreed / 1024 / 1024:N1} MB liberados";
+                string completion = hasWarnings
+                    ? $"Concluída com avisos — {freed}. Arquivos em uso/permissão foram preservados."
+                    : $"Concluída — {freed}.";
+                AddLog($"{(hasWarnings ? "⚠" : "✅")} {completion}");
+                // Arquivos antigos do Windows Update que estiverem em uso são
+                // preservados. A remoção parcial continua sendo uma execução
+                // concluída com avisos; exceções reais seguem no catch.
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, completion);
             }
             catch (Exception ex)
             {
@@ -129,12 +203,23 @@ namespace KitLugia.GUI.Pages
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza de Cache GPU", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => Toolbox.CleanShaderCaches(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
                 foreach (var line in result.Log) AddLog(line);
-                AddLog($"✅ Concluído. {result.TotalBytesFreed / 1024 / 1024:N1} MB liberados.");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
+                bool hasWarnings = HasCleanupWarnings(result.Log);
+                string freed = $"{result.TotalBytesFreed / 1024 / 1024:N1} MB liberados";
+                string completion = hasWarnings
+                    ? $"Concluída com avisos — {freed}. Arquivos em uso/permissão foram preservados."
+                    : $"Concluída — {freed}.";
+                AddLog($"{(hasWarnings ? "⚠" : "✅")} {completion}");
+                // Cache de shader é descartável e pode estar parcialmente em uso
+                // pela GPU/driver. Arquivos bloqueados são preservados; isso não
+                // invalida os demais GB já removidos nem deve marcar a tarefa como
+                // Failed (o que induz o usuário a repetir a limpeza sem benefício).
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, completion);
             }
             catch (Exception ex)
             {
@@ -150,24 +235,32 @@ namespace KitLugia.GUI.Pages
         private async void BtnFullClean_Click(object sender, RoutedEventArgs e)
         {
             if (_isCleaning) return;
-            _isCleaning = true;
-            TxtLog.Text = "=== INICIANDO LIMPEZA COMPLETA ===";
+            var mainWindow = Application.Current.MainWindow as MainWindow;
+            if (mainWindow == null || !await mainWindow.ShowConfirmationDialog(
+                "A Limpeza Padrão altera somente estes alvos:\n\n• TEMP/TMP do usuário e Windows\\Temp (arquivos com mais de 1 hora)\n• Windows Update\\Download (arquivos com mais de 24 horas)\n• Caches NVIDIA/AMD de shaders (arquivos com mais de 1 hora)\n\nNão inclui navegador, Lixeira, Prefetch, thumbnails, histórico ou arquivos pessoais. Se o Windows Update estiver em andamento, adie a limpeza. Continuar?"))
+                return;
 
-            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza Completa", "Cleanup");
+            _isCleaning = true;
+            TxtLog.Text = "=== INICIANDO LIMPEZA PADRÃO ===";
+
+            string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza Padrão", "Cleanup");
             try
             {
                 // Limpeza padrão
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => Toolbox.RunFullCleanup(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
                 foreach (var line in result.Log) AddLog(line);
 
-                AddLog("Cache de navegadores não entra na limpeza total. Use a seção opcional se quiser limpar.");
+                AddLog("Cache de navegadores não entra na Limpeza Padrão. Use a seção própria se quiser limpar.");
 
                 long totalBytes = result.TotalBytesFreed;
                 AddLog("==================================");
-                AddLog($"✅ TOTAL LIBERADO: {totalBytes / 1024 / 1024:N1} MB");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, $"{totalBytes / 1024 / 1024:N1} MB liberados");
+                bool success = !HasCleanupWarnings(result.Log);
+                AddLog($"{(success ? "✅" : "⚠")} TOTAL LIBERADO: {totalBytes / 1024 / 1024:N1} MB{(success ? "" : " (com avisos; consulte o log)")}");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, success, $"{totalBytes / 1024 / 1024:N1} MB liberados{(success ? "" : " com avisos")}");
             }
             catch (Exception ex)
             {
@@ -211,6 +304,11 @@ namespace KitLugia.GUI.Pages
         private async void BtnCleanRecycleBin_Click(object sender, RoutedEventArgs e)
         {
             if (_isCleaning) return;
+            var mainWindow = Application.Current.MainWindow as MainWindow;
+            if (mainWindow == null || !await mainWindow.ShowConfirmationDialog(
+                "Esvaziar a Lixeira de todas as unidades fixas?\n\nOs arquivos serão excluídos permanentemente e não poderão ser restaurados pela Lixeira."))
+                return;
+
             _isCleaning = true;
             TxtLog.Text = "[Iniciando] Limpando Lixeira...";
 
@@ -220,8 +318,9 @@ namespace KitLugia.GUI.Pages
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => Toolbox.CleanRecycleBin(buf.OnNext));
                 buf.Flush();
-                AddLog($"✅ {result.Message}");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, result.Message);
+                bool success = !result.Message.StartsWith("Erro", StringComparison.OrdinalIgnoreCase);
+                AddLog($"{(success ? "✅" : "❌")} {result.Message}");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, success, result.Message);
             }
             catch (Exception ex)
             {
@@ -243,16 +342,14 @@ namespace KitLugia.GUI.Pages
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza de Prefetch", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
-                var result = await Task.Run(() =>
-                {
-                    string prefetchPath = System.IO.Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Prefetch");
-                    return Toolbox.CleanDirectory(prefetchPath, "Prefetch", buf.OnNext);
-                });
+                var result = await Task.Run(() => Toolbox.CleanPrefetchFiles(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
-                AddLog($"✅ Prefetch: {result.BytesFreed / 1024 / 1024:N1} MB liberados ({result.FilesDeleted} arquivos).");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
+                foreach (var blocked in result.BlockedFiles) AddLog($"⚠ {blocked}");
+                AddLog($"{(result.BlockedFiles.Count == 0 ? "✅" : "⚠")} {result.Message}");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.BlockedFiles.Count == 0, result.Message);
             }
             catch (Exception ex)
             {
@@ -274,17 +371,14 @@ namespace KitLugia.GUI.Pages
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza de Thumbnails", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
-                var result = await Task.Run(() =>
-                {
-                    string thumbPath = System.IO.Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "Microsoft", "Windows", "Explorer");
-                    return Toolbox.CleanDirectory(thumbPath, "Thumbnails", buf.OnNext);
-                });
+                var result = await Task.Run(() => Toolbox.CleanThumbnailCacheFiles(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
-                AddLog($"✅ Thumbnails: {result.BytesFreed / 1024 / 1024:N1} MB liberados.");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
+                foreach (var blocked in result.BlockedFiles) AddLog($"⚠ {blocked}");
+                AddLog($"{(result.BlockedFiles.Count == 0 ? "✅" : "⚠")} {result.Message}");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.BlockedFiles.Count == 0, result.Message);
             }
             catch (Exception ex)
             {
@@ -348,15 +442,18 @@ namespace KitLugia.GUI.Pages
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask("Limpeza de Navegadores", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => BrowserCacheManager.CleanAllBrowserCaches(buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
 
                 foreach (var br in result.Results)
-                    AddLog($"  {br.BrowserName}: {br.BytesFreed / 1024 / 1024:N1} MB liberados");
+                    AddLog($"  {br.BrowserName}: {br.Message}");
 
-                AddLog($"✅ Total: {result.TotalBytes / 1024 / 1024:N1} MB liberados de {result.Results.Count} navegador(es).");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
+                bool success = result.Results.All(br => br.FailedItems == 0);
+                AddLog($"{(success ? "✅" : "⚠")} Total: {result.TotalBytes / 1024 / 1024:N1} MB liberados de {result.Results.Count} navegador(es).{(success ? "" : " Consulte os arquivos ignorados no log.")}");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, success);
 
                 // Atualiza a lista
                 await DetectBrowsersAsync();
@@ -385,11 +482,14 @@ namespace KitLugia.GUI.Pages
             string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Limpeza do {browserName}", "Cleanup");
             try
             {
+                using var lockCapture = CleanupLockDiagnostics.BeginCapture();
                 var buf = new LogBuffer(AddLog);
                 var result = await Task.Run(() => BrowserCacheManager.CleanBrowserCache(browserName, buf.OnNext));
+                RememberBlockedPaths(lockCapture.GetBlockedPaths());
                 buf.Flush();
-                AddLog($"✅ {result.Message}");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.Found, result.Message);
+                bool success = result.Found && result.FailedItems == 0;
+                AddLog($"{(success ? "✅" : "⚠")} {result.Message}");
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, success, result.Message);
 
                 await DetectBrowsersAsync();
             }
@@ -424,11 +524,7 @@ namespace KitLugia.GUI.Pages
 
                 int cleanableCount = _registryIssues.Count(KitLugia.Core.RegistryCleaner.CanCleanIssue);
                 int blockedCount = _registryIssues.Count - cleanableCount;
-                int safeCount = cleanableCount;
-                int unsafeCount = blockedCount;
-
-                TxtRegistryScanResult.Text = $"{_registryIssues.Count} item(ns) encontrado(s) - {safeCount} automático(s), {unsafeCount} para revisão manual.";
-                TxtRegistryScanResult.Text = $"{_registryIssues.Count} item(ns) encontrado(s) - {cleanableCount} pode(m) ser selecionado(s), {blockedCount} bloqueado(s)/auditoria.";
+                TxtRegistryScanResult.Text = $"{_registryIssues.Count} item(ns) encontrado(s) — {cleanableCount} valores nomeados elegíveis, {blockedCount} somente diagnóstico/bloqueados.";
                 TxtRegistryScanResult.Foreground = _registryIssues.Count > 0
                     ? new SolidColorBrush(Color.FromRgb(255, 165, 0))
                     : new SolidColorBrush(Color.FromRgb(76, 175, 80));
@@ -485,10 +581,10 @@ namespace KitLugia.GUI.Pages
             buf.Flush();
 
             foreach (var line in result.Log) AddLog(line);
-            AddLog($"✅ Registro: {result.IssuesCleaned} entradas removidas, {result.IssuesSkipped} ignoradas.");
+            AddLog($"{(result.IssuesSkipped == 0 ? "✅" : "⚠")} Registro: {result.IssuesCleaned} valores removidos, {result.IssuesSkipped} ignorados/falharam.");
 
-            TxtRegistryScanResult.Text = $"Limpeza concluída: {result.IssuesCleaned} removidas.";
-            TxtRegistryScanResult.Foreground = new SolidColorBrush(Color.FromRgb(76, 175, 80));
+            TxtRegistryScanResult.Text = $"{(result.IssuesSkipped == 0 ? "Concluído" : "Concluído com avisos")}: {result.IssuesCleaned} valores removidos, {result.IssuesSkipped} ignorados/falharam.";
+            TxtRegistryScanResult.Foreground = new SolidColorBrush(result.IssuesSkipped == 0 ? Color.FromRgb(76, 175, 80) : Color.FromRgb(255, 165, 0));
             _registryIssues = null;
             RegistryIssuesBorder.Visibility = Visibility.Collapsed;
             BtnCopyRegistryIssues.IsEnabled = false;
@@ -542,9 +638,11 @@ namespace KitLugia.GUI.Pages
                 var issue = vm.Issue;
                 bool canClean = KitLugia.Core.RegistryCleaner.CanCleanIssue(issue);
 
-                if (!canClean && !await mw.ShowConfirmationDialog(
-                    $"⚠️ Este item está marcado como BLOQUEADO (não seguro).\n\n{issue.Description}\n\n{issue.RegistryPath}\n\nTem certeza que deseja remover manualmente?"))
+                if (!canClean)
+                {
+                    AddLog("Este item é somente diagnóstico. O auditor não permite remover chaves inteiras ou itens bloqueados.");
                     return;
+                }
 
                 if (canClean && !await mw.ShowConfirmationDialog($"Remover:\n{issue.Description}?"))
                     return;
@@ -635,6 +733,16 @@ namespace KitLugia.GUI.Pages
             AddLog($"✅ Selecionados todos os {_registryIssueViewModels.Count(v => v.CanClean)} itens automáticos.");
         }
 
+        private static bool HasCleanupWarnings(IEnumerable<string> lines) =>
+            lines.Any(line => line.Contains("🔒", StringComparison.Ordinal) ||
+                              line.Contains("⚠", StringComparison.Ordinal) ||
+                              line.Contains("erro", StringComparison.OrdinalIgnoreCase) ||
+                              line.Contains("falha", StringComparison.OrdinalIgnoreCase) ||
+                              line.Contains("não removido", StringComparison.OrdinalIgnoreCase) ||
+                              line.Contains("bloqueado", StringComparison.OrdinalIgnoreCase) ||
+                              line.Contains("link/junction", StringComparison.OrdinalIgnoreCase) ||
+                              line.Contains("fora dos diretórios permitidos", StringComparison.OrdinalIgnoreCase));
+
         private static string FormatBytes(long bytes) => bytes switch
         {
             >= 1_073_741_824 => $"{bytes / 1_073_741_824.0:N1} GB",
@@ -647,16 +755,16 @@ namespace KitLugia.GUI.Pages
         {
             var items = new ObservableCollection<EvidenceItemViewModel>
             {
-                new("Recent Documents (MRU)", "Documentos abertos recentemente via File Explorer"),
+                new("Recent Documents (MRU)", "Remove valores RecentDocs do Explorer e atalhos da pasta Recent do perfil atual"),
                 new("RunMRU (Executar)", "Comandos digitados no Executar (Win+R)"),
-                new("Typed URLs (IE/Edge)", "URLs digitadas no Internet Explorer e Edge"),
+                new("Typed URLs (IE/Edge)", "URLs digitadas no histórico de endereços do IE/Edge; não apaga histórico de outros navegadores"),
                 new("UserAssist", "Rastro de programas executados via Explorer"),
-                new("BagMRU (Pastas)", "Histórico de navegação em pastas"),
+                new("BagMRU (Pastas)", "Histórico de visualização de pastas; preserva a configuração do layout dos ícones da Área de Trabalho"),
                 new("Jump Lists", "Listas de atalhos recentes na taskbar"),
-                new("Windows Timeline", "Banco de dados de atividades (ActivitiesCache.db)"),
-                new("Clipboard History", "Histórico da área de transferência"),
+                new("Windows Timeline", "Remove somente ActivitiesCache.db do perfil local; não varre outros bancos .db do ConnectedDevicesPlatform"),
+                new("Clipboard History", "Remove arquivos locais do histórico da área de transferência; conteúdo sincronizado na nuvem pode permanecer"),
                 new("Prefetch", "Arquivos .pf de pré-carregamento de apps"),
-                new("Office MRU", "Documentos recentes do Microsoft Office"),
+                new("Word MRU (Office)", "Remove a lista de documentos recentes do Word; não limpa MRU de Excel, PowerPoint ou outros apps Office"),
                 new("Visual Studio MRU", "Projetos recentes do Visual Studio")
             };
             EvidenceList.ItemsSource = items;
@@ -687,14 +795,15 @@ namespace KitLugia.GUI.Pages
                 return;
             }
 
-            if (System.Windows.MessageBox.Show($"Limpar {selected.Count} categora(s) de evidncias?\n\nIsso remover rastros de uso do sistema.",
-                "Limpeza de Evidncias", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            if (System.Windows.MessageBox.Show($"Limpar {selected.Count} categoria(s) de privacidade selecionada(s)?\n\nIsso remove históricos e rastros de uso somente das categorias marcadas. A ação não pode ser desfeita.",
+                "Limpeza de Evidências", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
                     return;
 
                 BtnCleanEvidence.IsEnabled = false;
                 BtnCleanEvidence.Content = "⏳";
 
                 int totalItems = 0;
+                int failedCategories = 0;
 
                 await Task.Run(() =>
                 {
@@ -711,7 +820,7 @@ namespace KitLugia.GUI.Pages
                         { "Windows Timeline", EvidenceCleaner.CleanWindowsTimeline },
                         { "Clipboard History", EvidenceCleaner.CleanClipboardHistory },
                         { "Prefetch", EvidenceCleaner.CleanPrefetch },
-                        { "Office MRU", EvidenceCleaner.CleanOfficeMRU },
+                        { "Word MRU (Office)", EvidenceCleaner.CleanOfficeMRU },
                         { "Visual Studio MRU", EvidenceCleaner.CleanVisualStudioMRU }
                     };
 
@@ -724,11 +833,16 @@ namespace KitLugia.GUI.Pages
                             sel.Status = $"{items} itens limpos";
                             totalItems += items;
                         }
-                        catch (Exception ex) { Logger.LogError("CleanEvidence", $"{sel.Name}: {ex.Message}"); }
+                        catch (Exception ex)
+                        {
+                            failedCategories++;
+                            sel.Status = "Falha — consulte o log";
+                            Logger.LogError("CleanEvidence", $"{sel.Name}: {ex.Message}");
+                        }
                     }
                 });
 
-                string msg = $"✅ Limpeza concluída!\n\nTotal: {totalItems} itens removidos";
+                string msg = $"{(failedCategories == 0 ? "✅ Limpeza concluída!" : "⚠ Limpeza concluída com falhas") }\n\nTotal: {totalItems} itens removidos\nCategorias com falha: {failedCategories}";
                 System.Windows.MessageBox.Show(msg, "Limpeza de Evidncias", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex)
@@ -1200,6 +1314,9 @@ namespace KitLugia.GUI.Pages
         public string RegistryPath => _issue.RegistryPath;
         public string ValueName => _issue.ValueName;
         public string CurrentValue => _issue.CurrentValue;
+        public string TargetDescription => string.IsNullOrWhiteSpace(_issue.ValueName)
+            ? $"Chave inteira: {_issue.RegistryPath}"
+            : $"Valor '{_issue.ValueName}' em {_issue.RegistryPath}";
     }
 
     public class EvidenceItemViewModel : System.ComponentModel.INotifyPropertyChanged

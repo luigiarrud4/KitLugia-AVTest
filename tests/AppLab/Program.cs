@@ -240,7 +240,12 @@ class Program
             {
                 if (m is string s && s.Contains(MARCA)) recebidas++;
             };
+            System.Action<string, string> upsertHandler = (key, message) =>
+            {
+                if (message != null && message.Contains(MARCA)) recebidas++;
+            };
             KitLugia.Core.Logger.OnLogReceived += handler;
+            KitLugia.Core.Logger.OnLogUpsertReceived += upsertHandler;
             string key = "applab|teste";
             KitLugia.Core.Logger.ResetLogState(key);
 
@@ -267,6 +272,7 @@ class Program
                   $"recebidas={recebidas}");
 
             KitLugia.Core.Logger.OnLogReceived -= handler;
+            KitLugia.Core.Logger.OnLogUpsertReceived -= upsertHandler;
             KitLugia.Core.Logger.ResetLogState(key);
         }
 

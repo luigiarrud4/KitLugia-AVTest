@@ -16,7 +16,9 @@ namespace KitLugia.GUI.Logging
         // --- Configuração de limites ---
         // O anel em memória guarda no máximo estas linhas. O arquivo em disco guarda TUDO.
         // 20.000 linhas * ~150 bytes = ~3 MB de RAM — inofensivo, e a UI vê apenas ~30 por vez.
-        public const int MaxInMemoryLines = 20000;
+        // Mantém o histórico vivo pequeno. O histórico completo é persistido em disco;
+        // não precisamos reter dezenas de milhares de strings em duas coleções na RAM.
+        public const int MaxInMemoryLines = 2000;
         // Rotação do arquivo em disco para não crescer para sempre.
         private const long MaxFileBytes = 64 * 1024 * 1024; // 64 MB
 
@@ -64,19 +66,31 @@ namespace KitLugia.GUI.Logging
         /// <summary>Adiciona uma linha: vai para o anel e para o arquivo.</summary>
         public static void AppendLine(string line)
         {
+            AppendLines(new[] { line });
+        }
+
+        /// <summary>Persiste um lote com uma única abertura do arquivo.</summary>
+        public static void AppendLines(IReadOnlyList<string> lines)
+        {
+            if (lines == null || lines.Count == 0) return;
             lock (_lock)
             {
-                TotalLines++;
-                _ring.Add(line);
-                if (_ring.Count > MaxInMemoryLines)
-                    _ring.RemoveAt(0);
+                var diskBatch = new StringBuilder();
+                foreach (string line in lines)
+                {
+                    TotalLines++;
+                    _ring.Add(line);
+                    if (_ring.Count > MaxInMemoryLines)
+                        _ring.RemoveAt(0);
+                    diskBatch.AppendLine(line);
+                }
 
                 try
                 {
                     var fi = new FileInfo(_filePath);
                     if (fi.Exists && fi.Length > MaxFileBytes)
                         RotateFile();
-                    File.AppendAllText(_filePath, line + Environment.NewLine);
+                    File.AppendAllText(_filePath, diskBatch.ToString(), Encoding.UTF8);
                 }
                 catch
                 {

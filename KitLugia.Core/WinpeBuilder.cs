@@ -990,16 +990,26 @@ namespace KitLugia.Core
                 if (!File.Exists(etfs))
                     etfs = Path.Combine(mediaDir, "boot", "etfsboot.com");
                 string efisys = Path.Combine(mediaDir, "efi", "microsoft", "boot", "efisys.bin");
+                bool hasBiosBootSector = File.Exists(etfs);
+                bool hasUefiBootSector = File.Exists(efisys);
+
+                if (!hasBiosBootSector && !hasUefiBootSector)
+                    return (false, "Arquivos de boot El Torito ausentes (etfsboot.com e efisys.bin). A ISO não será gerada porque não há um setor de boot BIOS/UEFI válido.", null);
 
                 string args;
-                if (File.Exists(efisys) && File.Exists(etfs))
+                if (hasUefiBootSector && hasBiosBootSector)
                 {
                     // Dual-boot: BIOS (ElTorito) + UEFI
                     args = $"-bootdata:2#p0,e,b\"{etfs}\"#pEF,e,b\"{efisys}\" -o -u2 -udfver102 \"{mediaDir}\" \"{outputIsoPath}\"";
                 }
+                else if (hasUefiBootSector)
+                {
+                    // UEFI-only media: do not pass an empty BIOS boot image.
+                    args = $"-bootdata:1#pEF,e,b\"{efisys}\" -o -u2 -udfver102 \"{mediaDir}\" \"{outputIsoPath}\"";
+                }
                 else
                 {
-                    // Só BIOS boot
+                    // BIOS-only media
                     args = $"-b\"{etfs}\" -o -u2 -udfver102 \"{mediaDir}\" \"{outputIsoPath}\"";
                 }
 

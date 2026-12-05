@@ -28,7 +28,7 @@
                 </Grid.RowDefinitions>
 
                 <TextBlock Grid.Row="0" Text="&#x1F4BF; Rufus — Mídia Bootável" FontSize="26" FontWeight="SemiBold" Foreground="White" Margin="0,0,0,3"/>
-                <TextBlock Grid.Row="1" Text="Formate e crie pendrives/USB bootáveis a partir de ISOs." Foreground="#999" Margin="0,0,0,16"/>
+                <TextBlock Grid.Row="1" Foreground="#999" Margin="0,0,0,16"><Run Text="Formate e crie pendrives/USB bootáveis a partir de ISOs.  Código-fonte do projeto original: "/><Hyperlink NavigateUri="https://github.com/pbatard/rufus" RequestNavigate="RufusSource_RequestNavigate" Foreground="{DynamicResource AccentColor}">Rufus no GitHub</Hyperlink></TextBlock>
 
                 <!-- Device + Boot Selection in one row -->
                 <Grid Grid.Row="2" Margin="0,0,0,6">
@@ -45,8 +45,8 @@
                     <ComboBox x:Name="CboBootType" Grid.Column="4" Background="#2d2d2d" Foreground="White" BorderBrush="#444" FontSize="12" Height="34" Padding="6,0" Width="170" SelectedIndex="0">
                         <ComboBoxItem>Disco ou ISO</ComboBoxItem>
                         <ComboBoxItem>Imagem DD (Raw)</ComboBoxItem>
-                        <ComboBoxItem>FreeDOS</ComboBoxItem>
-                        <ComboBoxItem>Dual Boot (E2B)</ComboBoxItem>
+                        <ComboBoxItem IsEnabled="False">FreeDOS (em desenvolvimento)</ComboBoxItem>
+                        <ComboBoxItem IsEnabled="False">Dual Boot (em desenvolvimento)</ComboBoxItem>
                     </ComboBox>
                 </Grid>
 
@@ -84,14 +84,14 @@
                             <TextBlock Text="Sistema de arquivos" Foreground="#AAA" FontSize="11" Margin="0,0,0,2"/>
                             <ComboBox x:Name="CboFileSystem" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Height="30" FontSize="12">
                                 <ComboBoxItem IsSelected="True">FAT32</ComboBoxItem>
-                                <ComboBoxItem>NTFS</ComboBoxItem>
-                                <ComboBoxItem>exFAT</ComboBoxItem>
+                                <ComboBoxItem ToolTip="Ao criar mídia inicializável com ISO, instala a partição auxiliar UEFI:NTFS para boot em firmwares sem suporte NTFS nativo (MBR e GPT). Secure Boot pode exigir certificados UEFI de terceiros.">NTFS</ComboBoxItem>
+                                <ComboBoxItem IsEnabled="False" ToolTip="O driver exFAT auxiliar ainda não está habilitado para criação de mídia inicializável.">exFAT (em desenvolvimento)</ComboBoxItem>
                             </ComboBox>
                         </StackPanel>
                         <StackPanel Grid.Column="3" Margin="6,0,0,0">
                             <TextBlock Text="Cluster" Foreground="#AAA" FontSize="11" Margin="0,0,0,2"/>
                             <ComboBox x:Name="CboClusterSize" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Height="30" FontSize="12">
-                                <ComboBoxItem IsSelected="True">4096 (padrão)</ComboBoxItem>
+                                <ComboBoxItem IsSelected="True">4096 bytes</ComboBoxItem>
                                 <ComboBoxItem>8192</ComboBoxItem>
                                 <ComboBoxItem>16384</ComboBoxItem>
                                 <ComboBoxItem>32768</ComboBoxItem>
@@ -114,17 +114,17 @@
                             <TextBox x:Name="TxtLabel" Text="KITLUGIA" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Padding="6,0" Height="30" FontSize="12"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
-                            <CheckBox x:Name="ChkExtendedLabel" Content="Rótulo estendido" Foreground="#CCC" FontSize="11" Margin="0,4,0,0"/>
+                            <CheckBox x:Name="ChkExtendedLabel" IsEnabled="False" ToolTip="Ainda não implementado." Content="Rótulo estendido" Foreground="#777" FontSize="11" Margin="0,4,0,0"/>
                         </StackPanel>
                         <StackPanel Grid.Column="2" Margin="10,0,0,0">
-                            <TextBlock Text="Partição persistente (MB)" Foreground="#AAA" FontSize="11" Margin="0,0,0,2"/>
+                            <TextBlock Text="Persistência (em desenvolvimento)" Foreground="#777" FontSize="11" Margin="0,0,0,2"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="70"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="TxtPersistSize" Text="0" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Padding="6,0" Height="30" FontSize="12"/>
-                                <ComboBox Grid.Column="1" x:Name="CboPersistUnit" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Height="30" FontSize="11" Width="48" Margin="4,0,0,0" SelectedIndex="0">
+                                <TextBox x:Name="TxtPersistSize" IsEnabled="False" Text="0" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Padding="6,0" Height="30" FontSize="12"/>
+                                <ComboBox Grid.Column="1" x:Name="CboPersistUnit" IsEnabled="False" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Height="30" FontSize="11" Width="48" Margin="4,0,0,0" SelectedIndex="0">
                                     <ComboBoxItem>MB</ComboBoxItem>
                                     <ComboBoxItem>GB</ComboBoxItem>
                                 </ComboBox>
@@ -144,10 +144,7 @@
                         <TextBlock Grid.Row="0" Text="&#x2699; Opções do Windows Setup" Foreground="{DynamicResource AccentColor}" FontWeight="Bold" FontSize="12" Margin="0,0,0,8"/>
 
                         <WrapPanel Grid.Row="1" Margin="0,0,0,6">
-                            <CheckBox x:Name="ChkBypassTPM" IsChecked="True" Content="Ignorar TPM" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
-                            <CheckBox x:Name="ChkBypassSecureBoot" IsChecked="True" Content="Ignorar SecureBoot" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
-                            <CheckBox x:Name="ChkBypassRAM" IsChecked="True" Content="Ignorar RAM" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
-                            <CheckBox x:Name="ChkBypassStorage" IsChecked="True" Content="Ignorar Armazenamento" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
+                            <CheckBox x:Name="ChkBypassTPM" IsChecked="True" Content="Ignorar requisitos de hardware (TPM/CPU/Secure Boot/RAM/armazenamento)" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
                             <CheckBox x:Name="ChkLocalAccount" IsChecked="True" Content="Conta local" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
                             <CheckBox x:Name="ChkDisableDataColl" IsChecked="True" Content="Desativar telemetria" Foreground="#CCC" FontSize="11" Margin="0,0,10,3"/>
                             <CheckBox x:Name="ChkDisableBitlocker" IsChecked="True" Content="Desativar BitLocker" Foreground="#CCC" FontSize="11"/>
@@ -171,15 +168,15 @@
                 <!-- Checkboxes row -->
                 <WrapPanel Grid.Row="7" Margin="0,0,0,6">
                     <CheckBox x:Name="ChkQuickFormat" IsChecked="True" Content="Formatação rápida" Foreground="#CCC" FontSize="12" Margin="0,0,14,3"/>
-                    <CheckBox x:Name="ChkBadBlocks" Content="Bad blocks" Foreground="#CCC" FontSize="12" Margin="0,0,6,3"/>
+                    <CheckBox x:Name="ChkBadBlocks" IsEnabled="False" ToolTip="Teste de blocos defeituosos ainda não implementado." Content="Bad blocks (em desenvolvimento)" Foreground="#777" FontSize="12" Margin="0,0,6,3"/>
                     <ComboBox x:Name="CboNBPasses" Background="#2d2d2d" Foreground="White" BorderBrush="#444" Height="26" FontSize="11" Width="90" IsEnabled="False" Margin="0,0,14,3">
                         <ComboBoxItem IsSelected="True">1 passagem</ComboBoxItem>
                         <ComboBoxItem>2 passagens</ComboBoxItem>
                         <ComboBoxItem>4 passagens</ComboBoxItem>
                     </ComboBox>
-                    <CheckBox x:Name="ChkOldBiosFixes" Content="Correções BIOS antigo" Foreground="#CCC" FontSize="12" Margin="0,0,14,3"/>
-                    <CheckBox x:Name="ChkUefiValidation" Content="Validação UEFI" Foreground="#CCC" FontSize="12" Margin="0,0,14,3"/>
-                    <CheckBox x:Name="ChkMultiBoot" Content="Multi-boot" Foreground="#CCC" FontSize="12" Margin="0,0,0,3"/>
+                    <CheckBox x:Name="ChkOldBiosFixes" IsEnabled="False" ToolTip="Ainda não implementado." Content="Correções BIOS antigo" Foreground="#777" FontSize="12" Margin="0,0,14,3"/>
+                    <CheckBox x:Name="ChkUefiValidation" IsEnabled="False" ToolTip="Ainda não implementado." Content="Validação UEFI" Foreground="#777" FontSize="12" Margin="0,0,14,3"/>
+                    <CheckBox x:Name="ChkMultiBoot" IsEnabled="False" ToolTip="Carregador multi-ISO ainda não integrado." Content="Multi-boot (em desenvolvimento)" Foreground="#777" FontSize="12" Margin="0,0,0,3"/>
                 </WrapPanel>
 
                 <!-- Multi-ISO panel -->

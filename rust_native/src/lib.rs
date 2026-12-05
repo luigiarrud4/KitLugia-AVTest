@@ -195,6 +195,11 @@ pub mod mft;
 #[cfg(windows)]
 pub mod mft_index;
 
+// Batched directory metadata enumeration for CleanupManager. File deletion
+// and all cleanup policy remain in the managed Core layer.
+#[cfg(windows)]
+pub mod cleanup_scan;
+
 // ── Feather persistent index (reference, dead code for now) ─────
 #[cfg(windows)]
 pub mod feather_index;
@@ -786,7 +791,7 @@ pub unsafe extern "C" fn confidence_generate_ffi(
 //   * value match reads ONLY REG_SZ/REG_EXPAND_SZ data (skips binary blobs that
 //     .NET's GetValue() reads just to cast to string — a large chunk of the 151 ms)
 //     and reuses the same install-location / filename-confidence logic.
-//   * recursively descends for mode 1 (same depth guard: > 2 stops).
+//   * recursively descends for mode 1 (depth 5, bounded by a per-walk key budget).
 
 #[cfg(windows)]
 mod native_registry {
@@ -1094,10 +1099,17 @@ mod native_registry {
         exclusions: &[String],
         mode: u32,
         depth: u32,
+        visited: &mut usize,
         results: &mut Vec<String>,
     ) {
-        if mode == 1 && depth > 2 {
-            return;
+        if mode == 1 {
+            // Revo's recursive worker traverses substantially deeper than two levels.
+            // Keep the Kit scan bounded by both depth and total opened keys so common
+            // SOFTWARE hives do not turn into an unbounded registry walk.
+            if depth > 5 || *visited >= 12_000 {
+                return;
+            }
+            *visited += 1;
         }
         let handle = open_full_path(full);
         if handle == 0 {
@@ -1132,7 +1144,16 @@ mod native_registry {
                 results.push(child_full.clone());
             }
             if mode == 1 {
-                scan_key(&child_full, display, install, exclusions, mode, depth + 1, results);
+                scan_key(
+                    &child_full,
+                    display,
+                    install,
+                    exclusions,
+                    mode,
+                    depth + 1,
+                    visited,
+                    results,
+                );
             }
         }
         close_key(handle);
@@ -1178,6 +1199,7 @@ mod native_registry {
             .collect();
 
         let mut results: Vec<String> = Vec::new();
+        let mut visited: usize = 0;
         scan_key(
             &root,
             &display,
@@ -1185,6 +1207,7 @@ mod native_registry {
             &exclusions,
             mode as u32,
             0,
+            &mut visited,
             &mut results,
         );
 

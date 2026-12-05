@@ -30,8 +30,13 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Resources\BitsumHighestPerformance.pow" />
+    <EmbeddedResource Include="Resources\HopShrink\hop-shrink.zip"
+                      LogicalName="KitLugia.Core.Resources.HopShrink.hop-shrink.zip" />
     <!-- Base de OUIs (16.294 vendors / 21.362 prefixos) extraída do oui.db do TMAC v6 -->
     <EmbeddedResource Include="Resources\oui-vendors.txt.gz" />
+    <EmbeddedResource Include="..\ThirdParty\Rufus\res\uefi\uefi-ntfs.img"
+                      Link="uefi-ntfs.img"
+                      LogicalName="KitLugia.Core.uefi-ntfs.img" />
 
     <Content Include="Resources\BootGoodies\**" Exclude="Resources\BootGoodies\antix\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

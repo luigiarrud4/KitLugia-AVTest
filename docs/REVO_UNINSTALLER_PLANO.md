@@ -1,7 +1,10 @@
-﻿﻿﻿# Revo Uninstaller — Plano de análise restante
+# Revo Uninstaller — Plano de análise restante
 
 > Complementa [REVO_UNINSTALLER_ANALYSIS.md](REVO_UNINSTALLER_ANALYSIS.md).
-> Data: 05/10/2026. Estado: **Fase 0 concluída**; Fase 1/2/3 por fazer (§3 ao §7).
+> Data original: 05/10/2026; atualização: 02/12/2026. Fase 0 concluída;
+> scanner `Registry Classes`, worker genérico, perfis 0/1/2 e perfil AppModel
+> já mapeados estaticamente. Classificação final e validação dinâmica ainda
+> abertas. Ver `REVO_SCAN_PROFILES_AND_ROOTS_2026-12-02.md` e plano Rust.
 
 ## Objetivo
 
@@ -40,23 +43,33 @@ Filtros por substring já produziram 4 conclusões erradas em sessões anteriore
 
 Alvos prioritários, por impacto no nosso motor:
 
-### 1.1 Scanner de Registry Classes — `sub_14018D6C0` (~9 KB) 🔴 **prioritário**
-A maior diferença entre o Revo e nós: ele varre `SOFTWARE\Classes\*` completo
-(`CLSID`, `Interface`, `TypeLib`, `AppID`, `Mime`, `ActivatableClasses`, + `WOW6432Node`)
-à procura de referências ao diretório do app desinstalado.
-**Pergunta a responder:** dá falso positivo? Como limita a profundidade?
-Custo de performance? O nosso `KeyHasValueReferencing` (`DeepUninstaller.cs:3395`) só
-segue valores — nunca chaves filhas.
+### 1.1 Scanner de Registry Classes — `sub_14018DA70` / `sub_140182B20` **CONCLUÍDO: descompilação**
 
+**Concluído em 2026-12-02.** O orquestrador de Classes (`sub_14018DA70`) usa o worker recursivo `sub_140182B20`, que enumera subchaves e valores, pode comparar nomes de chave/valor e dados `REG_SZ`, `REG_EXPAND_SZ` e `REG_MULTI_SZ`, expande variáveis de ambiente e aceita comparação exata ou substring conforme o callsite. Passagens gerais usam profundidade 30; há chamadas especializadas com limites diferentes.
+
+**Falta fechar:** origem/semântica de todas as listas de entrada, pós-classificação final dos candidatos, cobertura dedicada de `ActivatableClasses` e falsos positivos/performance. O pós-processamento MSI `sub_14019E5B0` já foi identificado: cruza `LocalPackage`, patches, products, features, upgrade codes, components, folders e assemblies. O endereço antigo `0x14018D6C0` foi corrigido: é interior de `sub_14018D510`, não o scanner de Classes.
+
+Detalhes: `docs/REVO_REGISTRY_SCANNER_APPENDIX_2026-12-02.md`; dumps: `docs/revo-evidence-2026-12-02/`.
 ### 1.2 Marcadores `ADCU`/`ADAU` 🔴 **prioritário**
 0 xrefs de código confirmadas. **Perguntas:** quem escreve (instalação? primeiro scan?),
 formato do conteúdo (só o path? lista de paths?), e como o pós-scan os consome.
 Se for só "o path de AppData do app", é barato de portar e vale a pena.
 
 ### 1.3 `RegExclude` / `Junk Files\Exclude` / `\Include` 🟡
-`Uninstaller\RegExclude` tem 0 xrefs (`CDlgAddTracedRegExclude` é só RTTI de classe MFC).
-**Pergunta:** exclusão por app guardada como chave, valor, ou lista? É o `ResidualRule`
-do PC Manager reinventado.
+Writer encontrado: o menu do Registry Tree (`sub_1400948F0`, command 8696)
+grava cada caminho selecionado como **nome de valor** com DWORD `4` em
+`HKCU\Software\VS Revo Group\Revo Uninstaller\Uninstaller\RegExclude`;
+marca também os descendentes com estado 4. Ainda falta encontrar o reader e
+provar se essa subkey alimenta o scanner ou só restaura o estado visual da árvore.
+O RTTI `CDlgAddTracedRegExclude` existe, mas o construtor não tem xrefs de
+instanciação; o command 8699 é export HTML, não abertura desse diálogo. Até
+agora, a hipótese mais segura é writer sem reader demonstrado (possível código
+legado/morto), não uma exclusão persistente já comprovada.
+**Junk Files é diferente e já tem reader confirmado:** `sub_14004A510` carrega
+`Junk Files\Exclude`, adiciona `*./`, `*../`, 30 padrões internos e entradas do
+usuário; expande variáveis de ambiente e normaliza separadores. `sub_14004AA90`
+carrega `Junk Files\Include` e adiciona entradas marcadas com DWORD 1. Estas
+listas filtram o scanner de ficheiros Junk Files, não o Registry Classes.
 
 ### 1.4 Blocklist de caminhos do helper — `sub_14000E6E0` (análise anterior) 🟡
 Blocklist de **8 caminhos exactos**: `%UserProfile%`, `%ProgramFiles%`,
@@ -67,29 +80,76 @@ que tínhamos antes do `IsDirectlyInsideCriticalRoot`.
 
 ## Fase 2 — Persistência e contexto (pendente)
 
-### 2.1 Esquema SQLite 🟡
-O Revo linka `sqlite3` (`sqlite3_trace_v2` confirmado por `SCAN %S`).
-**Perguntas:** que tabelas? Guarda resultados de scan? Já teria um "orphan index"
-(estado anterior guardado) — se sim, é essencialmente o `captureBaseline` que dissemos
-que o Revo não faz, e vale a pena nuancear o documento.
+### 2.1 Uso do SQLite 🟡
+O `RevoUnin.exe` contém o engine SQLite estático (`sqlite_master`, `memdb`,
+`SCAN %S` e rotinas internas), mas a análise dirigida não encontrou caminho de
+DB persistente, schema de negócio ou SQL de histórico/scan. Há property-grid que
+filtra nomes `sqlite_`/`SQLITE_`, possivelmente UI/diagnóstico. **Não há evidência
+de um orphan index ou snapshot pré-uninstall**. Só reabrir este tópico se surgir
+um caminho de ficheiro/handle de DB ou uma query de negócio com xrefs.
 
-### 2.2 `RevoProcessDetector.sys` (32 KB, driver) 🔴
-O helper corre `sc stop revoprocessdetector` + `FilterUnload` ao fechar
-(`sub_14001B710`). **Perguntas:** o driver vigia que processos bloqueiam a remoção?
-É o mecanismo de "esperar pelo processo X"? Analisar no IDA é rápido (32 KB).
+### 2.2 `RevoProcessDetector.sys` (32 KB, driver) 🟡
+**Descompilado em 2026-12-02:** regista `PsSetCreateProcessNotifyRoutineEx`,
+guarda PID/PPID/command line numa fila limitada a 300 e publica os eventos pelo
+dispositivo `\\.\RevoDetector`, IOCTL `0x9C40E000`. O `RevoUninHelper` ativa
+`SeDebugPrivilege`/`SeLoadDriverPrivilege`, instala o INF via SetupAPI se
+necessário, abre o dispositivo e consome eventos por `DeviceIoControl`; no
+fecho usa `FilterUnload` e fallback `sc stop`.
+**Ainda por resolver:** para que o helper usa cada evento (possível associação
+com processos iniciados durante a desinstalação). `sub_140055A40` reconhece
+uninstallers com `\\Ctor.dll`/`\\ctor.dll`, `LaunchSetup` e flags `-uninstall`;
+`sub_140055F60` reconhece `msiexec.exe /x {GUID}`. `sub_140055320` cria
+`CDetectedInstaller`; `sub_140013040` cruza o identificador com regras internas;
+`sub_140012250` enfileira `DialogTask` quando o estado é 2 e o dispatcher
+encaminha o tipo 4 para `CNotification_LeftoversDetected` com `CCleanButton`.
+Isto aponta para deteção de uninstallers de terceiros e oferta de limpeza de
+resíduos, mas a decisão final e o timing ainda precisam de validação dinâmica.
+Também falta resolver a
+discrepância entre o INF `ActivityMonitor`/`FltMgr`/altitude 370331 e o binário
+com binding WDF e dispositivo/IRP WDM-style, que não mostra imports ou chamadas
+`FltRegisterFilter`/`FltStartFiltering`. Ver dumps `driver_functions.txt`,
+`RevoProcessDetector.inf`, `helper_driver_protocol.txt`,
+`helper_process_event_semantics.txt`, `helper_installer_detection.txt`,
+`helper_notification_flow.txt` e `helper_notification_vtables.txt`.
 
-### 2.3 Log estruturado 🟡
+### 2.3 Árvore `/leftovers` e SharedDlls 🟡
+`sub_1401791C0` carrega um `VSRegTree` serializado; `sub_14017D710` reconstrói
+os nós e `sub_14017D850` cria `VSRegTreeItem` com campos de estado/contexto.
+`sub_140012F90` filtra `Installer\\UserData\\...\\Components` para o ramo
+`Classes`; `sub_140013460` percorre serviços (semântica ainda pendente).
+
+Na ação de remover um candidato `SharedDlls`, `sub_140096CC0` chama
+`sub_140012BC0`, que lê o DWORD atual e subtrai a diferença entre os dois DWORDs
+guardados no candidato. Se o resultado é zero, chama `RegDeleteValueW`; caso
+contrário, atualiza com `RegSetValueExW`. Em `ACCESS_DENIED`, altera ACL/owner e
+tenta novamente. Isto é uma ação especial e destrutiva da UI, não o scanner
+read-only. Falta mapear os campos do candidato e a aplicação de `BackUpReg`.
+
+### 2.4 Log estruturado 🟡
 `sub_14004C9A0(criticidade, __FILE__, __LINE__, formato, ...)` — já tem caminhos
 decompilados (`BasicGUIControls.cpp:249`, `NotificationDlgs.cpp:214`).
 **Pergunta:** formato do ficheiro de log? É sempre escrevível? Nós só temos log simples.
 
 ## Fase 3 — Base de comparação (pendente)
 
-### 3.1 Corrigir afirmações sobre "ponto de restauro" 🔴
-Não encontrei `SRSetRestorePointA/W`, `SystemRestore`, `root\default`, `vssadmin` ou `wmic`
-em nenhum binário. **A confirmar:** a UI tem a opção e o código está lá (via COM
-`ISystemRestore` sem strings reconhecíveis) ou está morta nesta build?
-**Não dizer ao utilizador que o Revo cria ponto de restauro sem isto confirmado.**
+### 3.1 Ponto de restauro — implementação e integração confirmadas; frequência pendente 🟡
+O executável separado `RevoSrp.exe` (356.144 bytes) implementa criação por
+`SrClient.dll` (`SRSetRestorePointW` / `SRRemoveRestorePointW`) e fallback WMI
+`SystemRestore.CreateRestorePoint` (`RestorePointType=dword_14004F000`,
+`EventType=100`; `3` no decompilado é `VARIANT.vt=VT_I4`). O main passa `-t=1`,
+portanto o tipo efetivo é `APPLICATION_UNINSTALL` nos dois caminhos.
+`sub_140007860` valida o `SequenceNumber` consultando `SELECT * FROM
+SystemRestore`; se a validação falha, tenta remover o ponto e usa o caminho WMI.
+`RevoUnin.exe` chama `RevoSrp.exe -SRP -t=1 -name="Revo Uninstaller's restore
+point - <app>"`; quatro handlers do fluxo leem `Uninstaller\\Create System
+Restore Pont` (default 1). O launcher espera o processo e exige exit code 1.
+Antes da criação, o helper grava DWORD zero em `SystemRestorePointCreationFrequency`
+e `RPSessionInterval` via `RegSetValueExW`; não lê os valores antigos nem foi
+encontrada restauração posterior. Zero em `SystemRestorePointCreationFrequency`
+contorna a supressão padrão de 24 h documentada pela Microsoft; `RPSessionInterval`
+zero é o default que desativa checkpoints agendados durante a sessão. Falta fechar
+o uso de `LastIndex` e provar cobertura de todos os caminhos de desinstalação. Dumps em
+`revo-evidence-2026-12-02/revosrp_*.txt` e `main_revosrp_*.txt`.
 
 ### 3.2 Validação dinâmica (só com autorização explícita)
 Comparar lado a lado no mesmo PC: instalar uma app, desinstalar no Revo, depois no
@@ -117,7 +177,7 @@ KitLugia, e comparar listas. **Destrutivo — só com pedido explícito do utili
 | `sub_140161B60` | — | Ativar privilégio (SE_RESTORE/SE_BACKUP) | 🟡 |
 | `sub_14017F960` / `sub_14017FB20` | — | Ler/escrever DWORD de config | ✅ (assinatura) |
 | `sub_140163020` | — | `SHFileOperationW` wrapper | ✅ (chamada) |
-| `sub_14018D6C0` | ~9000 | Scanner de Registry Classes | 🟡 |
+| `sub_14018DA70` | — | Orquestrador de Registry Classes (worker `sub_140182B20`) | ✅ |
 | `sub_14001ACAAC` | — | Singleton de recursos/strings | ✅ (chamada) |
 
 ## 5. Tabela rápida de endereços (RevoUninHelper.exe)

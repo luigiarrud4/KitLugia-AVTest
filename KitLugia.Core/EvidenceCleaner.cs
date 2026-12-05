@@ -18,7 +18,7 @@ namespace KitLugia.Core
             "Windows Timeline",
             "Clipboard History",
             "Prefetch",
-            "Office MRU",
+            "Word MRU (Office)",
             "Visual Studio MRU"
         };
 
@@ -34,7 +34,7 @@ namespace KitLugia.Core
             results["Windows Timeline"] = CleanWindowsTimeline();
             results["Clipboard History"] = CleanClipboardHistory();
             results["Prefetch"] = CleanPrefetch();
-            results["Office MRU"] = CleanOfficeMRU();
+            results["Word MRU (Office)"] = CleanOfficeMRU();
             results["Visual Studio MRU"] = CleanVisualStudioMRU();
             return results;
         }
@@ -230,19 +230,9 @@ namespace KitLugia.Core
                 {
                     File.Delete(timelineDb); count++;
                 }
-                string cdpDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ConnectedDevicesPlatform");
-                if (Directory.Exists(cdpDir))
-                {
-                    foreach (var profileDir in Directory.GetDirectories(cdpDir))
-                    {
-                        foreach (var db in Directory.GetFiles(profileDir, "*.db"))
-                        {
-                            try { File.Delete(db); count++; } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                        }
-                    }
-                }
+                // Não apagar todos os *.db de ConnectedDevicesPlatform: o diretório
+                // contém bancos de dados que não são necessariamente histórico.
+                // O alvo de privacidade conhecido acima é o ActivitiesCache.db.
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             return count;
@@ -276,7 +266,7 @@ namespace KitLugia.Core
                 string prefetch = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Prefetch");
                 if (Directory.Exists(prefetch))
                 {
-                    foreach (var f in Directory.GetFiles(prefetch, "*.pf"))
+                    foreach (var f in Directory.GetFiles(prefetch, "*.pf", SearchOption.TopDirectoryOnly))
                     {
                         try { File.Delete(f); count++; } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                     }

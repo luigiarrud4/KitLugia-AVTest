@@ -562,28 +562,42 @@ namespace KitLugia.Core
             }
         }
 
-        public static async System.Threading.Tasks.Task<(bool Success, string Message)> DeepRemoveBloatwareAppAsync(string packageFullName, string displayName)
+        public static async System.Threading.Tasks.Task<(bool Success, string Message)> DeepRemoveBloatwareAppAsync(string packageFullName, string displayName, IProgress<string>? progress = null)
         {
             try
             {
-                await Task.Run(() => DeepUninstaller.KillProcessesForApp(displayName, extraExeNames: new List<string> { packageFullName.Split('_')[0] }));
-
                 string packageNameBase = packageFullName.Split('_')[0];
                 var errors = new List<string>();
+                bool removed = false;
+                bool packageManagerTimedOut = false;
+                progress?.Report($"Preparando remoção de {displayName}...");
 
-                // 1) Remove via PackageManager — verifica o RESULTADO real (antes era engolido
-                //    e o app sempre reportava sucesso mesmo sem remover nada).
+                // PackageManager is the primary API. Bound the wait: a stuck AppX deployment
+                // operation must never leave the Apps page spinning forever.
                 try
                 {
                     var pm = new Windows.Management.Deployment.PackageManager();
-
-                    // RemovePackageAsync (usuário atual) — se falhar, fallback via PowerShell.
-                    bool removed = false;
                     string? lastError = null;
                     try
                     {
                         var op = pm.RemovePackageAsync(packageFullName);
-                        var dr = await op;
+                        var removalTask = Task.Run(async () => await op);
+                        var timer = Stopwatch.StartNew();
+                        while (!removalTask.IsCompleted && timer.Elapsed < TimeSpan.FromSeconds(120))
+                        {
+                            TimeSpan remaining = TimeSpan.FromSeconds(120) - timer.Elapsed;
+                            await Task.WhenAny(removalTask, Task.Delay(remaining < TimeSpan.FromSeconds(15) ? remaining : TimeSpan.FromSeconds(15)));
+                            if (!removalTask.IsCompleted)
+                                progress?.Report($"Aguardando o Windows remover {displayName}... ({timer.Elapsed:mm\\:ss})");
+                        }
+                        if (!removalTask.IsCompleted)
+                        {
+                            try { op.Cancel(); } catch { }
+                            packageManagerTimedOut = true;
+                            await Task.WhenAny(removalTask, Task.Delay(TimeSpan.FromSeconds(5)));
+                            throw new System.TimeoutException("PackageManager excedeu o limite de 120 segundos; a operação foi cancelada.");
+                        }
+                        var dr = await removalTask;
                         if (dr != null && !string.IsNullOrWhiteSpace(dr.ErrorText))
                         {
                             lastError = dr.ErrorText;
@@ -595,129 +609,97 @@ namespace KitLugia.Core
                     }
                     catch (Exception ex) { lastError = ex.Message; }
 
-                    if (!removed)
+                    if (!removed && !packageManagerTimedOut)
                     {
-                        errors.Add($"RemovePackageAsync: {lastError ?? "falha desconhecida"}");
-
-                        // Fallback 2: PowerShell Remove-AppxPackage -AllUsers (robusto p/ apps provisionados)
+                        // Fallback: Remove-AppxPackage -AllUsers. Drain stdout and stderr
+                        // concurrently; reading one stream before waiting on the process can
+                        // deadlock when the other redirected pipe fills up.
                         try
                         {
-                            string ps = $"Remove-AppxPackage -AllUsers -Package '{packageFullName.Replace("'", "''")}' -ErrorAction Stop";
-                            using var proc = new Process
+                            string escapedPackage = packageFullName.Replace("'", "''");
+                            string ps = $"$ErrorActionPreference='Stop'; Remove-AppxPackage -AllUsers -Package '{escapedPackage}' -ErrorAction Stop";
+                            var psi = new ProcessStartInfo
                             {
-                                StartInfo = new ProcessStartInfo
-                                {
-                                    FileName = "powershell.exe",
-                                    Arguments = $"-NoProfile -Command \"{ps}\"",
-                                    UseShellExecute = false,
-                                    CreateNoWindow = true,
-                                    RedirectStandardOutput = true,
-                                    RedirectStandardError = true
-                                }
+                                FileName = "powershell.exe",
+                                Arguments = $"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{ps}\"",
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                RedirectStandardOutput = true,
+                                RedirectStandardError = true
                             };
-                            proc.Start();
-                            string err = await proc.StandardError.ReadToEndAsync();
-                            await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(120));
+                            using var proc = Process.Start(psi);
+                            if (proc == null) throw new InvalidOperationException("Não foi possível iniciar o PowerShell.");
+                            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                            var stderrTask = proc.StandardError.ReadToEndAsync();
+                            var processTimer = Stopwatch.StartNew();
+                            var waitTask = proc.WaitForExitAsync();
+                            try
+                            {
+                                while (!waitTask.IsCompleted && processTimer.Elapsed < TimeSpan.FromSeconds(120))
+                                {
+                                    TimeSpan remaining = TimeSpan.FromSeconds(120) - processTimer.Elapsed;
+                                    await Task.WhenAny(waitTask, Task.Delay(remaining < TimeSpan.FromSeconds(15) ? remaining : TimeSpan.FromSeconds(15)));
+                                    if (!waitTask.IsCompleted)
+                                        progress?.Report($"Finalizando remoção de {displayName}... ({processTimer.Elapsed:mm\\:ss})");
+                                }
+                                if (!waitTask.IsCompleted)
+                                    throw new System.TimeoutException("Remove-AppxPackage excedeu 120 segundos.");
+                                await waitTask;
+                            }
+                            catch (System.TimeoutException)
+                            {
+                                try { proc.Kill(entireProcessTree: true); } catch { }
+                                try { await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                                throw new System.TimeoutException("Remove-AppxPackage excedeu 120 segundos; o processo foi encerrado.");
+                            }
+                            await Task.WhenAll(stdoutTask, stderrTask);
                             if (proc.ExitCode != 0)
-                                errors.Add($"Remove-AppxPackage: {err.Trim()}");
+                            {
+                                string detail = (await stderrTask).Trim();
+                                if (string.IsNullOrWhiteSpace(detail)) detail = (await stdoutTask).Trim();
+                                errors.Add($"Remove-AppxPackage (código {proc.ExitCode}): {detail}");
+                            }
+                            else
+                            {
+                                removed = true;
+                            }
                         }
                         catch (Exception ex) { errors.Add($"Remove-AppxPackage: {ex.Message}"); }
+                        if (!removed)
+                            errors.Insert(0, $"RemovePackageAsync: {lastError ?? "falha desconhecida"}");
+                    }
+                    else if (packageManagerTimedOut)
+                    {
+                        errors.Add($"RemovePackageAsync: {lastError ?? "tempo limite excedido"}. O fallback não foi iniciado para evitar duas operações de implantação simultâneas.");
                     }
                 }
                 catch (Exception ex) { errors.Add($"PackageManager: {ex.Message}"); }
 
-                await Task.Delay(800);
-
-                // 2) Limpar pasta de dados %LocalAppData%\Packages\<base>*
-                try
-                {
-                    string localPackages = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages");
-                    if (Directory.Exists(localPackages))
-                    {
-                        foreach (var dir in Directory.GetDirectories(localPackages, $"{packageNameBase}*"))
-                        {
-                            try { Directory.Delete(dir, true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                        }
-                    }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-                // 3) Limpar pasta em WindowsApps
-                try
-                {
-                    string winApps = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                        "WindowsApps");
-                    if (Directory.Exists(winApps))
-                    {
-                        foreach (var dir in Directory.GetDirectories(winApps, $"*{packageNameBase}*"))
-                        {
-                            string dirName = Path.GetFileName(dir);
-                            bool isProtected = false;
-                            foreach (var pkg in ProtectedUwpPackages)
-                            {
-                                if (dirName.Contains(pkg, StringComparison.OrdinalIgnoreCase))
-                                { isProtected = true; break; }
-                            }
-                            if (dirName.Contains("Microsoft.VCLibs", StringComparison.OrdinalIgnoreCase) ||
-                                dirName.Contains("Microsoft.NET", StringComparison.OrdinalIgnoreCase) ||
-                                dirName.Contains("Microsoft.UI.Xaml", StringComparison.OrdinalIgnoreCase))
-                            { isProtected = true; }
-
-                            if (!isProtected)
-                            {
-                                try { Directory.Delete(dir, true); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                            }
-                        }
-                    }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-                // 4) Remover provisionamento (DISM) — apps pré-instalados voltam se não fizer isso
-                try
-                {
-                    using var searcher = new ManagementObjectSearcher(
-                        $"SELECT * FROM Win32_ProvisionedApp WHERE PackageName LIKE '%{packageNameBase.Replace("'", "''")}%'");
-                    foreach (ManagementObject app in searcher.Get())
-                    {
-                        try
-                        {
-                            using var process = new Process
-                            {
-                                StartInfo = new ProcessStartInfo
-                                {
-                                    FileName = "dism",
-                                    Arguments = $"/online /remove-provisionedappxpackage /packagename:{app["PackageName"]} /quiet",
-                                    UseShellExecute = false,
-                                    CreateNoWindow = true,
-                                    RedirectStandardError = true
-                                }
-                            };
-                            process.Start();
-                            string err = await process.StandardError.ReadToEndAsync();
-                            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
-                        }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                    }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-                // 5) VERIFICAÇÃO REAL: o pacote ainda existe? (FindPackages casa por PACKAGE NAME, não FullName)
+                // Verify actual package registration before claiming success. Never manually
+                // delete WindowsApps or the package's LocalAppData: those are OS-managed and
+                // can still be in use/shared. Residual data is handed to the focused scanner.
                 bool stillInstalled = false;
+                progress?.Report($"Confirmando se {displayName} foi removido...");
                 try
                 {
                     var pm = new Windows.Management.Deployment.PackageManager();
-                    var found = pm.FindPackages(packageNameBase).FirstOrDefault()
-                        ?? pm.FindPackagesForUser("", packageNameBase).FirstOrDefault();
-                    stillInstalled = found != null;
+                    stillInstalled = pm.FindPackages(packageNameBase).Any()
+                        || pm.FindPackagesForUser("", packageNameBase).Any();
                 }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                catch (Exception ex)
+                {
+                    errors.Add($"Verificação pós-remoção: {ex.Message}");
+                    Logger.LogWarning("DeepRemoveBloatwareAppAsync", "Não foi possível confirmar o estado final do pacote.");
+                }
 
-                if (stillInstalled && errors.Count == 0)
-                    errors.Add("O pacote ainda está registrado após a remoção");
+                if (stillInstalled)
+                    errors.Add("O pacote ainda está registrado no Windows após a tentativa de remoção. Os dados foram preservados.");
 
                 if (errors.Count > 0)
                     return (false, string.Join(" | ", errors));
+
+                if (!removed && stillInstalled)
+                    return (false, "O Windows não confirmou a remoção do pacote.");
 
                 return (true, "Deep Uninstall concluído com sucesso");
             }
@@ -4130,27 +4112,11 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) DisableCoreParking()
         {
-            try
-            {
-                string[] subKeys = {
-                    @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\0cc5b647-c1df-4637-891a-dec35c318583",
-                    @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\ea4be0c1-7c65-46f8-8c17-f298766665d9"
-                };
-
-                foreach (var key in subKeys)
-                {
-                    Registry.SetValue($@"HKEY_LOCAL_MACHINE\{key}", "ValueMax", 0, RegistryValueKind.DWord);
-                    Registry.SetValue($@"HKEY_LOCAL_MACHINE\{key}", "ValueMin", 0, RegistryValueKind.DWord);
-                }
-
-                Logger.Log("Gaming Latency: Core Parking desativado (ValueMax=0, ValueMin=0)");
-                return (true, "Core Parking desativado. Todos os cores permanecem ativos.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("DisableCoreParking", ex.Message);
-                return (false, $"Falha ao desativar Core Parking: {ex.Message}");
-            }
+            bool success = GamingLatencyPowerProfile.TryApplyAcLowLatency(out bool changed, out string message);
+            Logger.Log(success
+                ? $"Gaming Latency: Core Parking AC {(changed ? "ajustado" : "já estava configurado")} — {message}"
+                : $"Gaming Latency: Core Parking AC não aplicado — {message}");
+            return (success, message);
         }
 
         /// <summary>
@@ -4293,155 +4259,51 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) DisableTimerCoalescing()
         {
-            try
-            {
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "CoalescingTimerInterval", 0, RegistryValueKind.DWord);
-                Logger.Log("Gaming Latency: Timer Coalescing desativado (CoalescingTimerInterval=0)");
-                return (true, "Timer Coalescing desativado. Timers de alta precisão ativados.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("DisableTimerCoalescing", ex.Message);
-                return (false, $"Falha ao desativar Timer Coalescing: {ex.Message}");
-            }
+            const string message = "Não aplicado: CoalescingTimerInterval não é um controle público universal de input lag. O Kit preserva o valor existente.";
+            Logger.Log("Gaming Latency: tweak de Timer Coalescing legado bloqueado — não é ajuste universal suportado.");
+            return (false, message);
         }
 
         public static (bool Success, string Message) OptimizeInputQueue()
         {
-            try
-            {
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 30, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 30, RegistryValueKind.DWord);
-                Logger.Log("Gaming Latency: Input Queue otimizado (Keyboard=30, Mouse=30)");
-                return (true, "Input Queue otimizado. Buffer de mouse/teclado definido para 30.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("OptimizeInputQueue", ex.Message);
-                return (false, $"Falha ao otimizar Input Queue: {ex.Message}");
-            }
+            const string message = "Não aplicado: reduzir KeyboardDataQueueSize/MouseDataQueueSize não reduz de forma comprovada a latência de entrada e pode descartar eventos. Os valores atuais foram preservados.";
+            Logger.Log("Gaming Latency: ajuste de Input Queue legado bloqueado — sem ganho de latência comprovado.");
+            return (false, message);
         }
 
         public static (bool Success, string Message) EnableGlobalTimerResolution()
         {
-            try
-            {
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "GlobalTimerResolutionRequests", 1, RegistryValueKind.DWord);
-                Logger.Log("Gaming Latency: Global Timer Resolution ativado (GlobalTimerResolutionRequests=1)");
-                return (true, "Global Timer Resolution ativado. Apps podem solicitar timers de 1ms.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("EnableGlobalTimerResolution", ex.Message);
-                return (false, $"Falha ao ativar Global Timer Resolution: {ex.Message}");
-            }
+            const string message = "Não aplicado: desde Windows 10 2004, timeBeginPeriod é uma solicitação por processo; esta chave global não substitui o pedido do jogo. O Kit preserva o Registro.";
+            Logger.Log("Gaming Latency: chave GlobalTimerResolutionRequests não gravada — timer é por processo.");
+            return (false, message);
         }
 
         public static (bool Success, string Message) SetSystemResponsivenessGaming()
         {
-            try
-            {
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 0, RegistryValueKind.DWord);
-                Logger.Log("Gaming Latency: SystemResponsiveness definido para 0 (modo gaming)");
-                return (true, "SystemResponsiveness definido para 0. Máxima performance para jogos.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("SetSystemResponsivenessGaming", ex.Message);
-                return (false, $"Falha ao definir SystemResponsiveness: {ex.Message}");
-            }
+            const string message = "Não aplicado: SystemResponsiveness=0 não é um ajuste universal de input lag nem garante prioridade máxima para o jogo. O valor atual foi preservado.";
+            Logger.Log("Gaming Latency: SystemResponsiveness=0 não gravado — tweak legado sem garantia de latência.");
+            return (false, message);
         }
 
         public static (bool Success, string Message, List<string> Applied) ApplyFullGamingLatencyProfile(int win32PriorityValue = 0x26)
         {
-            var applied = new List<string>();
-            var errors = new List<string>();
-
-            var win32Result = SetWin32PrioritySeparation(win32PriorityValue);
-            if (win32Result.Success) applied.Add($"Win32PrioritySeparation=0x{win32PriorityValue:X2}");
-            else errors.Add($"Win32PrioritySeparation: {win32Result.Message}");
-
-            var coreParkingResult = DisableCoreParking();
-            if (coreParkingResult.Success) applied.Add("CoreParking");
-            else errors.Add($"CoreParking: {coreParkingResult.Message}");
-
-            var timerResult = DisableTimerCoalescing();
-            if (timerResult.Success) applied.Add("TimerCoalescing");
-            else errors.Add($"TimerCoalescing: {timerResult.Message}");
-
-            var inputResult = OptimizeInputQueue();
-            if (inputResult.Success) applied.Add("InputQueue");
-            else errors.Add($"InputQueue: {inputResult.Message}");
-
-            var globalTimerResult = EnableGlobalTimerResolution();
-            if (globalTimerResult.Success) applied.Add("GlobalTimerResolution");
-            else errors.Add($"GlobalTimerResolution: {globalTimerResult.Message}");
-
-            var sysRespResult = SetSystemResponsivenessGaming();
-            if (sysRespResult.Success) applied.Add("SystemResponsiveness");
-            else errors.Add($"SystemResponsiveness: {sysRespResult.Message}");
-
-            Logger.Log($"Gaming Latency Profile aplicado. Itens: {applied.Count}, Erros: {errors.Count}");
-
-            if (applied.Count > 0)
-            {
-                string msg = errors.Count > 0 
-                    ? $"Profile aplicado parcialmente ({applied.Count}/{applied.Count + errors.Count}). Alguns erros: {string.Join(", ", errors.Take(2))}"
-                    : "Gaming Latency Profile aplicado com sucesso! Reinicie para todos os efeitos.";
-                return (true, msg, applied);
-            }
-            else
-            {
-                return (false, "Falha ao aplicar Gaming Latency Profile. Verifique permissões de administrador.", applied);
-            }
+            // O perfil antigo gravava valores de Registro sem garantia de efeito
+            // (e sem snapshot exato). Mantemos o parâmetro por compatibilidade de
+            // chamadas antigas, mas só aplicamos o ajuste suportado do plano AC.
+            var result = DisableCoreParking();
+            var applied = result.Success ? new List<string> { "Core Parking mínimo AC = 100%" } : new List<string>();
+            string message = result.Success
+                ? result.Message
+                : $"Perfil não aplicado: {result.Message}";
+            Logger.Log($"Gaming Latency Profile seguro: success={result.Success}; win32Priority solicitado=0x{win32PriorityValue:X2} (não alterado).");
+            return (result.Success, message, applied);
         }
 
         public static (bool Success, string Message) RevertGamingLatencyProfile()
         {
-            try
-            {
-                using var prioKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl", true);
-                prioKey?.SetValue("Win32PrioritySeparation", 2, RegistryValueKind.DWord);
-
-                using var sysProfKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", true);
-                if (sysProfKey != null)
-                    sysProfKey.SetValue("SystemResponsiveness", 20, RegistryValueKind.DWord);
-
-                using var kernelKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", true);
-                if (kernelKey != null)
-                    kernelKey.DeleteValue("CoalescingTimerInterval", false);
-
-                using var powerKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power", true);
-                if (powerKey != null)
-                    powerKey.DeleteValue("GlobalTimerResolutionRequests", false);
-
-                // Reverte Core Parking para valores padrão
-                string[] coreParkingKeys = {
-                    @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\0cc5b647-c1df-4637-891a-dec35c318583",
-                    @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\ea4be0c1-7c65-46f8-8c17-f298766665d9"
-                };
-                foreach (var key in coreParkingKeys)
-                {
-                    using var rk = Registry.LocalMachine.OpenSubKey(key, true);
-                    rk?.DeleteValue("ValueMax", false);
-                    rk?.DeleteValue("ValueMin", false);
-                }
-
-                // Reverte Input Queue para valores padrão
-                using var kbdKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", true);
-                kbdKey?.DeleteValue("KeyboardDataQueueSize", false);
-
-                using var mouKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", true);
-                mouKey?.DeleteValue("MouseDataQueueSize", false);
-
-                Logger.Log("Gaming Latency Profile revertido para padrões Windows");
-                return (true, "Gaming Latency Profile revertido. Configurações restauradas para padrão Windows.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("RevertGamingLatencyProfile", ex.Message);
-                return (false, $"Falha ao reverter: {ex.Message}");
-            }
+            bool success = GamingLatencyPowerProfile.TryRestore(out string message);
+            Logger.Log($"Gaming Latency Profile revert: success={success}; {message}");
+            return (success, message);
         }
 
         public static Dictionary<string, bool> CheckGamingLatencyStatus()
@@ -4458,31 +4320,10 @@ namespace KitLugia.Core
                 ["SystemResponsiveness"] = false,
             };
 
-            try
-            {
-                int win32Value = GetWin32PrioritySeparation();
-                status["Win32PrioritySeparation"] = win32Value != 2;
-
-                var coreParkingValue = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\0cc5b647-c1df-4637-891a-dec35c318583", "ValueMax", 64);
-                status["CoreParking"] = coreParkingValue is int cpVal && cpVal == 0;
-
-                var timerValue = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "CoalescingTimerInterval", null);
-                status["TimerCoalescing"] = timerValue is int tVal && tVal == 0;
-
-                var kbdValue = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 100);
-                var mouseValue = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 100);
-                status["InputQueue"] = kbdValue is int kVal && kVal == 30 && mouseValue is int mVal && mVal == 30;
-
-                var globalTimerValue = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "GlobalTimerResolutionRequests", 0);
-                status["GlobalTimerResolution"] = globalTimerValue is int gtVal && gtVal == 1;
-
-                var sysRespValue = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20);
-                status["SystemResponsiveness"] = sysRespValue is int srVal && srVal == 0;
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("CheckGamingLatencyStatus", ex.Message);
-            }
+            if (GamingLatencyPowerProfile.TryReadCurrentState(out var powerState, out string message) && powerState != null)
+                status["CoreParking"] = powerState.AcMinCores >= 100;
+            else
+                Logger.LogWarning("CheckGamingLatencyStatus", message);
 
             return status;
         }
@@ -8189,25 +8030,8 @@ namespace KitLugia.Core
 
         public static bool IsCoreParkingDisabled()
         {
-            try
-            {
-                string[] keys = {
-                    @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\0cc5b647-c1df-4637-891a-dec35c318583",
-                    @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\ea4be0c1-7c65-46f8-8c17-f298766665d9"
-                };
-                using var localMachine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                foreach (var keyPath in keys)
-                {
-                    using var key = localMachine.OpenSubKey(keyPath, false);
-                    if (key == null) continue;
-                    var valMax = key.GetValue("ValueMax");
-                    var valMin = key.GetValue("ValueMin");
-                    if (valMax == null || Convert.ToInt32(valMax) != 0) return false;
-                    if (valMin == null || Convert.ToInt32(valMin) != 0) return false;
-                }
-                return true;
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
+            return GamingLatencyPowerProfile.TryReadCurrentState(out var state, out _) &&
+                   state != null && state.AcMinCores >= 100;
         }
 
         public static (bool Success, string Message) ToggleAutoCacheTweak()

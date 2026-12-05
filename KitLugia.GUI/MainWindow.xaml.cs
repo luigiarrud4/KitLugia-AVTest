@@ -168,7 +168,9 @@ namespace KitLugia.GUI
 
     public partial class MainWindow : Window, INotifyPropertyChanged
     {
-        private const int MaxVisibleToasts = 6;
+        // Mantem os avisos operacionais compactos no canto superior direito.
+        // Mensagens completas continuam no historico/log; o toast e apenas uma previa.
+        private const int MaxVisibleToasts = 4;
 
         // =========================================================
         // FIX: janela maximizada nao preenchia a tela (bordas visiveis).
@@ -272,6 +274,7 @@ namespace KitLugia.GUI
 
 
         private Action<string>? _logHandler;
+        private Action<string, string>? _logUpsertHandler;
         private Action? _notificationCountHandler;
 
         // Tray Icon RAM Monitor
@@ -753,6 +756,8 @@ namespace KitLugia.GUI
             // Conecta o Logger do Core ao Console da GUI
             _logHandler = (msg) => ConsoleManager.WriteLine(msg);
             KitLugia.Core.Logger.OnLogReceived += _logHandler;
+            _logUpsertHandler = (key, msg) => ConsoleManager.UpsertLine(key, msg);
+            KitLugia.Core.Logger.OnLogUpsertReceived += _logUpsertHandler;
 
             // Conecta o contador de notificações
             _notificationCountHandler = UpdateNotificationBadge;
@@ -1981,30 +1986,31 @@ namespace KitLugia.GUI
             }
         }
 
- // 🔥 LIMPEZA MANUAL: Botão para forçar limpeza de memory leaks
+ // Limpeza manual do heap gerenciado do próprio KitLugia.
         private async void BtnCleanMemory_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                Logger.Log("🧹 Iniciando limpeza manual de memory leaks...");
+                Logger.Log("🧹 Iniciando avaliação do heap gerenciado do KitLugia...");
                 
                 var result = await AggressiveMemoryCleaner.PerformAggressiveCleanup();
                 
                 var message = $"""
-                    ✅ Limpeza Concluída!
+                    ✅ Avaliação concluída!
                     
-                    Memória antes: {result.MemoryBefore / 1024 / 1024:F1} MB
-                    Memória depois: {result.MemoryAfter / 1024 / 1024:F1} MB
-                    Liberado: {result.Freed / 1024 / 1024:F1} MB
+                    Heap antes: {result.MemoryBefore / 1024 / 1024:F1} MB
+                    Heap depois: {result.MemoryAfter / 1024 / 1024:F1} MB
+                    Delta observado: {result.Freed / 1024 / 1024:F1} MB
                     
-                    Total acumulado liberado: {AggressiveMemoryCleaner.TotalMemoryFreed / 1024 / 1024:F1} MB
+                    Total acumulado de deltas do heap: {AggressiveMemoryCleaner.TotalMemoryFreed / 1024 / 1024:F1} MB
                     Limpezas realizadas: {AggressiveMemoryCleaner.CleanupCount}
+                    Nota: delta do heap gerenciado não significa a mesma quantidade de RAM devolvida ao Windows.
                     """;
                 
                 Logger.Log(message);
                 
                 // Mostra notificação de confirmação
-                ShowSuccess("🧹 Limpeza Concluída", $"Liberados {result.Freed / 1024 / 1024:F1} MB");
+                ShowSuccess("🧹 Avaliação concluída", $"Delta observado no heap: {result.Freed / 1024 / 1024:F1} MB");
             }
             catch (Exception ex)
             {
@@ -2458,6 +2464,7 @@ namespace KitLugia.GUI
                     Padding = new Thickness(15, 10, 15, 10),
                     Margin = new Thickness(0, 0, 0, 10),
                     Width = 300,
+                    MaxHeight = 92,
                     Effect = new System.Windows.Media.Effects.DropShadowEffect
                     {
                         Color = System.Windows.Media.Colors.Black,
@@ -2527,7 +2534,9 @@ namespace KitLugia.GUI
                     Text = taskInfo.TaskName,
                     FontSize = 12,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(Colors.White)
+                    Foreground = new SolidColorBrush(Colors.White),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxHeight = 18
                 };
 
                 var pageText = new TextBlock
@@ -2535,7 +2544,9 @@ namespace KitLugia.GUI
                     Text = taskInfo.PageName,
                     FontSize = 10,
                     Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(136, 136, 136)),
-                    Margin = new Thickness(0, 2, 0, 0)
+                    Margin = new Thickness(0, 2, 0, 0),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxHeight = 16
                 };
 
                 stackPanel.Children.Add(titleText);
@@ -3044,6 +3055,11 @@ namespace KitLugia.GUI
                     KitLugia.Core.Logger.OnLogReceived -= _logHandler;
                     _logHandler = null;
                 }
+                if (_logUpsertHandler != null)
+                {
+                    KitLugia.Core.Logger.OnLogUpsertReceived -= _logUpsertHandler;
+                    _logUpsertHandler = null;
+                }
                 if (_notificationCountHandler != null)
                 {
                     NotificationHistoryManager.OnCountChanged -= _notificationCountHandler;
@@ -3212,8 +3228,17 @@ namespace KitLugia.GUI
                 if (!string.IsNullOrEmpty(release.Name))
                     bannerMsg += $" - {release.Name}";
                 bannerMsg += $"\n\nSua versão: {currentVersion}\nNova versão: {latestVersion}";
-                if (!string.IsNullOrEmpty(release.Body))
-                    bannerMsg += $"\n\n{release.Body}";
+                if (!string.IsNullOrWhiteSpace(release.Body))
+                {
+                    const int maxUpdatePreviewChars = 1800;
+                    string releasePreview = release.Body.Trim();
+                    if (releasePreview.Length > maxUpdatePreviewChars)
+                        releasePreview = releasePreview[..maxUpdatePreviewChars].TrimEnd() +
+                            "\n\n… descrição resumida nesta notificação. Abra a página Atualizar para ler as notas completas.";
+                    else
+                        releasePreview += "\n\nAbra a página Atualizar para ver as notas completas.";
+                    bannerMsg += $"\n\n{releasePreview}";
+                }
 
                 Dispatcher.Invoke(() =>
                 {

@@ -11,6 +11,9 @@ namespace KitLugia.Core
         public static bool DisableOutputLimit = false;
         public static bool VerboseCheckLogs = false;
         public static event Action<string>? OnLogReceived;
+        // Logs de estado recorrente podem atualizar a mesma linha no console, sem
+        // perder a trilha append-only do arquivo de diagnóstico.
+        public static event Action<string, string>? OnLogUpsertReceived;
 
         static Logger()
         {
@@ -120,7 +123,9 @@ namespace KitLugia.Core
 
                     if (!mudou && !heartbeat)
                     {
-                        StateLogLast[key] = (count, now, compare, last.At);
+                        // `At` representa a última linha realmente emitida. Atualizá-lo
+                        // em todo ciclo suprimido impedia o heartbeat de vencer para sempre.
+                        StateLogLast[key] = (count, last.At, compare, last.First);
                         return;
                     }
 
@@ -129,13 +134,13 @@ namespace KitLugia.Core
                         : $"{message}  (x{count} em {(now - last.At).TotalMinutes:F0} min sem mudar)";
                     StateLogLast[key] = (1, now, compare, now);
                     WriteToFile("INFO", saida);
-                    OnLogReceived?.Invoke(saida);
+                    OnLogUpsertReceived?.Invoke(key, saida);
                     return;
                 }
 
                 StateLogLast[key] = (1, now, compare, now);
                 WriteToFile("INFO", message);
-                OnLogReceived?.Invoke(message);
+                OnLogUpsertReceived?.Invoke(key, message);
             }
         }
 

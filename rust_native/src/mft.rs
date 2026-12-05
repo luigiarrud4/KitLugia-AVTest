@@ -60,6 +60,9 @@ unsafe extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn ReadFile(h: isize, buf: *mut u8, bytes: u32, read: *mut u32, ov: *mut u8) -> i32;
     fn SetFilePointerEx(h: isize, dist: i64, new_pos: *mut i64, method: u32) -> i32;
+    fn GetCurrentThread() -> isize;
+    fn GetThreadPriority(thread: isize) -> i32;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     #[cfg(test)]
     pub(super) fn GetLastError() -> u32;
 }
@@ -73,6 +76,36 @@ const INVALID_HANDLE: isize = -1;
 const FILE_BEGIN: u32 = 0;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 const SECTOR: usize = 512;
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+
+/// Reduz a prioridade apenas durante a leitura/análise MFT. O guard restaura
+/// a prioridade original antes de a thread do ThreadPool voltar ao pool.
+struct MftThreadPriorityGuard {
+    thread: isize,
+    previous: i32,
+}
+
+impl MftThreadPriorityGuard {
+    fn enter() -> Option<Self> {
+        let thread = unsafe { GetCurrentThread() };
+        let previous = unsafe { GetThreadPriority(thread) };
+        if previous == THREAD_PRIORITY_ERROR_RETURN
+            || unsafe { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) } == 0
+        {
+            return None;
+        }
+        Some(Self { thread, previous })
+    }
+}
+
+impl Drop for MftThreadPriorityGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadPriority(self.thread, self.previous);
+        }
+    }
+}
 
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
@@ -817,6 +850,9 @@ fn scan_volume(root: &str, prefixes: &[Vec<u16>], progress: ProgressFn) -> Resul
 // emissao para o indice persistente poder gravar/reusar este estado sem
 // repetir a leitura do disco.
 pub(crate) fn scan_volume_data(root: &str, progress: ProgressFn) -> Result<VolumeData, i32> {
+    // A chamada vem de um worker do KitLugia. Mantê-la abaixo do normal evita
+    // que a leitura/merge do índice tome o scheduler da interface WPF.
+    let _caller_priority = MftThreadPriorityGuard::enter();
     let device = volume_device(root);
     let v = read_table(&device)?;
 
@@ -826,13 +862,12 @@ pub(crate) fn scan_volume_data(root: &str, progress: ProgressFn) -> Result<Volum
     let slices = build_slices(&v);
     let total_records: u64 = slices.iter().map(|s| s.count as u64).sum();
     let claimed = AtomicUsize::new(0);
-    // ~75% dos nucleos: o parse satura banda de memoria e CPU; reservar
-    // folga evita que a UI/render do processo hospedeiro fiquem sem
-    // scheduler (travada de ~2s durante o scan).
+    // Limite deliberadamente conservador: o valor anterior (~75% dos núcleos)
+    // ainda saturava CPU/banda de memória e fazia a UI do WPF parecer parada.
+    // Um a três workers mantêm o scan útil sem monopolizar a máquina.
     let workers = std::thread::available_parallelism()
-        .map(|n| (n.get() * 3) / 4)
-        .unwrap_or(4)
-        .max(2)
+        .map(|n| (n.get() / 4).clamp(1, 3))
+        .unwrap_or(2)
         .min(slices.len())
         .max(1);
     let mut entries: Vec<Entry> = Vec::new();
@@ -846,6 +881,7 @@ pub(crate) fn scan_volume_data(root: &str, progress: ProgressFn) -> Result<Volum
         for _ in 0..workers {
             let (slices, claimed, sender, device) = (&slices, &claimed, sender.clone(), &device);
             scope.spawn(move || {
+                let _worker_priority = MftThreadPriorityGuard::enter();
                 let read = || -> Result<(), i32> {
                     let h = open_handle(device)?;
                     // Room for a slice plus alignment on both ends.

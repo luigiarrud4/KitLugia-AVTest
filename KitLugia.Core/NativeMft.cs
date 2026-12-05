@@ -138,6 +138,20 @@ namespace KitLugia.Core
         public MftIndex? Index;
     }
 
+    internal readonly record struct MftPortableCandidate(
+        int PrefixIndex,
+        string FolderName,
+        string MainExecutableRelativePath,
+        int ExeTopCount,
+        int NonInstallerExeCount,
+        int DllCount,
+        int FileCount,
+        long TotalSizeBytes,
+        long MainExecutableSize,
+        ulong LastWriteFileTime,
+        bool HasUninstaller,
+        bool HasConfigFiles);
+
     public static class NativeMft
     {
         public const uint PrefixNotFound = 0xFFFF_FFFF;
@@ -164,7 +178,234 @@ namespace KitLugia.Core
         [DllImport("rust_native.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern int mft_folder_sizes_ffi(IntPtr volumeRoot, IntPtr prefixes,
             IntPtr outBuf, int outCount, MftProgressCallback? progress);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PortableCandidateRaw
+        {
+            public uint PrefixIndex;
+            public uint ExeTopCount;
+            public uint NonInstallerExeCount;
+            public uint DllCount;
+            public uint FileCount;
+            public uint Flags;
+            public ulong TotalBytes;
+            public ulong MainExeSize;
+            public ulong LastWrite;
+            public uint FolderNameOffset;
+            public uint FolderNameLength;
+            public uint MainExeOffset;
+            public uint MainExeLength;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PortableCandidateResultRaw
+        {
+            public IntPtr Entries;
+            public UIntPtr EntriesLength;
+            public IntPtr Strings;
+            public UIntPtr StringsLength;
+            public IntPtr PrefixStatus;
+            public UIntPtr PrefixCount;
+            public int Status;
+        }
+
+        [DllImport("rust_native.dll", CallingConvention = CallingConvention.Cdecl,
+            EntryPoint = "mft_portable_candidates_ffi")]
+        private static extern IntPtr mft_portable_candidates_ffi(
+            IntPtr volumeRoot, IntPtr prefixes, IntPtr excludedNames, IntPtr subtreeSkipNames,
+            IntPtr cancelFlag, MftProgressCallback? progress, out int status);
+
+        [DllImport("rust_native.dll", CallingConvention = CallingConvention.Cdecl,
+            EntryPoint = "mft_portable_candidates_free_ffi")]
+        private static extern void mft_portable_candidates_free_ffi(IntPtr result);
+
         private static int _indexExportOk = 1; // 1 = tenta, 0 = caiu no fallback
+        private static int _portableExportOk = 1;
+
+        /// <summary>
+        /// Analisa os candidatos de portáteis dentro do Rust, consultando o
+        /// índice MFT persistente diretamente. Somente resumos pequenos cruzam
+        /// a FFI; nunca materializa o MFT inteiro em MftEntry[] no managed heap.
+        /// Retorna false para o caller executar o caminho MFT/C# anterior.
+        /// </summary>
+        internal static bool TryScanPortableCandidates(
+            string volumeRoot,
+            string[] locations,
+            IEnumerable<string> excludedNames,
+            IEnumerable<string> subtreeSkipNames,
+            System.Threading.CancellationToken cancellationToken,
+            Action<string>? status,
+            Action<int, int>? progress,
+            out List<MftPortableCandidate> candidates,
+            out int[] prefixStatus,
+            out bool cancelled)
+        {
+            candidates = new List<MftPortableCandidate>();
+            prefixStatus = Array.Empty<int>();
+            cancelled = false;
+            if (string.IsNullOrWhiteSpace(volumeRoot) || locations == null || locations.Length == 0)
+                return false;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                cancelled = true;
+                return true;
+            }
+            if (_portableExportOk == 0) return false;
+
+            IntPtr rootPtr = IntPtr.Zero, prefixesPtr = IntPtr.Zero;
+            IntPtr excludedPtr = IntPtr.Zero, subtreePtr = IntPtr.Zero, cancelPtr = IntPtr.Zero;
+            IntPtr resultPtr = IntPtr.Zero;
+            bool gateHeld = false;
+            try
+            {
+                MftScanGate.Wait(cancellationToken);
+                gateHeld = true;
+                string prefixes = string.Join(";", locations.Select(l =>
+                    l.Substring(volumeRoot.Length).TrimStart('\\').Replace('\\', '/')));
+                rootPtr = Marshal.StringToCoTaskMemUni(volumeRoot);
+                prefixesPtr = Marshal.StringToCoTaskMemUni(prefixes);
+                excludedPtr = Marshal.StringToCoTaskMemUni(string.Join(";", excludedNames));
+                subtreePtr = Marshal.StringToCoTaskMemUni(string.Join(";", subtreeSkipNames));
+                cancelPtr = Marshal.AllocHGlobal(sizeof(int));
+                Marshal.WriteInt32(cancelPtr, 0);
+                using var registration = cancellationToken.Register(static state =>
+                {
+                    try { Marshal.WriteInt32((IntPtr)state!, 1); } catch { }
+                }, cancelPtr);
+
+                MftProgressCallback? callback = null;
+                long lastStatus = 0;
+                var statusTimer = System.Diagnostics.Stopwatch.StartNew();
+                if (status != null || progress != null)
+                {
+                    callback = (stage, done, total) =>
+                    {
+                        try
+                        {
+                            if (stage == 2 && progress != null)
+                            {
+                                progress((int)Math.Min(done, int.MaxValue), (int)Math.Min(total, int.MaxValue));
+                                return;
+                            }
+                            if (status != null && statusTimer.ElapsedMilliseconds - lastStatus >= 150)
+                            {
+                                lastStatus = statusTimer.ElapsedMilliseconds;
+                                if (stage == 0 && total > 0)
+                                    status($"Lendo MFT de {volumeRoot} — {done * 100 / total}%");
+                                else if (stage == 1)
+                                    status($"Montando índice de {volumeRoot}...");
+                                else if (stage == 2)
+                                    status($"Analisando pastas portáteis — {done:N0}/{total:N0}...");
+                            }
+                        }
+                        catch { }
+                    };
+                }
+
+                int nativeStatus;
+                try
+                {
+                    resultPtr = mft_portable_candidates_ffi(rootPtr, prefixesPtr, excludedPtr,
+                        subtreePtr, cancelPtr, callback, out nativeStatus);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _portableExportOk = 0;
+                    return false;
+                }
+                if (resultPtr == IntPtr.Zero)
+                {
+                    if (nativeStatus == -1000)
+                        Logger.LogWarning("MFT", $"Portable scan Rust falhou com panic em {volumeRoot}; fallback C#.");
+                    else
+                        Logger.Log($"[MFT] Portable scan Rust indisponível em {volumeRoot}: rc={nativeStatus}; fallback C#.");
+                    return false;
+                }
+
+                var header = Marshal.PtrToStructure<PortableCandidateResultRaw>(resultPtr);
+                ulong entriesLength = header.EntriesLength.ToUInt64();
+                ulong stringsLength = header.StringsLength.ToUInt64();
+                ulong prefixCount = header.PrefixCount.ToUInt64();
+                if (entriesLength > 1_000_000 || stringsLength > 64UL * 1024 * 1024 ||
+                    prefixCount != (ulong)locations.Length ||
+                    Marshal.SizeOf<PortableCandidateRaw>() != 64 ||
+                    (entriesLength > 0 && header.Entries == IntPtr.Zero) ||
+                    (stringsLength > 0 && header.Strings == IntPtr.Zero) ||
+                    (prefixCount > 0 && header.PrefixStatus == IntPtr.Zero))
+                {
+                    Logger.LogWarning("MFT", $"Portable scan Rust retornou dimensões inválidas em {volumeRoot}; fallback C#.");
+                    return false;
+                }
+
+                int stringCount = checked((int)stringsLength);
+                char[] stringPool = new char[stringCount];
+                if (stringCount > 0)
+                    Marshal.Copy(header.Strings, stringPool, 0, stringCount);
+                prefixStatus = new int[checked((int)prefixCount)];
+                if (prefixStatus.Length > 0)
+                    Marshal.Copy(header.PrefixStatus, prefixStatus, 0, prefixStatus.Length);
+
+                int entryCount = checked((int)entriesLength);
+                int rawSize = Marshal.SizeOf<PortableCandidateRaw>();
+                candidates.Capacity = entryCount;
+                for (int i = 0; i < entryCount; i++)
+                {
+                    var raw = Marshal.PtrToStructure<PortableCandidateRaw>(IntPtr.Add(header.Entries, checked(i * rawSize)));
+                    string folderName = ReadPoolString(stringPool, raw.FolderNameOffset, raw.FolderNameLength);
+                    string executableRelative = ReadPoolString(stringPool, raw.MainExeOffset, raw.MainExeLength);
+                    if (raw.PrefixIndex >= locations.Length || string.IsNullOrWhiteSpace(folderName))
+                    {
+                        candidates.Clear();
+                        return false;
+                    }
+                    candidates.Add(new MftPortableCandidate(
+                        (int)raw.PrefixIndex, folderName, executableRelative,
+                        checked((int)raw.ExeTopCount), checked((int)raw.NonInstallerExeCount),
+                        checked((int)raw.DllCount), checked((int)raw.FileCount),
+                        raw.TotalBytes > long.MaxValue ? long.MaxValue : (long)raw.TotalBytes,
+                        raw.MainExeSize > long.MaxValue ? long.MaxValue : (long)raw.MainExeSize,
+                        raw.LastWrite, (raw.Flags & 1) != 0, (raw.Flags & 2) != 0));
+                }
+
+                cancelled = header.Status == -3 || cancellationToken.IsCancellationRequested;
+                Logger.Log($"[MFT] Portable scan Rust: {candidates.Count:N0} candidato(s), {prefixStatus.Count(s => s != 0)}/{locations.Length} prefixo(s), cancelled={cancelled}.");
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+                return true;
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException
+                or EntryPointNotFoundException or OutOfMemoryException or OverflowException
+                or ArgumentException or InvalidDataException or SEHException)
+            {
+                candidates.Clear();
+                prefixStatus = Array.Empty<int>();
+                Logger.LogWarning("MFT", $"Portable scan Rust falhou em {volumeRoot}: {ex.Message}; fallback C#.");
+                return false;
+            }
+            finally
+            {
+                if (resultPtr != IntPtr.Zero)
+                {
+                    try { mft_portable_candidates_free_ffi(resultPtr); }
+                    catch { }
+                }
+                if (cancelPtr != IntPtr.Zero) Marshal.FreeHGlobal(cancelPtr);
+                if (subtreePtr != IntPtr.Zero) Marshal.FreeCoTaskMem(subtreePtr);
+                if (excludedPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(excludedPtr);
+                if (prefixesPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(prefixesPtr);
+                if (rootPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(rootPtr);
+                if (gateHeld) MftScanGate.Release();
+            }
+        }
+
+        private static string ReadPoolString(char[] pool, uint offset, uint length)
+        {
+            ulong end = (ulong)offset + length;
+            if (end > (ulong)pool.Length) throw new InvalidDataException("MFT portable string offset out of range");
+            return new string(pool, checked((int)offset), checked((int)length));
+        }
 
         public static List<MftVolumeResult>? ScanAllVolumes(string[] locations, Action<string>? status = null)
         {

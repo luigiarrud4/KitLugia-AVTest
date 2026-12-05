@@ -30,6 +30,48 @@ namespace KitLugia.Core
             return $"{name}|{safePath}";
         }
 
+        // Valores auxiliares do Boot Tray nunca são aplicativos. Inclui metadados
+        // da origem original (Registry/Task XML), inclusive campos adicionados depois.
+        private static bool IsKitLugiaMetadataValueName(string valueName)
+        {
+            return valueName.EndsWith("__Admin", StringComparison.OrdinalIgnoreCase)
+                || valueName.EndsWith("__AdminBackup", StringComparison.OrdinalIgnoreCase)
+                || valueName.Contains("__Source", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string BuildTaskSourceTag(StartupAppDetails? sourceApp)
+        {
+            if (sourceApp == null || string.IsNullOrWhiteSpace(sourceApp.StartupRegistryHive)
+                || string.IsNullOrWhiteSpace(sourceApp.StartupRegistryPath)
+                || string.IsNullOrWhiteSpace(sourceApp.StartupRegistryValueName)) return "";
+            static string Enc(string value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+            string kind = (sourceApp.StartupRegistryValueKind ?? RegistryValueKind.String).ToString();
+            return "\n[KitLugiaSource:v1|" + Enc(sourceApp.StartupRegistryHive) + "|" + Enc(sourceApp.StartupRegistryPath)
+                + "|" + Enc(sourceApp.StartupRegistryValueName) + "|" + Enc(kind) + "]";
+        }
+
+        private static void ApplyTaskSourceTag(StartupAppDetails app, string? description)
+        {
+            if (string.IsNullOrWhiteSpace(description)) return;
+            const string marker = "[KitLugiaSource:v1|";
+            int start = description.IndexOf(marker, StringComparison.Ordinal);
+            if (start < 0) return;
+            int end = description.IndexOf(']', start);
+            if (end < 0) return;
+            try
+            {
+                string[] parts = description.Substring(start + marker.Length, end - start - marker.Length).Split('|');
+                if (parts.Length != 4) return;
+                static string Dec(string value) => Encoding.UTF8.GetString(Convert.FromBase64String(value));
+                app.StartupRegistryHive = Dec(parts[0]);
+                app.StartupRegistryPath = Dec(parts[1]);
+                app.StartupRegistryValueName = Dec(parts[2]);
+                string kind = Dec(parts[3]);
+                app.StartupRegistryValueKind = Enum.TryParse(kind, out RegistryValueKind parsed) ? parsed : RegistryValueKind.String;
+            }
+            catch (FormatException) { Logger.LogWarning("StartupManager", "Metadados de origem da tarefa KitLugia inválidos."); }
+        }
+
         /// <summary>
         /// Monta o comando completo a partir de uma ExecAction do Agendador.
         /// CAUSA RAIZ (Process Lasso sumia da lista): o ExecAction.Path de algumas tarefas
@@ -607,9 +649,14 @@ namespace KitLugia.Core
                         }
                         ParseApprovedData(value, out bool isEnabled, out DateTime? changed);
 
-                        var status = (exePath != null && elevatedTaskPaths.Contains(exePath)) ? StartupStatus.Elevated : (isEnabled ? StartupStatus.Enabled : StartupStatus.Disabled);
+                        bool runsElevated = exePath != null && elevatedTaskPaths.Contains(exePath);
+                        var status = !isEnabled ? StartupStatus.Disabled : (runsElevated ? StartupStatus.Elevated : StartupStatus.Enabled);
 
-                        apps.Add(key, new StartupAppDetails(name, commandLine, folder, status) { StateChangeDate = changed });
+                        apps.Add(key, new StartupAppDetails(name, commandLine, folder, status)
+                        {
+                            StateChangeDate = changed,
+                            RunsElevated = runsElevated
+                        });
                     }
                     catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 }
@@ -634,14 +681,25 @@ namespace KitLugia.Core
                         var commandLine = key.GetValue(valueName)?.ToString() ?? "";
 
                         ExtractCommandParts(commandLine, out string? exePath, out _);
-                        string keyName = MakeKey(valueName, exePath);
+                        // Mesmo nome/comando pode existir simultaneamente em HKCU, HKLM e WOW6432Node.
+                        // A origem faz parte da identidade para que a UI possa operar cada entrada isoladamente.
+                        string keyName = MakeKey(valueName, $"{exePath}|{locationPrefix}|{path}");
                         if (apps.ContainsKey(keyName)) continue;
 
                         ParseApprovedData(approvedKey?.GetValue(valueName) as byte[], out bool isEnabled, out DateTime? changed);
 
-                        var status = (exePath != null && elevatedTaskPaths.Contains(exePath)) ? StartupStatus.Elevated : (isEnabled ? StartupStatus.Enabled : StartupStatus.Disabled);
+                        bool runsElevated = exePath != null && elevatedTaskPaths.Contains(exePath);
+                        var status = !isEnabled ? StartupStatus.Disabled : (runsElevated ? StartupStatus.Elevated : StartupStatus.Enabled);
 
-                        apps.Add(keyName, new StartupAppDetails(valueName, commandLine, $"{locationPrefix}\\{path}", status) { StateChangeDate = changed });
+                        apps.Add(keyName, new StartupAppDetails(valueName, commandLine, $"{locationPrefix}\\{path}", status)
+                        {
+                            StateChangeDate = changed,
+                            RunsElevated = runsElevated,
+                            StartupRegistryHive = locationPrefix.StartsWith("HKLM", StringComparison.OrdinalIgnoreCase) ? "HKLM" : "HKCU",
+                            StartupRegistryPath = path,
+                            StartupRegistryValueName = valueName,
+                            StartupRegistryValueKind = key.GetValueKind(valueName)
+                        });
                     }
                 }
             };
@@ -649,12 +707,17 @@ namespace KitLugia.Core
             processFolder(Environment.GetFolderPath(Environment.SpecialFolder.Startup), false);
             processFolder(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup), true);
 
-            // --- 1-B. PASTA AutorunsDisabled (itens desabilitados que foram movidos) ---
-            try
+            // --- 1-B. AutorunsDisabled nas duas pastas (usuário e todos os usuários) ---
+            foreach (string startupRoot in new[]
             {
-                string disabledFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "AutorunsDisabled");
-                if (Directory.Exists(disabledFolder))
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
+            })
+            {
+                try
                 {
+                    string disabledFolder = Path.Combine(startupRoot, "AutorunsDisabled");
+                    if (!Directory.Exists(disabledFolder)) continue;
                     foreach (var file in Directory.GetFiles(disabledFolder))
                     {
                         try
@@ -669,8 +732,8 @@ namespace KitLugia.Core
                         catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                     }
                 }
+                catch { Logger.LogWarning("StartupManager", "Falha ao ler pasta AutorunsDisabled"); }
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             string[] regPaths = {
                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
@@ -722,18 +785,37 @@ namespace KitLugia.Core
             {
                 using (var ts = new TaskService())
                 {
-                    var lugiaTasks = ts.RootFolder.Tasks.Where(t => t.Name.StartsWith("KitLUGIA_"));
+                    var lugiaTasks = ts.RootFolder.Tasks.Where(t => t.Name.StartsWith("KitLUGIA_", StringComparison.OrdinalIgnoreCase));
 
                     foreach (var task in lugiaTasks)
                     {
                         string rawName = task.Name;
+                        // A tarefa NonAdmin é o mecanismo de execução do item já listado
+                        // na chave do Boot Tray. Exibi-la também como uma origem independente
+                        // cria duas linhas para o mesmo aplicativo (uma "Agendador" e outra
+                        // "KitLugia Boot Tray"). A chave do Tray é a fonte de apresentação;
+                        // tarefas órfãs continuam visíveis para permitir diagnóstico/limpeza.
+                        if (rawName.StartsWith("KitLUGIA_NonAdmin_", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string trayAppName = rawName["KitLUGIA_NonAdmin_".Length..];
+                            try
+                            {
+                                using var trayKey = Registry.CurrentUser.OpenSubKey(KitLugiaStartupKey);
+                                if (trayKey?.GetValue(trayAppName) != null)
+                                    continue;
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.LogWarning("StartupManager", $"Não foi possível conferir o espelho Boot Tray de '{trayAppName}': {ex.Message}");
+                            }
+                        }
                         string cleanName = rawName
                             .Replace("KitLUGIA_Elevated_", "")
                             .Replace("KitLUGIA_Delayed_", "")
                             .Replace("KitLUGIA_NonAdmin_", "");
 
                         string fullCommand = "";
-                        if (task.Definition.Actions.FirstOrDefault() is ExecAction action)
+                        if (task.Definition.Actions.OfType<ExecAction>().FirstOrDefault() is ExecAction action)
                         {
                             fullCommand = FullCommandFromExecAction(action);
                         }
@@ -750,19 +832,36 @@ namespace KitLugia.Core
                         else
                             status = StartupStatus.Enabled;
 
-                        // Find existing app by name match (key is compound so we scan values)
+                        ExtractCommandParts(fullCommand, out string? exePath, out _);
+                        var taskApp = new StartupAppDetails(cleanName, fullCommand, "Agendador de Tarefas (KitLugia)", status)
+                        {
+                            RunsElevated = rawName.Contains("Elevated", StringComparison.OrdinalIgnoreCase),
+                            StartupTaskPath = task.Path
+                        };
+                        ApplyTaskSourceTag(taskApp, task.Definition.RegistrationInfo.Description);
+
+                        // Preferir a identidade original guardada na tarefa; sem metadados
+                        // (tarefas antigas), exigir também o mesmo comando para não anexar uma
+                        // tarefa a outra entrada homônima de HKCU/HKLM.
                         var existingEntry = apps.Values.FirstOrDefault(a =>
-                            a.Name.Equals(cleanName, StringComparison.OrdinalIgnoreCase));
+                            a.Name.Equals(cleanName, StringComparison.OrdinalIgnoreCase)
+                            && (taskApp.StartupRegistryHive != null
+                                ? string.Equals(a.StartupRegistryHive, taskApp.StartupRegistryHive, StringComparison.OrdinalIgnoreCase)
+                                    && string.Equals(a.StartupRegistryPath, taskApp.StartupRegistryPath, StringComparison.OrdinalIgnoreCase)
+                                    && string.Equals(a.StartupRegistryValueName, taskApp.StartupRegistryValueName, StringComparison.OrdinalIgnoreCase)
+                                : string.Equals(a.FullCommand, fullCommand, StringComparison.OrdinalIgnoreCase)));
                         if (existingEntry != null)
                         {
                             existingEntry.Status = status;
                             existingEntry.Location = "Agendador de Tarefas (KitLugia)";
+                            existingEntry.RunsElevated = rawName.Contains("Elevated", StringComparison.OrdinalIgnoreCase);
+                            existingEntry.StartupTaskPath = task.Path;
+                            ApplyTaskSourceTag(existingEntry, task.Definition.RegistrationInfo.Description);
                         }
                         else
                         {
-                            ExtractCommandParts(fullCommand, out string? exePath, out _);
                             string key = MakeKey(cleanName, exePath ?? fullCommand);
-                            apps[key] = new StartupAppDetails(cleanName, fullCommand, "Agendador de Tarefas (KitLugia)", status);
+                            if (!apps.ContainsKey(key)) apps[key] = taskApp;
                         }
                     }
                 }
@@ -776,26 +875,70 @@ namespace KitLugia.Core
                 {
                     foreach (var valueName in key.GetValueNames())
                     {
-                        if (valueName.EndsWith("__Admin")) continue;
+                        if (IsKitLugiaMetadataValueName(valueName)) continue;
+
+                        if (valueName.EndsWith("__Backup", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string disabledName = valueName[..^"__Backup".Length];
+                            if (string.IsNullOrWhiteSpace(disabledName)) continue;
+                            string disabledCommand = key.GetValue(valueName)?.ToString() ?? "";
+                            if (string.IsNullOrWhiteSpace(disabledCommand)) continue;
+                            bool wasAdmin = key.GetValue(disabledName + "__AdminBackup")?.ToString() != "0";
+                            var disabledApp = new StartupAppDetails($"{disabledName} [Desabilitado]", disabledCommand,
+                                "Turbo Boot (KitLugia)", StartupStatus.Disabled)
+                            {
+                                BootTrayRunAsAdmin = wasAdmin,
+                                StartupRegistryHive = key.GetValue(disabledName + "__SourceHiveBackup")?.ToString(),
+                                StartupRegistryPath = key.GetValue(disabledName + "__SourcePathBackup")?.ToString(),
+                                StartupRegistryValueName = key.GetValue(disabledName + "__SourceValueNameBackup")?.ToString(),
+                                StartupRegistryValueKind = Enum.TryParse(key.GetValue(disabledName + "__SourceKindBackup")?.ToString(), out RegistryValueKind disabledKind)
+                                    ? disabledKind : null
+                            };
+                            ExtractCommandParts(disabledCommand, out string? disabledExe, out _);
+                            string disabledKey = MakeKey(disabledName,
+                                $"{disabledExe ?? disabledCommand}|{disabledApp.StartupRegistryHive}|{disabledApp.StartupRegistryPath}");
+                            if (!apps.ContainsKey(disabledKey)) apps[disabledKey] = disabledApp;
+                            continue;
+                        }
+
                         var commandLine = key.GetValue(valueName)?.ToString() ?? "";
                         bool isAdmin = key.GetValue(valueName + "__Admin")?.ToString() != "0";
                         var status = isAdmin ? StartupStatus.TurboBoot : StartupStatus.TurboBootNormal;
-
+                        string? sourceHive = key.GetValue(valueName + "__SourceHive")?.ToString();
+                        string? sourcePath = key.GetValue(valueName + "__SourcePath")?.ToString();
+                        string? sourceValueName = key.GetValue(valueName + "__SourceValueName")?.ToString();
+                        RegistryValueKind? sourceKind = Enum.TryParse(key.GetValue(valueName + "__SourceKind")?.ToString(), out RegistryValueKind sourceKindValue)
+                            ? sourceKindValue : null;
+                        ExtractCommandParts(commandLine, out string? exePath, out _);
                         var existingEntry = apps.Values.FirstOrDefault(a =>
-                            a.Name.Equals(valueName, StringComparison.OrdinalIgnoreCase));
+                            a.Name.Equals(valueName, StringComparison.OrdinalIgnoreCase)
+                            && (sourceHive != null
+                                ? string.Equals(a.StartupRegistryHive, sourceHive, StringComparison.OrdinalIgnoreCase)
+                                    && string.Equals(a.StartupRegistryPath, sourcePath, StringComparison.OrdinalIgnoreCase)
+                                    && string.Equals(a.StartupRegistryValueName, sourceValueName, StringComparison.OrdinalIgnoreCase)
+                                : string.Equals(a.FullCommand, commandLine, StringComparison.OrdinalIgnoreCase)));
                         if (existingEntry != null)
                         {
                             existingEntry.Status = status;
                             existingEntry.BootTrayRunAsAdmin = isAdmin;
                             existingEntry.Location = "Turbo Boot (KitLugia)";
+                            existingEntry.StartupRegistryHive = sourceHive;
+                            existingEntry.StartupRegistryPath = sourcePath;
+                            existingEntry.StartupRegistryValueName = sourceValueName;
+                            existingEntry.StartupRegistryValueKind = sourceKind;
                         }
                         else
                         {
-                            ExtractCommandParts(commandLine, out string? exePath, out _);
-                            string lugiaKey = MakeKey(valueName, exePath ?? commandLine);
-                            var app = new StartupAppDetails(valueName, commandLine, "Turbo Boot (KitLugia)", status);
-                            app.BootTrayRunAsAdmin = isAdmin;
-                            apps[lugiaKey] = app;
+                            string lugiaKey = MakeKey(valueName, $"{exePath ?? commandLine}|{sourceHive}|{sourcePath}");
+                            var app = new StartupAppDetails(valueName, commandLine, "Turbo Boot (KitLugia)", status)
+                            {
+                                BootTrayRunAsAdmin = isAdmin,
+                                StartupRegistryHive = sourceHive,
+                                StartupRegistryPath = sourcePath,
+                                StartupRegistryValueName = sourceValueName,
+                                StartupRegistryValueKind = sourceKind
+                            };
+                            if (!apps.ContainsKey(lugiaKey)) apps[lugiaKey] = app;
                         }
                     }
                 }
@@ -825,10 +968,11 @@ namespace KitLugia.Core
 
                         string? location = obj["Location"]?.ToString();
                         ExtractCommandParts(command, out string? exePath, out _);
-                        if (!string.IsNullOrEmpty(exePath) && exePath.Contains("system32", StringComparison.OrdinalIgnoreCase)) continue;
-
+                        bool alreadyRepresented = apps.Values.Any(a =>
+                            a.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(a.ExePath, exePath ?? "", StringComparison.OrdinalIgnoreCase));
                         string key = MakeKey(name, exePath ?? command);
-                        if (!apps.ContainsKey(key))
+                        if (!alreadyRepresented && !apps.ContainsKey(key))
                             apps[key] = new StartupAppDetails(name, command, $"Startup: {location ?? "WMI"}", StartupStatus.Enabled);
                     }
                     catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -982,6 +1126,43 @@ namespace KitLugia.Core
                         try
                         {
                             // Formato novo (SetStartupItemState): Nome__RunCommand/__RunHive/__RunPath/__RunValueName
+                            if (valueName.EndsWith("__Command", StringComparison.Ordinal)
+                                && valueName.Contains("__Run_", StringComparison.Ordinal))
+                            {
+                                int marker = valueName.LastIndexOf("__Run_", StringComparison.Ordinal);
+                                string valName = valueName[..marker];
+                                string prefix = valueName[..^"__Command".Length];
+                                string command = backupKey.GetValue(valueName)?.ToString() ?? "";
+                                if (string.IsNullOrWhiteSpace(valName) || string.IsNullOrWhiteSpace(command)) continue;
+                                string hive = backupKey.GetValue(prefix + "__Hive")?.ToString() ?? "HKCU";
+                                string path = backupKey.GetValue(prefix + "__Path")?.ToString() ?? @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+                                string originalValueName = backupKey.GetValue(prefix + "__ValueName")?.ToString() ?? valName;
+                                RegistryValueKind valueKind = Enum.TryParse(backupKey.GetValue(prefix + "__Kind")?.ToString(), out RegistryValueKind parsedKind)
+                                    ? parsedKind : RegistryValueKind.String;
+                                // Um backup pode permanecer após uma restauração se o Windows
+                                // negar apenas a limpeza do metadado. Não mostrar duplicata se a
+                                // origem real já voltou a existir.
+                                try
+                                {
+                                    RegistryKey sourceBase = hive.Equals("HKLM", StringComparison.OrdinalIgnoreCase)
+                                        ? Registry.LocalMachine : Registry.CurrentUser;
+                                    using var sourceKey = sourceBase.OpenSubKey(path);
+                                    if (sourceKey?.GetValue(originalValueName) != null) continue;
+                                }
+                                catch { }
+                                ExtractCommandParts(command, out string? exePath, out _);
+                                string k = MakeKey(originalValueName, $"{exePath}|{hive}|{path}");
+                                if (apps.ContainsKey(k)) continue;
+                                apps[k] = new StartupAppDetails($"{originalValueName} [Desabilitado]", command, $"{hive}\\{path}", StartupStatus.Disabled)
+                                {
+                                    StartupRegistryHive = hive,
+                                    StartupRegistryPath = path,
+                                    StartupRegistryValueName = originalValueName,
+                                    StartupRegistryValueKind = valueKind
+                                };
+                                continue;
+                            }
+
                             if (valueName.EndsWith("__RunCommand", StringComparison.Ordinal))
                             {
                                 string appName = valueName.Substring(0, valueName.Length - "__RunCommand".Length);
@@ -996,7 +1177,13 @@ namespace KitLugia.Core
                                 ExtractCommandParts(command, out string? exePath, out _);
                                 string k = MakeKey(valName, exePath);
                                 if (apps.ContainsKey(k)) continue;
-                                apps[k] = new StartupAppDetails($"{valName} [Desabilitado]", command, $"{hive}\\{path}", StartupStatus.Disabled);
+                                apps[k] = new StartupAppDetails($"{valName} [Desabilitado]", command, $"{hive}\\{path}", StartupStatus.Disabled)
+                                {
+                                    StartupRegistryHive = hive,
+                                    StartupRegistryPath = path,
+                                    StartupRegistryValueName = valName,
+                                    StartupRegistryValueKind = RegistryValueKind.String
+                                };
                                 nomesExistentes.Add(valName);
                                 continue;
                             }
@@ -1013,7 +1200,10 @@ namespace KitLugia.Core
                                 ExtractCommandParts(command, out string? exePath, out _);
                                 string k = MakeKey(appName, exePath);
                                 if (apps.ContainsKey(k)) continue;
-                                apps[k] = new StartupAppDetails($"{appName} [Desabilitado]", command, location, StartupStatus.Disabled);
+                                var disabledApp = new StartupAppDetails($"{appName} [Desabilitado]", command, location, StartupStatus.Disabled);
+                                string? savedTaskPath = backupKey.GetValue(GetBootTraySourceBackupValueName(appName, "TaskPath"))?.ToString();
+                                ApplyRemovedTaskSourceMetadata(disabledApp, savedTaskPath);
+                                apps[k] = disabledApp;
                                 nomesExistentes.Add(appName);
                             }
                         }
@@ -1151,6 +1341,38 @@ namespace KitLugia.Core
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             }
 
+            // Uma mesma StartupTask UWP pode aparecer duas vezes: uma como origem nativa
+            // (UWP Settings) e outra como item espelhado no Boot Tray. O espelho mantém
+            // o comando/AUMID, mas não carrega os metadados do manifesto. Reaproveita o
+            // logo e o executável da entrada nativa para que o item do Boot Tray não
+            // caia no ícone genérico.
+            if (!fast)
+            {
+                var uwpMetadata = apps.Values
+                    .Where(a => (a.FullCommand ?? "").StartsWith("StartupTask:", StringComparison.OrdinalIgnoreCase))
+                    .GroupBy(a => a.FullCommand, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => new
+                    {
+                        Command = g.Key,
+                        Source = g.FirstOrDefault(a =>
+                            !a.Location.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase) &&
+                            (!string.IsNullOrWhiteSpace(a.IconFilePath) || !string.IsNullOrWhiteSpace(a.FilePath)))
+                    })
+                    .Where(x => x.Source != null)
+                    .ToDictionary(x => x.Command, x => x.Source!, StringComparer.OrdinalIgnoreCase);
+
+                foreach (var app in apps.Values)
+                {
+                    string command = app.FullCommand ?? "";
+                    if (!command.StartsWith("StartupTask:", StringComparison.OrdinalIgnoreCase) ||
+                        !uwpMetadata.TryGetValue(command, out var source)) continue;
+
+                    if (string.IsNullOrWhiteSpace(app.IconFilePath)) app.IconFilePath = source.IconFilePath;
+                    if (string.IsNullOrWhiteSpace(app.FilePath)) app.FilePath = source.FilePath;
+                    if (string.IsNullOrWhiteSpace(app.Publisher)) app.Publisher = source.Publisher;
+                }
+            }
+
             // Fabricante + caminho resolvido: só na varredura COMPLETA. A "fast" é a primeira
             // pintura da tela e não pode pagar uma leitura de FileVersionInfo por item.
             if (!fast) EnrichMetadata(apps.Values.ToList());
@@ -1168,6 +1390,15 @@ namespace KitLugia.Core
             appName = appName.Replace(" [Desabilitado]", "").Trim();
             var startupApp = FindAppByName(appName);
             if (startupApp == null) return (false, "App não encontrado.");
+            return SetStartupItemState(startupApp, enable, silentMode);
+        }
+
+        /// <summary>Aplica a alteração sobre a entrada selecionada, sem resolver novamente por nome ambíguo.</summary>
+        public static (bool Success, string Message) SetStartupItemState(StartupAppDetails startupApp, bool enable, bool silentMode = false)
+        {
+            if (startupApp == null) return (false, "App não encontrado.");
+            string appName = (startupApp.Name ?? "").Replace(" [Desabilitado]", "").Trim();
+            if (string.IsNullOrWhiteSpace(appName)) return (false, "Nome do aplicativo inválido.");
 
             // CASO 1: Tarefa do Agendador (KitLugia ou Externa)
             if (startupApp.Location.Contains("Agendador"))
@@ -1176,9 +1407,37 @@ namespace KitLugia.Core
                 {
                     using (var ts = new TaskService())
                     {
-                        var task = ts.RootFolder.Tasks
-                            .FirstOrDefault(t => t.Name.Contains(appName) && t.Name.StartsWith("KitLUGIA_"));
-                        if (task == null)
+                        Microsoft.Win32.TaskScheduler.Task? task = null;
+                        if (!string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                        {
+                            try { task = ts.GetTask(startupApp.StartupTaskPath); }
+                            catch { Logger.LogWarning("StartupManager", $"Tarefa não encontrada pelo caminho exato: {startupApp.StartupTaskPath}"); }
+                        }
+                        if (task == null && string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                            task = ts.RootFolder.Tasks.FirstOrDefault(t =>
+                                t.Name.Equals("KitLUGIA_Elevated_" + appName, StringComparison.OrdinalIgnoreCase)
+                                || t.Name.Equals("KitLUGIA_Delayed_" + appName, StringComparison.OrdinalIgnoreCase)
+                                || t.Name.Equals("KitLUGIA_NonAdmin_" + appName, StringComparison.OrdinalIgnoreCase));
+                        if (task == null && string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                        {
+                            // Tarefas externas podem repetir o mesmo nome em pastas diferentes.
+                            // A localização armazenada na linha identifica a pasta original.
+                            const string folderPrefix = "Agendador de Tarefas (";
+                            if (startupApp.Location.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)
+                                && startupApp.Location.EndsWith(")", StringComparison.Ordinal))
+                            {
+                                string folderPath = startupApp.Location.Substring(folderPrefix.Length,
+                                    startupApp.Location.Length - folderPrefix.Length - 1);
+                                try
+                                {
+                                    var exactFolder = ts.GetFolder(folderPath);
+                                    task = exactFolder.Tasks.FirstOrDefault(t =>
+                                        t.Name.Equals(appName, StringComparison.OrdinalIgnoreCase));
+                                }
+                                catch { Logger.LogWarning("StartupManager", $"Pasta de tarefa não encontrada: {folderPath}"); }
+                            }
+                        }
+                        if (task == null && string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
                         {
                             Microsoft.Win32.TaskScheduler.Task? FindTask(TaskFolder folder)
                             {
@@ -1205,10 +1464,63 @@ namespace KitLugia.Core
                             var parentFolder = task.Folder ?? ts.RootFolder;
                             parentFolder.RegisterTaskDefinition(task.Name, task.Definition,
                                 TaskCreation.Update, null, null, task.Definition.Principal.LogonType);
+                            var verifiedTask = ts.GetTask(task.Path);
+                            if (verifiedTask == null || verifiedTask.Enabled != enable)
+                                return (false, "O Agendador não confirmou o novo estado da tarefa.");
 
                             string actionMsg = enable ? "Habilitado" : "Desabilitado";
                             InvalidateCache();
                             return (true, silentMode ? "" : $"Item agendado '{appName}' foi {actionMsg}.");
+                        }
+
+                        // A remoção do Boot Tray mantém a definição original em backup, mas
+                        // não restaura a inicialização automaticamente. Se o usuário habilitar
+                        // depois a linha antiga do Agendador, recriamos a tarefa pelo XML salvo
+                        // em seu caminho original em vez de falhar com "tarefa não encontrada".
+                        if (enable && !string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                        {
+                            string? savedTaskPath = null;
+                            string? savedTaskXml = null;
+                            try
+                            {
+                                using var sourceBackup = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey);
+                                savedTaskPath = sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "TaskPath"))?.ToString();
+                                savedTaskXml = sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "TaskXml"))?.ToString();
+                            }
+                            catch (Exception backupReadEx)
+                            {
+                                Logger.LogError("StartupManager.ReadRemovedTaskBackup " + appName, backupReadEx.Message);
+                                return (false, "Não foi possível ler o backup da tarefa original; nenhum estado foi alterado.");
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(savedTaskPath)
+                                && !string.IsNullOrWhiteSpace(savedTaskXml)
+                                && string.Equals(savedTaskPath, startupApp.StartupTaskPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                try
+                                {
+                                    string enabledXml = SetScheduledTaskXmlEnabled(savedTaskXml, true);
+                                    string trimmedPath = savedTaskPath.TrimStart('\\');
+                                    int lastSlash = trimmedPath.LastIndexOf('\\');
+                                    string taskName = lastSlash >= 0 ? trimmedPath[(lastSlash + 1)..] : trimmedPath;
+                                    string folderPath = lastSlash >= 0 ? "\\" + trimmedPath[..lastSlash] : "\\";
+                                    var folder = ts.GetFolder(folderPath);
+                                    folder.RegisterTask(taskName, enabledXml, TaskCreation.CreateOrUpdate,
+                                        null, null, TaskLogonType.InteractiveToken);
+                                    var restoredTask = ts.GetTask(savedTaskPath);
+                                    if (restoredTask == null || !restoredTask.Enabled)
+                                        throw new InvalidOperationException("O Agendador não confirmou a tarefa restaurada como habilitada.");
+
+                                    ClearBootTraySourceBackup(appName);
+                                    InvalidateCache();
+                                    return (true, silentMode ? "" : $"'{appName}' habilitado; tarefa original restaurada em {savedTaskPath}.");
+                                }
+                                catch (Exception restoreEx)
+                                {
+                                    Logger.LogError("StartupManager.RestoreRemovedTask " + appName, restoreEx.Message);
+                                    return (false, $"Não foi possível restaurar a tarefa original; o backup foi preservado: {restoreEx.Message}");
+                                }
+                            }
                         }
                     }
                     return (false, "Tarefa agendada não encontrada.");
@@ -1231,23 +1543,74 @@ namespace KitLugia.Core
                         {
                             // Re-enable: restore command from backup if available
                             string? command = key.GetValue(appName + "__Backup")?.ToString();
-                            if (!string.IsNullOrEmpty(command))
-                                key.SetValue(appName, command);
-                            else
+                            if (string.IsNullOrWhiteSpace(command))
                                 return (false, "Comando original não encontrado em backup. Use 'Restaurar para Inicialização Padrão'.");
+
+                            string adminBackup = key.GetValue(appName + "__AdminBackup")?.ToString() ?? "1";
+                            bool runAsAdmin = adminBackup != "0";
+
+                            // O modo sem administrador depende de uma tarefa auxiliar. Recriá-la
+                            // antes de descartar o backup evita um item aparentemente habilitado,
+                            // mas incapaz de iniciar no próximo boot.
+                            if (!runAsAdmin)
+                            {
+                                ExtractCommandParts(command, out string? executable, out string? arguments);
+                                if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
+                                    return (false, $"Não foi possível resolver o executável salvo de '{appName}'. O backup foi preservado e o item continua desabilitado.");
+
+                                if (!RegisterNonAdminTask(appName, executable, arguments))
+                                    return (false, $"Não foi possível recriar a tarefa não-admin de '{appName}'. O backup foi preservado e o item continua desabilitado.");
+                            }
+                            else
+                            {
+                                // Remove eventual tarefa antiga caso o modo salvo seja Admin.
+                                if (!UnregisterNonAdminTask(appName))
+                                    return (false, $"Não foi possível remover a tarefa não-admin antiga de '{appName}'. O backup foi preservado.");
+                            }
+
+                            key.SetValue(appName, command, RegistryValueKind.String);
+                            key.SetValue(appName + "__Admin", runAsAdmin ? "1" : "0", RegistryValueKind.String);
+                            foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" })
+                            {
+                                string backupName = appName + "__Source" + field + "Backup";
+                                object? saved = key.GetValue(backupName);
+                                if (saved != null) key.SetValue(appName + "__Source" + field, saved, key.GetValueKind(backupName));
+                                key.DeleteValue(backupName, false);
+                            }
                             key.DeleteValue(appName + "__Backup", false);
+                            key.DeleteValue(appName + "__AdminBackup", false);
                             InvalidateCache();
-                            return (true, $"'{appName}' reativado no Turbo Boot.");
+                            return (true, $"'{appName}' reativado no Turbo Boot ({(runAsAdmin ? "Admin" : "sem Admin")}).");
                         }
                         else
                         {
                             // Disable: save command to backup then remove from startup list
                             string? command = key.GetValue(appName)?.ToString();
-                            if (command != null)
-                                key.SetValue(appName + "__Backup", command);
+                            if (string.IsNullOrWhiteSpace(command))
+                                return (false, "O comando original do Boot Tray não foi encontrado; nada foi removido.");
+                            key.SetValue(appName + "__Backup", command);
+                            string? adminFlag = key.GetValue(appName + "__Admin")?.ToString();
+                            key.SetValue(appName + "__AdminBackup", adminFlag ?? "1");
+                            foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" })
+                            {
+                                string activeName = appName + "__Source" + field;
+                                object? sourceValue = key.GetValue(activeName);
+                                if (sourceValue != null) key.SetValue(appName + "__Source" + field + "Backup", sourceValue, key.GetValueKind(activeName));
+                            }
+                            // A tarefa auxiliar pertence somente a este aplicativo. Nunca tocar
+                            // na tarefa principal \KitLugia, responsável por iniciar o próprio Tray.
+                            if (!UnregisterNonAdminTask(appName))
+                            {
+                                key.DeleteValue(appName + "__Backup", false);
+                                key.DeleteValue(appName + "__AdminBackup", false);
+                                foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" })
+                                    key.DeleteValue(appName + "__Source" + field + "Backup", false);
+                                return (false, $"Não foi possível remover a tarefa não-admin de '{appName}'. O item continua configurado no Boot Tray.");
+                            }
                             key.DeleteValue(appName, false);
                             key.DeleteValue(appName + "__Admin", false);
-                            UnregisterNonAdminTask(appName);
+                            foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" })
+                                key.DeleteValue(appName + "__Source" + field, false);
                             InvalidateCache();
                             return (true, $"'{appName}' desabilitado do Turbo Boot.");
                         }
@@ -1327,6 +1690,18 @@ namespace KitLugia.Core
                     resolvedValueName = appName;
             }
 
+            // A identidade capturada durante a enumeração é mais precisa que reconstruir a
+            // localização pelo texto da UI (especialmente WOW6432Node e nomes de valor distintos).
+            if (!string.IsNullOrWhiteSpace(startupApp.StartupRegistryHive)
+                && !string.IsNullOrWhiteSpace(startupApp.StartupRegistryPath)
+                && !string.IsNullOrWhiteSpace(startupApp.StartupRegistryValueName))
+            {
+                resolvedRegHive = startupApp.StartupRegistryHive;
+                resolvedRegPath = startupApp.StartupRegistryPath;
+                resolvedValueName = startupApp.StartupRegistryValueName;
+                resolvedIsWow64 = resolvedRegPath.Contains("WOW6432Node", StringComparison.OrdinalIgnoreCase);
+            }
+
             // Detecta WMI que na verdade referencia pasta de startup
             if (loc.StartsWith("Startup:") && resolvedFolderPath == null)
             {
@@ -1373,8 +1748,13 @@ namespace KitLugia.Core
             {
                 try
                 {
-                    string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-                    string disabledFolder = Path.Combine(startupFolder, "AutorunsDisabled");
+                    // A origem pode ser a pasta comum (todos os usuários). Restaurar sempre
+                    // para a pasta pessoal movia atalhos para o perfil errado.
+                    string disabledFolder = loc;
+                    if (!Directory.Exists(disabledFolder))
+                        disabledFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "AutorunsDisabled");
+                    string startupFolder = Directory.GetParent(disabledFolder)?.FullName
+                        ?? Environment.GetFolderPath(Environment.SpecialFolder.Startup);
                     if (Directory.Exists(disabledFolder))
                     {
                         foreach (var file in Directory.GetFiles(disabledFolder, appName + ".*"))
@@ -1423,38 +1803,10 @@ namespace KitLugia.Core
 
                     using (var key = baseKey.OpenSubKey(approvedRegPath, true) ?? baseKey.CreateSubKey(approvedRegPath))
                     {
-                        if (key.GetValue(resolvedValueName) != null)
-                        {
-                            key.SetValue(resolvedValueName, valueToSet, RegistryValueKind.Binary);
-                            actionsTaken.Add($"StartupApproved[{resolvedValueName}]");
-                        }
-                        else
-                        {
-                            string fallbackName = GetFileNameFromCommandLine(startupApp.FullCommand ?? "");
-                            key.SetValue(fallbackName, valueToSet, RegistryValueKind.Binary);
-                            actionsTaken.Add($"StartupApproved[{fallbackName}]");
-                            // Also try appName.lnk variant
-                            if (!fallbackName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
-                            {
-                                try { key.SetValue(appName + ".lnk", valueToSet, RegistryValueKind.Binary); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                            }
-                        }
+                        key.SetValue(resolvedValueName, valueToSet, RegistryValueKind.Binary);
+                        actionsTaken.Add($"StartupApproved[{resolvedValueName}]");
                     }
                     anyActionTaken = true;
-
-                    // Also write to HKLM variant (in case the app has both)
-                    if (resolvedRegHive == "HKCU")
-                    {
-                        try
-                        {
-                            using var lmKey = Registry.LocalMachine.OpenSubKey(approvedRegPath, true);
-                            if (lmKey != null && lmKey.GetValue(resolvedValueName) != null)
-                            {
-                                lmKey.SetValue(resolvedValueName, valueToSet, RegistryValueKind.Binary);
-                            }
-                        }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                    }
 
                 }
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -1471,16 +1823,27 @@ namespace KitLugia.Core
                             string? originalValue = runKey.GetValue(resolvedValueName)?.ToString();
                             if (originalValue != null)
                             {
-                                // Salva o valor original no backup antes de deletar
+                                // O backup é indexado pela identidade completa, não só pelo nome:
+                                // HKCU\Run\App e HKLM\Run\App podem coexistir sem colidir.
                                 using var backupKey = Registry.CurrentUser.CreateSubKey(RemovedAppsBackupKey);
-                                backupKey.SetValue(appName + "__RunCommand", originalValue);
-                                backupKey.SetValue(appName + "__RunHive", resolvedRegHive);
-                                backupKey.SetValue(appName + "__RunPath", resolvedRegPath);
-                                backupKey.SetValue(appName + "__RunValueName", resolvedValueName);
-                                backupKey.SetValue(appName + "__Timestamp", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                                if (backupKey == null) throw new IOException("Não foi possível criar o backup da entrada Run.");
+                                RegistryValueKind originalKind = runKey.GetValueKind(resolvedValueName);
+                                string backupPrefix = GetRunBackupPrefix(resolvedValueName, resolvedRegHive, resolvedRegPath);
+                                backupKey.SetValue(backupPrefix + "__Command", originalValue, RegistryValueKind.String);
+                                backupKey.SetValue(backupPrefix + "__Hive", resolvedRegHive, RegistryValueKind.String);
+                                backupKey.SetValue(backupPrefix + "__Path", resolvedRegPath, RegistryValueKind.String);
+                                backupKey.SetValue(backupPrefix + "__ValueName", resolvedValueName, RegistryValueKind.String);
+                                backupKey.SetValue(backupPrefix + "__Kind", originalKind.ToString(), RegistryValueKind.String);
+                                backupKey.SetValue(backupPrefix + "__Timestamp", DateTime.Now.ToString("O"), RegistryValueKind.String);
 
-                                runKey.DeleteValue(resolvedValueName, throwOnMissingValue: false);
-                                actionsTaken.Add($"Run value salvo em backup e deletado");
+                                try { runKey.DeleteValue(resolvedValueName, throwOnMissingValue: false); }
+                                catch
+                                {
+                                    foreach (string suffix in new[] { "__Command", "__Hive", "__Path", "__ValueName", "__Kind", "__Timestamp" })
+                                        backupKey.DeleteValue(backupPrefix + suffix, false);
+                                    throw;
+                                }
+                                actionsTaken.Add($"Run value salvo e removido: {resolvedRegHive}\\{resolvedRegPath}\\{resolvedValueName}");
                                 anyActionTaken = true;
                             }
                         }
@@ -1500,23 +1863,38 @@ namespace KitLugia.Core
                         using var backupKey = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey, writable: true);
                         if (backupKey != null)
                         {
-                            string? savedCommand = backupKey.GetValue(appName + "__RunCommand")?.ToString();
-                            string? savedHive = backupKey.GetValue(appName + "__RunHive")?.ToString();
-                            string? savedPath = backupKey.GetValue(appName + "__RunPath")?.ToString();
-                            string? savedValueName = backupKey.GetValue(appName + "__RunValueName")?.ToString();
+                            string backupPrefix = GetRunBackupPrefix(resolvedValueName, resolvedRegHive ?? "HKCU", resolvedRegPath);
+                            bool usesIdentityBackup = backupKey.GetValue(backupPrefix + "__Command") != null;
+                            string legacyPrefix = appName;
+                            string? savedCommand = backupKey.GetValue(usesIdentityBackup ? backupPrefix + "__Command" : legacyPrefix + "__RunCommand")?.ToString();
+                            string? savedHive = backupKey.GetValue(usesIdentityBackup ? backupPrefix + "__Hive" : legacyPrefix + "__RunHive")?.ToString();
+                            string? savedPath = backupKey.GetValue(usesIdentityBackup ? backupPrefix + "__Path" : legacyPrefix + "__RunPath")?.ToString();
+                            string? savedValueName = backupKey.GetValue(usesIdentityBackup ? backupPrefix + "__ValueName" : legacyPrefix + "__RunValueName")?.ToString();
+                            string? savedKindText = usesIdentityBackup ? backupKey.GetValue(backupPrefix + "__Kind")?.ToString() : null;
                             if (!string.IsNullOrEmpty(savedCommand) && !string.IsNullOrEmpty(savedHive) && !string.IsNullOrEmpty(savedPath) && !string.IsNullOrEmpty(savedValueName))
                             {
                                 RegistryKey restoreBase = savedHive == "HKLM" ? Registry.LocalMachine : Registry.CurrentUser;
                                 using var restoreKey = restoreBase.OpenSubKey(savedPath, writable: true) ?? restoreBase.CreateSubKey(savedPath);
-                                restoreKey.SetValue(savedValueName, savedCommand, RegistryValueKind.String);
+                                if (restoreKey == null) throw new IOException($"Não foi possível abrir/criar {savedHive}\\{savedPath}.");
+                                RegistryValueKind savedKind = Enum.TryParse(savedKindText, out RegistryValueKind parsedKind)
+                                    ? parsedKind : startupApp.StartupRegistryValueKind ?? RegistryValueKind.String;
+                                restoreKey.SetValue(savedValueName, savedCommand, savedKind);
                                 actionsTaken.Add($"Run value restaurado do backup: {savedHive}\\{savedPath}\\{savedValueName}");
                                 anyActionTaken = true;
 
                                 // Remove os valores de backup após restaurar
-                                backupKey.DeleteValue(appName + "__RunCommand", false);
-                                backupKey.DeleteValue(appName + "__RunHive", false);
-                                backupKey.DeleteValue(appName + "__RunPath", false);
-                                backupKey.DeleteValue(appName + "__RunValueName", false);
+                                if (usesIdentityBackup)
+                                {
+                                    foreach (string suffix in new[] { "__Command", "__Hive", "__Path", "__ValueName", "__Kind", "__Timestamp" })
+                                        backupKey.DeleteValue(backupPrefix + suffix, false);
+                                }
+                                else
+                                {
+                                    backupKey.DeleteValue(appName + "__RunCommand", false);
+                                    backupKey.DeleteValue(appName + "__RunHive", false);
+                                    backupKey.DeleteValue(appName + "__RunPath", false);
+                                    backupKey.DeleteValue(appName + "__RunValueName", false);
+                                }
                                 restoredFromBackup = true;
                             }
                         }
@@ -1552,11 +1930,17 @@ namespace KitLugia.Core
                 try
                 {
                     string approvedRegPath = $"{StartupApprovedRoot}\\StartupFolder";
+                    string commonStartup = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup).TrimEnd('\\');
+                    string folderForHive = (resolvedFolderPath ?? "").TrimEnd('\\');
+                    RegistryKey approvedBaseKey = folderForHive.Equals(commonStartup, StringComparison.OrdinalIgnoreCase)
+                        || folderForHive.StartsWith(commonStartup + "\\", StringComparison.OrdinalIgnoreCase)
+                        ? Registry.LocalMachine
+                        : Registry.CurrentUser;
                     // 12 bytes com FILETIME, igual ao Gerenciador de Tarefas (ver BuildApprovedData).
                     byte[] valueToSet = BuildApprovedData(enable);
 
                     // Search for the correct entry name in StartupApproved
-                    using (var approvedKey = Registry.CurrentUser.OpenSubKey(approvedRegPath, true) ?? Registry.CurrentUser.CreateSubKey(approvedRegPath))
+                    using (var approvedKey = approvedBaseKey.OpenSubKey(approvedRegPath, true) ?? approvedBaseKey.CreateSubKey(approvedRegPath))
                     {
                         bool found = false;
                         string fc = startupApp.FullCommand ?? "";
@@ -1591,7 +1975,7 @@ namespace KitLugia.Core
                     {
                         try
                         {
-                            string startupFolder = resolvedFolderPath;
+                            string startupFolder = resolvedFolderPath ?? Environment.GetFolderPath(Environment.SpecialFolder.Startup);
                             if (!Directory.Exists(startupFolder)) startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
 
                             string disabledDir = Path.Combine(startupFolder, "AutorunsDisabled");
@@ -1962,6 +2346,20 @@ namespace KitLugia.Core
             appName = appName.Replace(" [Desabilitado]", "").Trim();
             var startupApp = FindAppByName(appName);
             if (startupApp == null) return (false, "Aplicativo não encontrado na lista.");
+            return RemoveStartupItem(startupApp);
+        }
+
+        /// <summary>Remove exatamente a linha selecionada, sem resolver por nome ambíguo.</summary>
+        public static (bool Success, string Message) RemoveStartupItem(StartupAppDetails startupApp)
+        {
+            if (startupApp == null) return (false, "Aplicativo não encontrado na lista.");
+            string appName = (startupApp.Name ?? "").Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Trim();
+            if (string.IsNullOrWhiteSpace(appName)) return (false, "Nome do aplicativo inválido.");
+
+            // Itens do KitBoot têm backup e tarefa auxiliar próprios. Não permitir que o botão
+            // genérico de remoção tente tratá-los como Run/atalho do Windows.
+            if (startupApp.Location.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase))
+                return (false, "Este item pertence ao KitLugia Boot Tray. Use 'Remover do KitLugia Boot Tray' ou 'Restaurar para Inicialização Padrão' para preservar a integridade dos backups e tarefas.");
 
             // Backup before removal
             BackupStartupItem(startupApp);
@@ -1972,14 +2370,26 @@ namespace KitLugia.Core
                 {
                     using (var ts = new TaskService())
                     {
-                        // KitLugia tasks — match by prefix
-                        var task = ts.RootFolder.Tasks.FirstOrDefault(t =>
-                            t.Name.Contains(appName) && t.Name.StartsWith("KitLUGIA_"));
+                        // Tarefas de aplicativos do KitLugia: correspondência exata para não
+                        // confundir, por exemplo, "App" com "App Helper".
+                        Microsoft.Win32.TaskScheduler.Task? task = null;
+                        if (!string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                        {
+                            try { task = ts.GetTask(startupApp.StartupTaskPath); }
+                            catch { Logger.LogWarning("StartupManager", $"Tarefa não encontrada pelo caminho exato: {startupApp.StartupTaskPath}"); }
+                        }
+                        if (task == null && string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                            task = ts.RootFolder.Tasks.FirstOrDefault(t =>
+                                t.Name.Equals("KitLUGIA_Elevated_" + appName, StringComparison.OrdinalIgnoreCase)
+                                || t.Name.Equals("KitLUGIA_Delayed_" + appName, StringComparison.OrdinalIgnoreCase)
+                                || t.Name.Equals("KitLUGIA_NonAdmin_" + appName, StringComparison.OrdinalIgnoreCase));
                         if (task != null)
                         {
-                            ts.RootFolder.DeleteTask(task.Name);
+                            string exactTaskPath = task.Path;
+                            (task.Folder ?? ts.RootFolder).DeleteTask(task.Name);
+                            if (ts.GetTask(exactTaskPath) != null)
+                                return (false, $"O Agendador ainda informa que a tarefa '{exactTaskPath}' existe.");
                             InvalidateCache();
-                            CleanStartupApproved(appName);
                             return (true, $"Tarefa '{appName}' removida do agendador.");
                         }
 
@@ -2000,12 +2410,14 @@ namespace KitLugia.Core
                             }
                             return null;
                         }
-                        var extTask = FindTask(ts.RootFolder);
+                        var extTask = string.IsNullOrWhiteSpace(startupApp.StartupTaskPath) ? FindTask(ts.RootFolder) : null;
                         if (extTask != null)
                         {
+                            string exactTaskPath = extTask.Path;
                             (extTask.Folder ?? ts.RootFolder).DeleteTask(extTask.Name);
+                            if (ts.GetTask(exactTaskPath) != null)
+                                return (false, $"O Agendador ainda informa que a tarefa '{exactTaskPath}' existe.");
                             InvalidateCache();
-                            CleanStartupApproved(appName);
                             return (true, $"Tarefa '{appName}' removida do agendador.");
                         }
 
@@ -2029,7 +2441,7 @@ namespace KitLugia.Core
                     if (deleted)
                     {
                         InvalidateCache();
-                        CleanStartupApproved(appName);
+                        CleanStartupApprovedForFolder(startupApp);
                         return (true, $"Atalho/arquivo '{appName}' deletado permanentemente.");
                     }
 
@@ -2039,7 +2451,7 @@ namespace KitLugia.Core
                     {
                         File.Delete(looseFile);
                         InvalidateCache();
-                        CleanStartupApproved(appName);
+                        CleanStartupApprovedForFolder(startupApp);
                         return (true, $"Arquivo '{Path.GetFileName(looseFile)}' deletado permanentemente.");
                     }
                 }
@@ -2052,13 +2464,18 @@ namespace KitLugia.Core
                     else
                         subKeyPath = startupApp.Location.Substring(startupApp.Location.IndexOf('\\') + 1);
 
+                    string registryValueName = startupApp.StartupRegistryValueName ?? appName;
+                    if (startupApp.StartupRegistryPath is { Length: > 0 } exactPath)
+                        subKeyPath = exactPath;
+                    if (startupApp.StartupRegistryHive?.Equals("HKLM", StringComparison.OrdinalIgnoreCase) == true)
+                        baseKey = Registry.LocalMachine;
                     using (var key = baseKey.OpenSubKey(subKeyPath, true))
                     {
-                        if (key != null && key.GetValue(appName) != null)
+                        if (key != null && key.GetValue(registryValueName) != null)
                         {
-                            key.DeleteValue(appName);
+                            key.DeleteValue(registryValueName);
                             InvalidateCache();
-                            CleanStartupApproved(appName);
+                            CleanStartupApprovedForRegistry(startupApp, registryValueName, subKeyPath, baseKey);
                             return (true, $"Entrada de registro '{appName}' removida.");
                         }
                     }
@@ -2097,7 +2514,7 @@ namespace KitLugia.Core
                         {
                             using (var ts = new TaskService())
                             {
-                                string taskName = $"KitLUGIA_UWP_{SanitizeTaskName(startupApp.Name)}";
+                                string taskName = $"KitLUGIA_UWP_{SanitizeTaskName(startupApp.Name ?? appName)}";
                                 var existing = ts.RootFolder.Tasks.FirstOrDefault(t => t.Name == taskName);
                                 if (existing != null)
                                     ts.RootFolder.DeleteTask(taskName);
@@ -2106,7 +2523,6 @@ namespace KitLugia.Core
                         catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
                         InvalidateCache();
-                        CleanStartupApproved(appName);
                         return (true, $"App UWP '{appName}' desabilitado permanentemente.");
                     }
                 }
@@ -2136,8 +2552,10 @@ namespace KitLugia.Core
                         foreach (var task in folder.Tasks)
                         {
                             if (task.Name.StartsWith("KitLUGIA_", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (task.Name.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (task.Name.StartsWith("OneDrive", StringComparison.OrdinalIgnoreCase)) continue;
+                            // Tarefas internas do Windows vivem sob esta árvore. Filtrar pelo nome
+                            // escondia entradas legítimas como OneDrive e Microsoft Edge Update.
+                            if (folder.Path.Equals(@"\Microsoft\Windows", StringComparison.OrdinalIgnoreCase)
+                                || folder.Path.StartsWith(@"\Microsoft\Windows\", StringComparison.OrdinalIgnoreCase)) continue;
 
                             bool hasStartupTrigger = task.Definition.Triggers.Any(t =>
                                 t is LogonTrigger || t is BootTrigger || t is SessionStateChangeTrigger);
@@ -2145,20 +2563,22 @@ namespace KitLugia.Core
                             if (!hasStartupTrigger) continue;
 
                             string fullCommand = "";
-                            if (task.Definition.Actions.FirstOrDefault() is ExecAction action)
+                            if (task.Definition.Actions.OfType<ExecAction>().FirstOrDefault() is ExecAction action)
                             {
                                 fullCommand = FullCommandFromExecAction(action);
                             }
 
                             StartupManager.ExtractCommandParts(fullCommand, out string? exePath, out _);
                             if (string.IsNullOrEmpty(exePath)) continue;
-                            if (exePath.Contains("system32", StringComparison.OrdinalIgnoreCase)) continue;
-
                             string name = task.Name;
                             string location = folder.Path == "\\" ? "Agendador de Tarefas" : $"Agendador de Tarefas ({folder.Path})";
                             bool isElevated = task.Definition.Principal.RunLevel == TaskRunLevel.Highest;
                             var status = task.Enabled ? (isElevated ? StartupStatus.Elevated : StartupStatus.Enabled) : StartupStatus.Disabled;
-                            apps.Add(new StartupAppDetails(name, fullCommand, location, status));
+                            apps.Add(new StartupAppDetails(name, fullCommand, location, status)
+                            {
+                                RunsElevated = isElevated,
+                                StartupTaskPath = task.Path
+                            });
                         }
 
                         foreach (var subFolder in folder.SubFolders)
@@ -2193,13 +2613,13 @@ namespace KitLugia.Core
                             {
                                 bool hasUserTrigger = task.Definition.Triggers.Any(t =>
                                     t is LogonTrigger || t is SessionStateChangeTrigger);
-                                if (!hasUserTrigger || !task.Enabled) continue;
+                                if (!hasUserTrigger) continue;
 
                                 string? appId = null;
                                 string? exePath = null;
                                 string args = "";
 
-                                if (task.Definition.Actions.FirstOrDefault() is ExecAction execAction)
+                                if (task.Definition.Actions.OfType<ExecAction>().FirstOrDefault() is ExecAction execAction)
                                 {
                                     exePath = execAction.Path;
                                     args = execAction.Arguments ?? "";
@@ -2216,7 +2636,7 @@ namespace KitLugia.Core
                                     : args;
                                 string loc = folder.Path == "\\" ? "UWP Store App" : $"UWP ({folder.Path})";
 
-                                apps.Add(new StartupAppDetails(appId, fullCmd, loc, StartupStatus.Enabled));
+                                apps.Add(new StartupAppDetails(appId, fullCmd, loc, task.Enabled ? StartupStatus.Enabled : StartupStatus.Disabled));
                             }
                             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                         }
@@ -2893,32 +3313,42 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) CreateDelayedStartupTask(string appName, string appPath, string? arguments)
         {
-            return CreateTaskInternal(appName, appPath, arguments, elevated: false, forceLongDelay: false);
+            return CreateTaskInternal(appName, appPath, arguments, elevated: false, forceLongDelay: false, sourceApp: null);
         }
+
+        public static (bool Success, string Message) CreateDelayedStartupTask(StartupAppDetails sourceApp, string appPath, string? arguments)
+            => CreateTaskInternal(sourceApp.Name, appPath, arguments, elevated: false, forceLongDelay: false, sourceApp);
 
         public static (bool Success, string Message) CreateElevatedStartupTask(string appName, string appPath, string? arguments)
         {
-            return CreateTaskInternal(appName, appPath, arguments, elevated: true, forceLongDelay: false);
+            return CreateTaskInternal(appName, appPath, arguments, elevated: true, forceLongDelay: false, sourceApp: null);
         }
+
+        public static (bool Success, string Message) CreateElevatedStartupTask(StartupAppDetails sourceApp, string appPath, string? arguments)
+            => CreateTaskInternal(sourceApp.Name, appPath, arguments, elevated: true, forceLongDelay: false, sourceApp);
 
         public static (bool Success, string Message) CreateElevatedDelayedStartupTask(string appName, string appPath, string? arguments)
         {
-            return CreateTaskInternal(appName, appPath, arguments, elevated: true, forceLongDelay: true);
+            return CreateTaskInternal(appName, appPath, arguments, elevated: true, forceLongDelay: true, sourceApp: null);
         }
 
-        private static (bool Success, string Message) CreateTaskInternal(string appName, string appPath, string? arguments, bool elevated, bool forceLongDelay)
+        public static (bool Success, string Message) CreateElevatedDelayedStartupTask(StartupAppDetails sourceApp, string appPath, string? arguments)
+            => CreateTaskInternal(sourceApp.Name, appPath, arguments, elevated: true, forceLongDelay: true, sourceApp);
+
+        private static (bool Success, string Message) CreateTaskInternal(string appName, string appPath, string? arguments, bool elevated, bool forceLongDelay, StartupAppDetails? sourceApp)
         {
+            string taskName = $"{(elevated ? "KitLUGIA_Elevated_" : "KitLUGIA_Delayed_")}{appName}";
+            string? previousTaskXml = null;
             try
             {
                 using (var ts = new TaskService())
                 {
-                    string prefix = elevated ? "KitLUGIA_Elevated_" : "KitLUGIA_Delayed_";
-                    string taskName = $"{prefix}{appName}";
-
-                    if (ts.FindTask(taskName) != null) ts.RootFolder.DeleteTask(taskName);
+                    var previousTask = ts.GetTask(taskName);
+                    previousTaskXml = previousTask?.Definition.XmlText;
 
                     var td = ts.NewTask();
-                    td.RegistrationInfo.Description = $"Startup task for {appName} by KitLUGIA (Elevated: {elevated}, Delayed: {forceLongDelay})";
+                    td.RegistrationInfo.Description = $"Startup task for {appName} by KitLUGIA (Elevated: {elevated}, Delayed: {forceLongDelay})"
+                        + BuildTaskSourceTag(sourceApp);
 
                     td.Principal.RunLevel = elevated ? TaskRunLevel.Highest : TaskRunLevel.LUA;
                     // CAUSA RAIZ da tarefa elevada "nao funcionar": sem UserId/LogonType o
@@ -2950,11 +3380,29 @@ namespace KitLugia.Core
                     td.Settings.StopIfGoingOnBatteries = false;
                     td.Settings.ExecutionTimeLimit = TimeSpan.Zero;
 
-                    ts.RootFolder.RegisterTaskDefinition(taskName, td);
-                }
+                    // RegisterTaskDefinition atualiza a tarefa existente sem a janela em que
+                    // ela ficaria apagada. Se a nova definição falhar, preserva-se a anterior.
+                    ts.RootFolder.RegisterTaskDefinition(taskName, td, TaskCreation.CreateOrUpdate,
+                        null, null, td.Principal.LogonType);
 
-                try { using var rk = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true); rk?.DeleteValue(appName, false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                try { using var rk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true); rk?.DeleteValue(appName, false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                    // Não basta o registro não lançar exceção: reler a tarefa e validar o
+                    // destino evita remover a origem se o Agendador persistiu outra definição.
+                    var registered = ts.GetTask(taskName)
+                        ?? throw new InvalidOperationException("O Agendador não retornou a tarefa após o registro.");
+                    var registeredAction = registered.Definition.Actions.OfType<ExecAction>().FirstOrDefault();
+                    if (registeredAction == null
+                        || !string.Equals(Environment.ExpandEnvironmentVariables(registeredAction.Path).Trim('"'),
+                            Environment.ExpandEnvironmentVariables(appPath).Trim('"'), StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(registeredAction.Arguments ?? "", arguments ?? "", StringComparison.Ordinal))
+                        throw new InvalidOperationException("A tarefa registrada não corresponde ao executável e aos argumentos solicitados.");
+                    if (registered.Definition.Principal.RunLevel != td.Principal.RunLevel)
+                        throw new InvalidOperationException("O nível de privilégio da tarefa registrada não corresponde ao solicitado.");
+                    if (registered.Definition.Principal.LogonType != td.Principal.LogonType
+                        || !string.Equals(registered.Definition.Principal.UserId, td.Principal.UserId, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("O usuário ou tipo de logon da tarefa registrada não corresponde ao solicitado.");
+                    if (!registered.Definition.Triggers.Any(t => t is LogonTrigger))
+                        throw new InvalidOperationException("A tarefa registrada não possui gatilho de logon.");
+                }
 
                 string typeMsg = elevated ? "ADMIN" : "NORMAL";
                 string delayMsg = forceLongDelay || (!elevated) ? "+ ATRASO" : "";
@@ -2962,8 +3410,94 @@ namespace KitLugia.Core
             }
             catch (Exception ex)
             {
+                // Se uma atualização de tarefa existente falhar, tenta restaurar a definição
+                // XML anterior. A entrada de inicialização original ainda não foi tocada aqui.
+                if (!string.IsNullOrWhiteSpace(previousTaskXml))
+                {
+                    try
+                    {
+                        using var rollbackService = new TaskService();
+                        rollbackService.RootFolder.RegisterTask(taskName, previousTaskXml, TaskCreation.CreateOrUpdate,
+                            null, null, TaskLogonType.InteractiveToken);
+                    }
+                    catch (Exception rollbackEx)
+                    {
+                        Logger.LogError("StartupManager.TaskRollback " + taskName,
+                            $"Falha original: {ex.Message}; falha ao restaurar XML anterior: {rollbackEx.Message}");
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        using var cleanupService = new TaskService();
+                        if (cleanupService.GetTask(taskName) != null) cleanupService.RootFolder.DeleteTask(taskName, false);
+                    }
+                    catch (Exception cleanupEx)
+                    {
+                        Logger.LogError("StartupManager.TaskCleanup " + taskName, cleanupEx.Message);
+                    }
+                }
                 return (false, $"Erro ao agendar tarefa: {ex.Message}");
             }
+        }
+
+        public static bool KitLugiaStartupTaskExists(string taskName)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(taskName) || !taskName.StartsWith("KitLUGIA_", StringComparison.OrdinalIgnoreCase)) return false;
+                using var ts = new TaskService();
+                return ts.GetTask(taskName) != null;
+            }
+            catch { return false; }
+        }
+
+        public static string? GetKitLugiaStartupTaskXml(string taskName)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(taskName) || !taskName.StartsWith("KitLUGIA_", StringComparison.OrdinalIgnoreCase)) return null;
+                using var ts = new TaskService();
+                return ts.GetTask(taskName)?.Definition.XmlText;
+            }
+            catch (Exception ex) { Logger.LogWarning("StartupManager.GetTaskXml", ex.Message); return null; }
+        }
+
+        public static (bool Success, string Message) RestoreKitLugiaStartupTaskXml(string taskName, string xml)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(taskName) || !taskName.StartsWith("KitLUGIA_", StringComparison.OrdinalIgnoreCase))
+                    return (false, "Nome de tarefa KitLugia inválido.");
+                if (string.IsNullOrWhiteSpace(xml)) return (false, "Definição XML vazia.");
+                using var ts = new TaskService();
+                ts.RootFolder.RegisterTask(taskName, xml, TaskCreation.CreateOrUpdate,
+                    null, null, TaskLogonType.InteractiveToken);
+                var restored = ts.GetTask(taskName);
+                string NormalizeXml(string value) => XDocument.Parse(value).ToString(SaveOptions.DisableFormatting);
+                if (restored == null || !string.Equals(NormalizeXml(restored.Definition.XmlText), NormalizeXml(xml), StringComparison.Ordinal))
+                    return (false, "A definição anterior não pôde ser confirmada após a restauração.");
+                InvalidateCache();
+                return (true, "Definição anterior restaurada.");
+            }
+            catch (Exception ex) { return (false, $"Falha ao restaurar tarefa anterior: {ex.Message}"); }
+        }
+
+        /// <summary>Remove somente uma tarefa KitLugia pelo nome completo já conhecido e confirma a exclusão.</summary>
+        public static (bool Success, string Message) RemoveKitLugiaStartupTask(string taskName)
+        {
+            if (string.IsNullOrWhiteSpace(taskName) || !taskName.StartsWith("KitLUGIA_", StringComparison.OrdinalIgnoreCase))
+                return (false, "Nome de tarefa KitLugia inválido.");
+            try
+            {
+                using var ts = new TaskService();
+                if (ts.GetTask(taskName) != null) ts.RootFolder.DeleteTask(taskName, false);
+                if (ts.GetTask(taskName) != null) return (false, "O Agendador ainda informa que a tarefa existe.");
+                InvalidateCache();
+                return (true, "Tarefa KitLugia removida.");
+            }
+            catch (Exception ex) { return (false, $"Falha ao remover tarefa KitLugia: {ex.Message}"); }
         }
 
         public static (bool Success, string Message) RemoveElevatedStartupTask(string fullTaskName)
@@ -2991,37 +3525,228 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) DelegateToKitLugia(string appName, bool runAsAdmin = true)
         {
+            appName = (appName ?? "").Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Trim();
+            var app = GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase)
+                    .Equals(appName, StringComparison.OrdinalIgnoreCase));
+            if (app == null) return (false, "App não encontrado.");
+            return DelegateToKitLugia(app, runAsAdmin);
+        }
+
+        /// <summary>Aplica o modo Boot Tray à linha exata selecionada, inclusive se já estiver no Tray ou desabilitada.</summary>
+        public static (bool Success, string Message) DelegateToKitLugia(StartupAppDetails startupApp, bool runAsAdmin = true)
+        {
             try
             {
-                var apps = GetStartupAppsWithDetails(true);
-                var app = apps.FirstOrDefault(a => a.Name.Equals(appName, StringComparison.OrdinalIgnoreCase));
-                if (app == null) return (false, "App não encontrado.");
+                if (startupApp == null) return (false, "App não encontrado.");
+                string appName = (startupApp.Name ?? "").Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Trim();
+                if (string.IsNullOrWhiteSpace(appName)) return (false, "Nome do aplicativo inválido.");
+
+                // Já está no Boot Tray: trocar o modo é uma atualização de configuração,
+                // não uma nova delegação. Em item desabilitado, recuperar o comando salvo.
+                if (startupApp.Location.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase) || startupApp.IsInBootTray)
+                {
+                    using var existingKey = Registry.CurrentUser.OpenSubKey(KitLugiaStartupKey, true);
+                    if (existingKey == null) return (false, "Chave KitLugia não encontrada.");
+                    string? command = existingKey.GetValue(appName)?.ToString();
+                    if (string.IsNullOrWhiteSpace(command)) command = existingKey.GetValue(appName + "__Backup")?.ToString();
+                    if (string.IsNullOrWhiteSpace(command)) command = startupApp.FullCommand;
+                    if (string.IsNullOrWhiteSpace(command)) return (false, "Comando original não encontrado.");
+
+                    if (runAsAdmin)
+                    {
+                        if (!UnregisterNonAdminTask(appName))
+                            return (false, "Não foi possível remover a tarefa não-admin. O modo atual foi preservado.");
+                    }
+                    else
+                    {
+                        string? executable = null;
+                        string? arguments = null;
+
+                        // UWP/MSIX guarda um identificador StartupTask, não uma linha de comando.
+                        // O scanner já resolve o executável declarado no manifesto em FilePath.
+                        if (command.StartsWith("StartupTask:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrWhiteSpace(startupApp.FilePath) && File.Exists(startupApp.FilePath))
+                                executable = startupApp.FilePath;
+                            else
+                                return (false, "O item UWP não possui executável acessível no manifesto. O modo atual foi preservado.");
+                        }
+                        else
+                        {
+                            ExtractCommandParts(command, out executable, out arguments);
+                            if (!string.IsNullOrWhiteSpace(executable) && !File.Exists(executable))
+                                executable = ResolveExecutablePath(executable);
+                        }
+
+                        if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
+                            return (false, $"Não foi possível resolver o executável para o modo sem administrador. Comando: {command}");
+                        if (!RegisterNonAdminTask(appName, executable, arguments))
+                            return (false, "Não foi possível registrar a tarefa não-admin. O modo atual foi preservado.");
+                    }
+
+                    existingKey.SetValue(appName, command, RegistryValueKind.String);
+                    existingKey.SetValue(appName + "__Admin", runAsAdmin ? "1" : "0", RegistryValueKind.String);
+                    foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" })
+                    {
+                        string backupName = appName + "__Source" + field + "Backup";
+                        object? saved = existingKey.GetValue(backupName);
+                        if (saved != null) existingKey.SetValue(appName + "__Source" + field, saved, existingKey.GetValueKind(backupName));
+                        existingKey.DeleteValue(backupName, false);
+                    }
+                    existingKey.DeleteValue(appName + "__Backup", false);
+                    existingKey.DeleteValue(appName + "__AdminBackup", false);
+                    InvalidateCache();
+                    return (true, $"'{appName}' atualizado no KitLugia Boot Tray ({(runAsAdmin ? "Admin" : "sem Admin")}).");
+                }
+
+                // Reativar primeiro os itens desabilitados para que a delegação use o comando real.
+                if (startupApp.Status == StartupStatus.Disabled)
+                {
+                    var enableResult = SetStartupItemState(startupApp, true, true);
+                    if (!enableResult.Success) return (false, $"Não foi possível habilitar '{appName}' antes da conversão: {enableResult.Message}");
+                    var refreshed = GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                        a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Equals(appName, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(a.FullCommand, startupApp.FullCommand, StringComparison.OrdinalIgnoreCase));
+                    refreshed ??= GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                        a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Equals(appName, StringComparison.OrdinalIgnoreCase));
+                    if (refreshed == null) return (false, "O item foi habilitado, mas não foi possível localizá-lo novamente para a conversão.");
+                    startupApp = refreshed;
+                }
+
+                string? nonAdminPath = null;
+                string? nonAdminArgs = null;
+                if (!runAsAdmin)
+                {
+                    ExtractCommandParts(startupApp.FullCommand, out nonAdminPath, out nonAdminArgs);
+                    // Tarefas externas frequentemente usam nomes de executáveis do Windows
+                    // (wscript.exe, rundll32.exe etc.) sem caminho absoluto. Resolver pelo PATH
+                    // evita rejeitar comandos válidos como o HERMES_GATEWAY (wscript.exe).
+                    if (!string.IsNullOrWhiteSpace(nonAdminPath) && !File.Exists(nonAdminPath))
+                        nonAdminPath = ResolveExecutablePath(nonAdminPath);
+                    if (string.IsNullOrWhiteSpace(nonAdminPath) || !File.Exists(nonAdminPath))
+                        return (false, "Não foi possível resolver o executável. O item continua na inicialização original.");
+                    // Preparar e validar a tarefa auxiliar ANTES de retirar a entrada original.
+                    if (!RegisterNonAdminTask(appName, nonAdminPath, nonAdminArgs))
+                        return (false, "Não foi possível registrar a tarefa não-admin. O item continua na inicialização original.");
+                }
+
+                string? sourceHive = startupApp.StartupRegistryHive;
+                string? sourcePath = startupApp.StartupRegistryPath;
+                string? sourceValueName = startupApp.StartupRegistryValueName;
+                RegistryValueKind? sourceKind = startupApp.StartupRegistryValueKind;
+                string? sourceTaskPath = null;
+                string? sourceTaskXml = null;
+                if (startupApp.Location.Contains("Agendador", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(startupApp.StartupTaskPath))
+                {
+                    // Uma tarefa externa precisa ser restaurada como tarefa, não convertida
+                    // acidentalmente em um valor Run. Guardamos a definição XML e o caminho
+                    // exato antes de remover a origem.
+                    try
+                    {
+                        using var taskService = new TaskService();
+                        var sourceTask = taskService.GetTask(startupApp.StartupTaskPath);
+                        if (sourceTask != null)
+                        {
+                            sourceTaskPath = sourceTask.Path;
+                            sourceTaskXml = sourceTask.Definition.XmlText;
+                        }
+                    }
+                    catch (Exception taskReadEx)
+                    {
+                        Logger.LogError("KitBoot.CaptureTask " + appName, taskReadEx.Message);
+                        if (!runAsAdmin) UnregisterNonAdminTask(appName);
+                        return (false, "Não foi possível fazer backup da tarefa original; ela foi mantida sem alterações.");
+                    }
+                    if (string.IsNullOrWhiteSpace(sourceTaskXml))
+                    {
+                        if (!runAsAdmin) UnregisterNonAdminTask(appName);
+                        return (false, "A definição XML da tarefa original não foi encontrada; ela foi mantida sem alterações.");
+                    }
+                }
 
                 // 1. Remove from standard startup softly
-                RemoveStartupItem(appName);
-
-                // Mark as disabled in StartupApproved so it stays visible in the list
-                try
+                var removeResult = RemoveStartupItem(startupApp);
+                if (!removeResult.Success)
                 {
-                    byte[] disabledValue = { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-                    using var approved = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", true);
-                    approved?.SetValue(appName, disabledValue, RegistryValueKind.Binary);
+                    if (!runAsAdmin) UnregisterNonAdminTask(appName);
+                    return (false, $"Não foi possível mover '{appName}' para o Boot Tray: {removeResult.Message}");
                 }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+
+                // Só grava StartupApproved para origens Registry e na mesma hive/subchave
+                // do valor removido. Antes, todo item (inclusive UWP e tarefas agendadas)
+                // recebia um falso HKCU\...\StartupApproved\Run; além de criar entradas
+                // órfãs, isso não desabilitava corretamente uma origem HKLM ou WOW6432Node.
+                if (!string.IsNullOrWhiteSpace(sourceHive)
+                    && !string.IsNullOrWhiteSpace(sourcePath)
+                    && !string.IsNullOrWhiteSpace(sourceValueName))
+                {
+                    try
+                    {
+                        RegistryKey approvedBase = sourceHive.Equals("HKLM", StringComparison.OrdinalIgnoreCase)
+                            ? Registry.LocalMachine : Registry.CurrentUser;
+                        bool is32Bit = sourcePath.Contains("WOW6432Node", StringComparison.OrdinalIgnoreCase);
+                        bool isRunOnce = sourcePath.Contains("RunOnce", StringComparison.OrdinalIgnoreCase);
+                        string approvedPath = $"{StartupApprovedRoot}\\{ApprovedSubKeyLeaf(sourcePath, is32Bit, isRunOnce)}";
+                        using var approved = approvedBase.OpenSubKey(approvedPath, writable: true)
+                            ?? approvedBase.CreateSubKey(approvedPath);
+                        approved?.SetValue(sourceValueName, BuildApprovedData(false), RegistryValueKind.Binary);
+                    }
+                    catch (Exception approvedEx)
+                    {
+                        Logger.LogWarning("KitBoot.StartupApproved " + appName, approvedEx.Message);
+                    }
+                }
 
                 // 2. Add to KitLugia list
                 using var key = Registry.CurrentUser.CreateSubKey(KitLugiaStartupKey);
                 if (key != null)
                 {
-                key.SetValue(appName, app.FullCommand);
-                key.SetValue(appName + "__Admin", runAsAdmin ? "1" : "0");
-
-                if (!runAsAdmin)
-                {
-                    ExtractCommandParts(app.FullCommand, out string? path, out string? args);
-                    if (!string.IsNullOrEmpty(path))
-                        RegisterNonAdminTask(appName, path, args);
+                    key.SetValue(appName, startupApp.FullCommand);
+                    key.SetValue(appName + "__Admin", runAsAdmin ? "1" : "0");
+                    if (!string.IsNullOrWhiteSpace(sourceHive)
+                        && !string.IsNullOrWhiteSpace(sourcePath)
+                        && !string.IsNullOrWhiteSpace(sourceValueName))
+                    {
+                        key.SetValue(appName + "__SourceHive", sourceHive, RegistryValueKind.String);
+                        key.SetValue(appName + "__SourcePath", sourcePath, RegistryValueKind.String);
+                        key.SetValue(appName + "__SourceValueName", sourceValueName, RegistryValueKind.String);
+                        key.SetValue(appName + "__SourceKind", (sourceKind ?? RegistryValueKind.String).ToString(), RegistryValueKind.String);
+                    }
+                    if (!string.IsNullOrWhiteSpace(sourceTaskPath) && !string.IsNullOrWhiteSpace(sourceTaskXml))
+                    {
+                        key.SetValue(appName + "__SourceTaskPath", sourceTaskPath, RegistryValueKind.String);
+                        key.SetValue(appName + "__SourceTaskXml", sourceTaskXml, RegistryValueKind.String);
+                    }
+                    // Um item homônimo pode ter sido removido/restaurado anteriormente.
+                    // Não deixe o snapshot antigo (por exemplo, XML de uma tarefa) contaminar
+                    // a nova origem que acabou de ser registrada no Tray.
+                    ClearBootTraySourceBackup(appName);
+                    InvalidateCache();
                 }
+                else
+                {
+                    if (!runAsAdmin) UnregisterNonAdminTask(appName);
+                    bool restoredExact = false;
+                    if (!string.IsNullOrWhiteSpace(sourceHive) && !string.IsNullOrWhiteSpace(sourcePath)
+                        && !string.IsNullOrWhiteSpace(sourceValueName))
+                    {
+                        try
+                        {
+                            RegistryKey sourceBase = sourceHive.Equals("HKLM", StringComparison.OrdinalIgnoreCase)
+                                ? Registry.LocalMachine : Registry.CurrentUser;
+                            using var sourceKey = sourceBase.OpenSubKey(sourcePath, writable: true) ?? sourceBase.CreateSubKey(sourcePath);
+                            if (sourceKey != null)
+                            {
+                                sourceKey.SetValue(sourceValueName, startupApp.FullCommand, sourceKind ?? RegistryValueKind.String);
+                                restoredExact = true;
+                            }
+                        }
+                        catch (Exception restoreEx) { Logger.LogError("KitBoot.DelegateRollback " + appName, restoreEx.Message); }
+                    }
+                    if (!restoredExact) RestoreRemovedItem(appName);
+                    return (false, "Não foi possível salvar o item no KitLugia. A entrada original foi restaurada quando possível.");
                 }
 
                 string suffix = runAsAdmin ? "" : " (sem Admin)";
@@ -3034,50 +3759,390 @@ namespace KitLugia.Core
         {
             try
             {
-                UnregisterNonAdminTask(appName);
+                appName = (appName ?? "").Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Trim();
+                if (string.IsNullOrWhiteSpace(appName))
+                    return (false, "Nome do aplicativo inválido.");
 
                 using var key = Registry.CurrentUser.OpenSubKey(KitLugiaStartupKey, true);
-                if (key != null)
+                bool hasEntry = key != null && (key.GetValue(appName) != null || key.GetValue(appName + "__Backup") != null);
+
+                // O histórico pode desfazer uma operação depois que o item já saiu do Tray.
+                // Preserve a origem exata fora da chave volátil do Tray antes de apagá-la.
+                // Sem isso, uma tarefa externa (ex.: HERMES_GATEWAY) perde o XML e não pode
+                // ser recriada pelo RestoreToNormal quando a operação é desfeita.
+                if (hasEntry && key != null)
                 {
-                    key.DeleteValue(appName, false);
-                    key.DeleteValue(appName + "__Admin", false);
-                    key.DeleteValue(appName + "__Backup", false);
-                    return (true, $"'{appName}' removido do KitLugia com sucesso.");
+                    try
+                    {
+                        using var sourceBackup = Registry.CurrentUser.CreateSubKey(RemovedAppsBackupKey);
+                        if (sourceBackup == null)
+                            return (false, "Não foi possível preservar os metadados da origem; o Boot Tray foi mantido.");
+
+                        foreach (string backupName in GetBootTraySourceBackupValueNames(appName))
+                            sourceBackup.DeleteValue(backupName, false);
+                        foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" })
+                        {
+                            string sourceName = appName + "__Source" + field;
+                            object? value = key.GetValue(sourceName);
+                            if (value != null)
+                                sourceBackup.SetValue(GetBootTraySourceBackupValueName(appName, field), value, key.GetValueKind(sourceName));
+                        }
+                    }
+                    catch (Exception backupEx)
+                    {
+                        Logger.LogError("StartupManager.PreserveBootTraySource " + appName, backupEx.Message);
+                        return (false, "Não foi possível preservar a origem original; o Boot Tray foi mantido: " + backupEx.Message);
+                    }
                 }
-                return (false, "Chave de registro não encontrada.");
+
+                if (!UnregisterNonAdminTask(appName))
+                    return (false, $"Não foi possível remover a tarefa auxiliar de '{appName}'. As configurações e backups foram preservados.");
+
+                // Operação idempotente: o histórico pode pedir a remoção novamente após
+                // outra ação já ter retirado o item do Tray. Não transforme isso em falha.
+                if (!hasEntry || key == null)
+                    return (true, $"'{appName}' já estava fora do KitLugia Boot Tray.");
+
+                key.DeleteValue(appName, false);
+                key.DeleteValue(appName + "__Admin", false);
+                key.DeleteValue(appName + "__Backup", false);
+                key.DeleteValue(appName + "__AdminBackup", false);
+                foreach (string field in new[] { "Hive", "Path", "ValueName", "Kind", "HiveBackup", "PathBackup", "ValueNameBackup", "KindBackup", "TaskPath", "TaskXml" })
+                    key.DeleteValue(appName + "__Source" + field, false);
+                InvalidateCache();
+                return (true, $"'{appName}' removido do KitLugia com sucesso.");
             }
             catch (Exception ex) { return (false, $"Erro ao remover: {ex.Message}"); }
         }
 
-        public static (bool Success, string Message) RestoreToNormal(string appName)
+        private static string GetBootTraySourceBackupValueName(string appName, string field)
+            => appName + "__BootTraySource" + field;
+
+        private static void ClearBootTraySourceBackup(string appName)
         {
             try
             {
-                var apps = GetStartupAppsWithDetails(true);
-                var app = apps.FirstOrDefault(a => a.Name.Equals(appName, StringComparison.OrdinalIgnoreCase));
-                if (app == null) return (false, "App não encontrado.");
+                using var sourceBackup = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey, writable: true);
+                if (sourceBackup == null) return;
+                foreach (string valueName in GetBootTraySourceBackupValueNames(appName))
+                    sourceBackup.DeleteValue(valueName, false);
+            }
+            catch (Exception ex) { Logger.LogWarning("StartupManager", "Não foi possível limpar snapshot antigo do Boot Tray: " + ex.Message); }
+        }
 
-                string command = app.FullCommand;
+        internal static string ResolveBootTraySourceMetadata(string? trayValue, string? backupValue)
+            => !string.IsNullOrWhiteSpace(trayValue) ? trayValue : backupValue ?? "";
 
-                // 1. Remove from Turbo Boot
-                RemoveFromKitLugia(appName);
+        // Um item externo que sai do Boot Tray reaparece pelo backup legado
+        // __Command/__Location. Reanexar seu caminho original evita procurar a tarefa
+        // por nome em todas as pastas e permite usar o XML preservado para recriá-la.
+        internal static void ApplyRemovedTaskSourceMetadata(StartupAppDetails app, string? savedTaskPath)
+        {
+            if (app == null || string.IsNullOrWhiteSpace(savedTaskPath)) return;
+            if (!app.Location.Contains("Agendador", StringComparison.OrdinalIgnoreCase)) return;
+            app.StartupTaskPath = savedTaskPath.Trim();
+        }
 
-                // 2. Remove from Task Scheduler (Elevated/Delayed)
-                string taskNameElevated = "KitLUGIA_Elevated_" + appName.Replace(" ", "_");
-                string taskNameDelayed = "KitLUGIA_Delayed_" + appName.Replace(" ", "_");
-                using (var ts = new TaskService())
+        internal static string SetScheduledTaskXmlEnabled(string xml, bool enabled)
+        {
+            if (string.IsNullOrWhiteSpace(xml)) throw new ArgumentException("XML da tarefa vazio.", nameof(xml));
+            var document = XDocument.Parse(xml, LoadOptions.None);
+            var taskRoot = document.Root ?? throw new InvalidOperationException("XML sem elemento Task raiz.");
+            var ns = taskRoot.Name.Namespace;
+            var settings = taskRoot.Elements().FirstOrDefault(element => element.Name.LocalName == "Settings");
+            if (settings == null)
+            {
+                settings = new XElement(ns + "Settings");
+                var principal = taskRoot.Elements().FirstOrDefault(element => element.Name.LocalName == "Principals");
+                if (principal != null) principal.AddBeforeSelf(settings);
+                else taskRoot.Add(settings);
+            }
+            var enabledElement = settings.Elements().FirstOrDefault(element => element.Name.LocalName == "Enabled");
+            if (enabledElement == null) settings.Add(new XElement(ns + "Enabled", enabled ? "true" : "false"));
+            else enabledElement.Value = enabled ? "true" : "false";
+            return document.ToString(SaveOptions.DisableFormatting);
+        }
+
+        // Helper puro compartilhado com os testes de regressão. Mantém os nomes dos
+        // campos centralizados para que o backup e a restauração não divirjam.
+        internal static string[] GetBootTraySourceBackupValueNames(string appName)
+            => new[] { "Hive", "Path", "ValueName", "Kind", "TaskPath", "TaskXml" }
+                .Select(field => GetBootTraySourceBackupValueName(appName, field)).ToArray();
+
+        public static (bool Success, string Message) RestoreToNormal(string appName)
+        {
+            appName = (appName ?? "").Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Trim();
+            var app = GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase)
+                    .Equals(appName, StringComparison.OrdinalIgnoreCase));
+            return app == null ? (false, "App não encontrado.") : RestoreToNormal(app);
+        }
+
+        /// <summary>Restaura exatamente a linha selecionada ao modo padrão, inclusive itens elevados e desabilitados.</summary>
+        public static (bool Success, string Message) RestoreToNormal(StartupAppDetails startupApp)
+        {
+            if (startupApp == null) return (false, "App não encontrado.");
+            string appName = (startupApp.Name ?? "").Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase).Trim();
+            if (string.IsNullOrWhiteSpace(appName)) return (false, "Nome do aplicativo inválido.");
+
+            try
+            {
+                if (startupApp.Status == StartupStatus.Disabled)
                 {
-                    if (ts.RootFolder.AllTasks.Any(t => t.Name == taskNameElevated)) ts.RootFolder.DeleteTask(taskNameElevated, false);
-                    if (ts.RootFolder.AllTasks.Any(t => t.Name == taskNameDelayed)) ts.RootFolder.DeleteTask(taskNameDelayed, false);
+                    var enable = SetStartupItemState(startupApp, true, true);
+                    if (!enable.Success) return (false, "Não foi possível reativar o item antes da restauração: " + enable.Message);
+                    startupApp = GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                        a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase)
+                            .Equals(appName, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(a.FullCommand, startupApp.FullCommand, StringComparison.OrdinalIgnoreCase))
+                        ?? GetStartupAppsWithDetails(true).FirstOrDefault(a =>
+                            a.Name.Replace(" [Desabilitado]", "", StringComparison.OrdinalIgnoreCase)
+                                .Equals(appName, StringComparison.OrdinalIgnoreCase))
+                        ?? startupApp;
                 }
 
-                // 3. Restore to standard registry
-                using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
-                key?.SetValue(appName, command);
+                if (startupApp.Location.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase) || startupApp.IsInBootTray)
+                {
+                    // Prepara o destino antes de remover a configuração do Boot Tray.
+                    // Assim, uma falha ao abrir/escrever Run não deixa o app sem inicialização.
+                    string command = startupApp.FullCommand;
+                    if (string.IsNullOrWhiteSpace(command)) return (false, "Comando original do Boot Tray não encontrado.");
+                    string? sourceTaskPath = null;
+                    string? sourceTaskXml = null;
+                    try
+                    {
+                        using var trayMetadata = Registry.CurrentUser.OpenSubKey(KitLugiaStartupKey);
+                        sourceTaskPath = trayMetadata?.GetValue(appName + "__SourceTaskPath")?.ToString();
+                        sourceTaskXml = trayMetadata?.GetValue(appName + "__SourceTaskXml")?.ToString();
+                    }
+                    catch (Exception metadataEx) { Logger.LogWarning("StartupManager", "Falha ao ler metadados da tarefa original: " + metadataEx.Message); }
+                    if (string.IsNullOrWhiteSpace(sourceTaskPath) || string.IsNullOrWhiteSpace(sourceTaskXml))
+                    {
+                        try
+                        {
+                            using var sourceBackup = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey);
+                            sourceTaskPath = ResolveBootTraySourceMetadata(sourceTaskPath,
+                                sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "TaskPath"))?.ToString());
+                            sourceTaskXml = ResolveBootTraySourceMetadata(sourceTaskXml,
+                                sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "TaskXml"))?.ToString());
+                        }
+                        catch (Exception metadataEx) { Logger.LogWarning("StartupManager", "Falha ao ler backup da tarefa original: " + metadataEx.Message); }
+                    }
 
-                return (true, $"'{appName}' restaurado para inicialização padrão.");
+                    // UWP/MSIX deve voltar à StartupTask nativa. Nunca grave o identificador
+                    // "StartupTask: ..." como se fosse um executável em HKCU\Run.
+                    if (command.StartsWith("StartupTask:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string aumid = command.Substring("StartupTask:".Length).Trim();
+                        try
+                        {
+                            if (aumid.Contains('!'))
+                            {
+                                int bang = aumid.IndexOf('!');
+                                string appFamily = aumid[..bang];
+                                string taskId = aumid[(bang + 1)..];
+                                string statePath = $@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{appFamily}\{taskId}";
+                                using var stateKey = Registry.CurrentUser.OpenSubKey(statePath, writable: true);
+                                if (stateKey == null) return (false, "A StartupTask UWP original não foi encontrada; o Boot Tray foi preservado.");
+                                stateKey.SetValue("State", 2, RegistryValueKind.DWord);
+                            }
+                            else
+                            {
+                                string statePath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupTasks\" + aumid.TrimStart('\\');
+                                using var stateKey = Registry.CurrentUser.OpenSubKey(statePath, writable: true);
+                                if (stateKey == null) return (false, "A StartupTask do Explorer não foi encontrada; o Boot Tray foi preservado.");
+                                stateKey.SetValue("State", 1, RegistryValueKind.DWord);
+                            }
+                            var removeUwpTray = RemoveFromKitLugia(appName);
+                            if (!removeUwpTray.Success)
+                            {
+                                // Reverte a StartupTask para não deixar duas fontes ativas.
+                                try
+                                {
+                                    if (aumid.Contains('!'))
+                                    {
+                                        int bang = aumid.IndexOf('!');
+                                        string statePath = $@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{aumid[..bang]}\{aumid[(bang + 1)..]}";
+                                        using var stateKey = Registry.CurrentUser.OpenSubKey(statePath, writable: true);
+                                        stateKey?.SetValue("State", 1, RegistryValueKind.DWord);
+                                    }
+                                    else
+                                    {
+                                        using var stateKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupTasks\" + aumid.TrimStart('\\'), writable: true);
+                                        stateKey?.SetValue("State", 0, RegistryValueKind.DWord);
+                                    }
+                                }
+                                catch (Exception rollbackEx) { Logger.LogError("StartupManager.UwpRestoreRollback " + appName, rollbackEx.Message); }
+                                return (false, "Não foi possível remover o Boot Tray; a StartupTask UWP foi revertida: " + removeUwpTray.Message);
+                            }
+                            ClearBootTraySourceBackup(appName);
+                            InvalidateCache();
+                            return (true, $"'{appName}' restaurado à inicialização UWP nativa do Windows.");
+                        }
+                        catch (Exception uwpEx) { return (false, $"Falha ao restaurar a StartupTask UWP: {uwpEx.Message}"); }
+                    }
+
+                    // Tarefas externas retornam ao mesmo caminho e com a definição XML original.
+                    if (!string.IsNullOrWhiteSpace(sourceTaskPath) && !string.IsNullOrWhiteSpace(sourceTaskXml))
+                    {
+                        bool taskCreated = false;
+                        try
+                        {
+                            string trimmedPath = sourceTaskPath.TrimStart('\\');
+                            int lastSlash = trimmedPath.LastIndexOf('\\');
+                            string taskName = lastSlash >= 0 ? trimmedPath[(lastSlash + 1)..] : trimmedPath;
+                            string folderPath = lastSlash >= 0 ? "\\" + trimmedPath[..lastSlash] : "\\";
+                            using var taskService = new TaskService();
+                            var folder = taskService.GetFolder(folderPath);
+                            folder.RegisterTask(taskName, sourceTaskXml, TaskCreation.CreateOrUpdate, null, null, TaskLogonType.InteractiveToken);
+                            var restoredTask = taskService.GetTask(sourceTaskPath);
+                            if (restoredTask == null || !restoredTask.Enabled)
+                                throw new InvalidOperationException("A tarefa restaurada não foi encontrada ou está desabilitada.");
+                            taskCreated = true;
+                            var removeTaskTray = RemoveFromKitLugia(appName);
+                            if (!removeTaskTray.Success)
+                            {
+                                (restoredTask.Folder ?? taskService.RootFolder).DeleteTask(restoredTask.Name, false);
+                                return (false, "Não foi possível remover o Boot Tray; a tarefa original foi revertida: " + removeTaskTray.Message);
+                            }
+                            ClearBootTraySourceBackup(appName);
+                            InvalidateCache();
+                            return (true, $"'{appName}' restaurado à tarefa agendada original ({sourceTaskPath}).");
+                        }
+                        catch (Exception taskRestoreEx)
+                        {
+                            if (taskCreated)
+                            {
+                                try
+                                {
+                                    using var rollbackTasks = new TaskService();
+                                    var partialTask = rollbackTasks.GetTask(sourceTaskPath);
+                                    if (partialTask != null) (partialTask.Folder ?? rollbackTasks.RootFolder).DeleteTask(partialTask.Name, false);
+                                }
+                                catch (Exception rollbackEx) { Logger.LogError("StartupManager.RestoreTaskRollback " + appName, rollbackEx.Message); }
+                            }
+                            Logger.LogError("StartupManager.RestoreTask " + appName, taskRestoreEx.Message);
+                            return (false, $"Falha ao restaurar a tarefa original; o Boot Tray foi preservado: {taskRestoreEx.Message}");
+                        }
+                    }
+                    string? backupHive = null;
+                    string? backupPath = null;
+                    string? backupValueName = null;
+                    RegistryValueKind? backupKind = null;
+                    try
+                    {
+                        using var sourceBackup = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey);
+                        backupHive = sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "Hive"))?.ToString();
+                        backupPath = sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "Path"))?.ToString();
+                        backupValueName = sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "ValueName"))?.ToString();
+                        string? kindText = sourceBackup?.GetValue(GetBootTraySourceBackupValueName(appName, "Kind"))?.ToString();
+                        if (Enum.TryParse(kindText, out RegistryValueKind parsedKind)) backupKind = parsedKind;
+                    }
+                    catch (Exception metadataEx) { Logger.LogWarning("StartupManager", "Falha ao ler backup da origem do Registro: " + metadataEx.Message); }
+                    string targetHive = startupApp.StartupRegistryHive ?? backupHive ?? "HKCU";
+                    string targetPath = startupApp.StartupRegistryPath ?? backupPath ?? @"Software\Microsoft\Windows\CurrentVersion\Run";
+                    string targetValueName = startupApp.StartupRegistryValueName ?? backupValueName ?? appName;
+                    RegistryValueKind targetKind = startupApp.StartupRegistryValueKind ?? backupKind ?? RegistryValueKind.String;
+                    // Compatibilidade com itens movidos para o Boot Tray antes da inclusão dos
+                    // metadados: BackupStartupItem já guardava a localização textual original.
+                    if (string.IsNullOrWhiteSpace(startupApp.StartupRegistryHive) && string.IsNullOrWhiteSpace(backupHive))
+                    {
+                        try
+                        {
+                            using var legacyBackup = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey);
+                            string legacyLocation = legacyBackup?.GetValue(appName + "__Location")?.ToString() ?? "";
+                            if (legacyLocation.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase)
+                                || legacyLocation.StartsWith("HKCU\\", StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetHive = legacyLocation.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase) ? "HKLM" : "HKCU";
+                                targetPath = legacyLocation.StartsWith("HKLM\\WOW6432Node\\", StringComparison.OrdinalIgnoreCase)
+                                    ? legacyLocation.Substring("HKLM\\WOW6432Node\\".Length)
+                                    : legacyLocation.Substring(legacyLocation.IndexOf('\\') + 1);
+                                targetValueName = appName;
+                            }
+                        }
+                        catch (Exception legacyEx) { Logger.LogWarning("StartupManager", "Não foi possível ler a origem legada do Boot Tray: " + legacyEx.Message); }
+                    }
+                    RegistryKey targetBase = targetHive.Equals("HKLM", StringComparison.OrdinalIgnoreCase)
+                        ? Registry.LocalMachine : Registry.CurrentUser;
+                    using var runKey = targetBase.OpenSubKey(targetPath, writable: true) ?? targetBase.CreateSubKey(targetPath);
+                    if (runKey == null) return (false, $"Não foi possível abrir {targetHive}\\{targetPath}. O Boot Tray foi preservado.");
+
+                    object? previousValue = runKey.GetValue(targetValueName);
+                    RegistryValueKind? previousKind = previousValue == null ? null : runKey.GetValueKind(targetValueName);
+                    runKey.SetValue(targetValueName, command, targetKind);
+                    var removeTray = RemoveFromKitLugia(appName);
+                    if (!removeTray.Success)
+                    {
+                        if (previousValue != null && previousKind.HasValue)
+                            runKey.SetValue(targetValueName, previousValue, previousKind.Value);
+                        else
+                            runKey.DeleteValue(targetValueName, false);
+                        return (false, "Não foi possível remover a configuração do Boot Tray; a restauração foi revertida: " + removeTray.Message);
+                    }
+
+                    ClearBootTraySourceBackup(appName);
+                    InvalidateCache();
+                    return (true, $"'{appName}' restaurado para a inicialização padrão do Windows.");
+                }
+
+                if (startupApp.Location.Contains("Agendador", StringComparison.OrdinalIgnoreCase)
+                    && startupApp.Location.Contains("KitLugia", StringComparison.OrdinalIgnoreCase)
+                    && (startupApp.StartupTaskPath?.StartsWith("\\KitLUGIA_Elevated_", StringComparison.OrdinalIgnoreCase) == true
+                        || startupApp.StartupTaskPath?.StartsWith("\\KitLUGIA_Delayed_", StringComparison.OrdinalIgnoreCase) == true))
+                {
+                    string command = startupApp.FullCommand;
+                    if (string.IsNullOrWhiteSpace(command)) return (false, "Comando da tarefa elevada não encontrado.");
+                    string targetHive = startupApp.StartupRegistryHive ?? "HKCU";
+                    string targetPath = startupApp.StartupRegistryPath ?? @"Software\Microsoft\Windows\CurrentVersion\Run";
+                    string targetValueName = startupApp.StartupRegistryValueName ?? appName;
+                    RegistryValueKind targetKind = startupApp.StartupRegistryValueKind ?? RegistryValueKind.String;
+                    // Tarefas elevadas antigas não carregavam a tag de origem. Recuperar a
+                    // localização que BackupStartupItem guardou antes da conversão.
+                    if (string.IsNullOrWhiteSpace(startupApp.StartupRegistryHive))
+                    {
+                        try
+                        {
+                            using var legacyBackup = Registry.CurrentUser.OpenSubKey(RemovedAppsBackupKey);
+                            string legacyLocation = legacyBackup?.GetValue(appName + "__Location")?.ToString() ?? "";
+                            if (legacyLocation.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase)
+                                || legacyLocation.StartsWith("HKCU\\", StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetHive = legacyLocation.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase) ? "HKLM" : "HKCU";
+                                targetPath = legacyLocation.StartsWith("HKLM\\WOW6432Node\\", StringComparison.OrdinalIgnoreCase)
+                                    ? legacyLocation.Substring("HKLM\\WOW6432Node\\".Length)
+                                    : legacyLocation.Substring(legacyLocation.IndexOf('\\') + 1);
+                                targetValueName = appName;
+                            }
+                        }
+                        catch (Exception legacyEx) { Logger.LogWarning("StartupManager", "Não foi possível ler a origem legada da tarefa elevada: " + legacyEx.Message); }
+                    }
+                    RegistryKey targetBase = targetHive.Equals("HKLM", StringComparison.OrdinalIgnoreCase)
+                        ? Registry.LocalMachine : Registry.CurrentUser;
+                    using var key = targetBase.OpenSubKey(targetPath, writable: true) ?? targetBase.CreateSubKey(targetPath);
+                    if (key == null) return (false, $"Não foi possível abrir {targetHive}\\{targetPath}. A tarefa elevada foi preservada.");
+                    object? previousValue = key.GetValue(targetValueName);
+                    RegistryValueKind? previousKind = previousValue == null ? null : key.GetValueKind(targetValueName);
+                    key.SetValue(targetValueName, command, targetKind);
+                    var remove = RemoveStartupItem(startupApp);
+                    if (!remove.Success)
+                    {
+                        if (previousValue != null && previousKind.HasValue)
+                            key.SetValue(targetValueName, previousValue, previousKind.Value);
+                        else
+                            key.DeleteValue(targetValueName, false);
+                        return (false, "Não foi possível remover a tarefa elevada; a restauração foi revertida: " + remove.Message);
+                    }
+                    InvalidateCache();
+                    return (true, $"'{appName}' restaurado para a inicialização padrão do Windows.");
+                }
+
+                if (startupApp.Status == StartupStatus.Enabled)
+                    return (true, $"'{appName}' já estava na inicialização padrão.");
+
+                return (false, "Este tipo de tarefa não pode ser convertido automaticamente para a inicialização padrão.");
             }
-            catch (Exception ex) { return (false, $"Erro ao restaurar: {ex.Message}"); }
+            catch (Exception ex) { return (false, $"Erro ao restaurar '{appName}': {ex.Message}"); }
         }
 
         #region Dormant Task Scheduler (non-admin launch)
@@ -3087,51 +4152,223 @@ namespace KitLugia.Core
             return "KitLUGIA_NonAdmin_" + appName;
         }
 
-        public static void RegisterNonAdminTask(string appName, string path, string? args)
+        private static (int Pid, string? ImagePath)? FindRunningProcess(string processName, string? expectedExecutable)
         {
+            if (string.IsNullOrWhiteSpace(processName)) return null;
             try
             {
-                string taskName = GetNonAdminTaskName(appName);
+                var processes = System.Diagnostics.Process.GetProcessesByName(processName);
+                try
+                {
+                    foreach (var process in processes)
+                    {
+                        string? imagePath = null;
+                        try { imagePath = process.MainModule?.FileName; } catch { }
+                        if (!string.IsNullOrWhiteSpace(expectedExecutable) && Path.IsPathRooted(expectedExecutable)
+                            && !string.IsNullOrWhiteSpace(imagePath)
+                            && !string.Equals(Path.GetFullPath(imagePath), Path.GetFullPath(expectedExecutable), StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        return (process.Id, imagePath);
+                    }
+                    return null;
+                }
+                finally
+                {
+                    foreach (var process in processes) process.Dispose();
+                }
+            }
+            catch { return null; }
+        }
+
+        public static bool RegisterNonAdminTask(string appName, string path, string? args)
+        {
+            string taskName = GetNonAdminTaskName(appName);
+            string? previousTaskXml = null;
+            try
+            {
                 using var ts = new TaskService();
-                if (ts.GetTask(taskName) != null)
-                    ts.RootFolder.DeleteTask(taskName, false);
+                previousTaskXml = ts.GetTask(taskName)?.Definition.XmlText;
 
                 var td = ts.NewTask();
                 td.RegistrationInfo.Description = $"Non-admin startup: {appName} (KitLUGIA)";
                 td.Principal.LogonType = TaskLogonType.InteractiveToken;
-                td.Principal.UserId = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+                string currentUser = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+                td.Principal.UserId = currentUser;
                 td.Settings.DisallowStartIfOnBatteries = false;
                 td.Settings.StopIfGoingOnBatteries = false;
                 td.Settings.ExecutionTimeLimit = TimeSpan.Zero;
                 td.Settings.Hidden = true;
                 td.Settings.WakeToRun = false;
+                td.Triggers.Add(new LogonTrigger());
                 td.Actions.Add(new ExecAction(path, args ?? "", Path.GetDirectoryName(path) ?? ""));
-                ts.RootFolder.RegisterTaskDefinition(taskName, td);
+                ts.RootFolder.RegisterTaskDefinition(taskName, td, TaskCreation.CreateOrUpdate,
+                    currentUser, null, td.Principal.LogonType);
+                var registered = ts.GetTask(taskName);
+                var registeredAction = registered?.Definition.Actions.OfType<ExecAction>().FirstOrDefault();
+                string? registeredUser = registered?.Definition.Principal.UserId;
+                bool userMatches = false;
+                try
+                {
+                    string expectedSid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? "";
+                    string actualSid = string.IsNullOrWhiteSpace(registeredUser) ? "" :
+                        (registeredUser.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase)
+                            ? registeredUser
+                            : ((System.Security.Principal.NTAccount)new System.Security.Principal.NTAccount(registeredUser))
+                                .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value);
+                    userMatches = !string.IsNullOrWhiteSpace(expectedSid)
+                        && string.Equals(expectedSid, actualSid, StringComparison.OrdinalIgnoreCase);
+                }
+                catch { userMatches = string.Equals(registeredUser, currentUser, StringComparison.OrdinalIgnoreCase); }
+                string? registeredPath = registeredAction?.Path;
+                bool pathMatches = !string.IsNullOrWhiteSpace(registeredPath)
+                    && string.Equals(Environment.ExpandEnvironmentVariables(registeredPath).Trim('"'),
+                        Environment.ExpandEnvironmentVariables(path).Trim('"'), StringComparison.OrdinalIgnoreCase);
+                bool argsMatch = string.Equals(registeredAction?.Arguments ?? "", args ?? "", StringComparison.Ordinal);
+                bool hasLogonTrigger = registered?.Definition.Triggers.Any(t => t is LogonTrigger) == true;
+                bool valid = registered != null && registered.Enabled
+                    && registered.Definition.Principal.LogonType == TaskLogonType.InteractiveToken
+                    && userMatches
+                    && hasLogonTrigger
+                    && registeredAction != null
+                    && pathMatches && argsMatch;
+                if (!valid)
+                {
+                    string details = $"enabled={registered?.Enabled}; logon={registered?.Definition.Principal.LogonType}; user='{registeredUser}' (esperado '{currentUser}', SID compatível={userMatches}); logonTrigger={hasLogonTrigger}; exe='{registeredPath}' (esperado '{path}', compatível={pathMatches}); args='{registeredAction?.Arguments}' (compatível={argsMatch})";
+                    throw new InvalidOperationException("A tarefa não-admin foi registrada, mas falhou na validação: " + details);
+                }
+                Logger.Log($"[KitBoot] Tarefa não-admin validada: {appName}; tarefa={registered!.Path}; usuário={registered.Definition.Principal.UserId}; executável=\"{path}\" {args}".TrimEnd());
+                return true;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex)
+            {
+                try
+                {
+                    using var rollbackService = new TaskService();
+                    if (!string.IsNullOrWhiteSpace(previousTaskXml))
+                        rollbackService.RootFolder.RegisterTask(taskName, previousTaskXml, TaskCreation.CreateOrUpdate,
+                            null, null, TaskLogonType.InteractiveToken);
+                    else if (rollbackService.GetTask(taskName) != null)
+                        rollbackService.RootFolder.DeleteTask(taskName, false);
+                }
+                catch (Exception rollbackEx) { Logger.LogError("KitBoot.RegisterNonAdminTask.Rollback " + appName, rollbackEx.Message); }
+                Logger.LogError("KitBoot.RegisterNonAdminTask " + appName, ex.Message);
+                return false;
+            }
         }
 
-        public static void UnregisterNonAdminTask(string appName)
+        public static bool UnregisterNonAdminTask(string appName)
         {
             try
             {
                 string taskName = GetNonAdminTaskName(appName);
                 using var ts = new TaskService();
                 if (ts.GetTask(taskName) != null)
+                {
                     ts.RootFolder.DeleteTask(taskName, false);
+                    if (ts.GetTask(taskName) != null) return false;
+                    Logger.Log($"[KitBoot] Tarefa não-admin removida: {appName}");
+                }
+                return true;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex)
+            {
+                Logger.LogError("KitBoot.UnregisterNonAdminTask " + appName, ex.Message);
+                return false;
+            }
         }
 
-        public static void RunNonAdminTask(string appName)
+        public static bool RunNonAdminTask(string appName)
         {
             try
             {
                 string taskName = GetNonAdminTaskName(appName);
                 using var ts = new TaskService();
-                ts.GetTask(taskName)?.Run();
+                var task = ts.GetTask(taskName);
+                if (task == null)
+                {
+                    Logger.LogError("KitBoot.RunNonAdminTask " + appName, $"Tarefa '{taskName}' não existe. O aplicativo não foi solicitado ao Agendador.");
+                    return false;
+                }
+                if (!task.Enabled)
+                {
+                    Logger.LogError("KitBoot.RunNonAdminTask " + appName, $"Tarefa '{taskName}' está desabilitada.");
+                    return false;
+                }
+
+                string executable = "";
+                string arguments = "";
+                if (task.Definition.Actions.OfType<ExecAction>().FirstOrDefault() is ExecAction action)
+                {
+                    executable = action.Path;
+                    arguments = action.Arguments ?? "";
+                }
+
+                string targetProcess = System.IO.Path.GetFileNameWithoutExtension(executable);
+                string? expectedTargetPath = executable;
+                int processStartIndex = arguments.IndexOf("--processStart", StringComparison.OrdinalIgnoreCase);
+                if (processStartIndex >= 0)
+                {
+                    string processStartTarget = arguments.Substring(processStartIndex + "--processStart".Length)
+                        .TrimStart('=', ' ');
+                    string[] targetParts = processStartTarget.Split(new[] { ' ', '"', '\'' },
+                        StringSplitOptions.RemoveEmptyEntries);
+                    if (targetParts.Length > 0)
+                    {
+                        targetProcess = System.IO.Path.GetFileNameWithoutExtension(targetParts[0]);
+                        expectedTargetPath = Path.IsPathRooted(targetParts[0]) ? targetParts[0] : null;
+                    }
+                }
+
+                var processBefore = FindRunningProcess(targetProcess, expectedTargetPath);
+                bool wasAlreadyRunning = processBefore.HasValue;
+
+                task.Run();
+                Logger.Log($"[KitBoot] Solicitação enviada ao Agendador: {appName}; tarefa={task.Path}; estado após solicitação={task.State}; último resultado anterior=0x{task.LastTaskResult:X8}; alvo={targetProcess}; já estava em execução={wasAlreadyRunning}.");
+
+                if (!wasAlreadyRunning && !string.IsNullOrWhiteSpace(targetProcess))
+                {
+                    // O Agendador pode levar alguns segundos para iniciar launchers como Discord Update.exe.
+                    // A verificação roda em thread própria e nunca bloqueia a inicialização do KitLugia.
+                    new System.Threading.Thread(() =>
+                    {
+                        try
+                        {
+                            for (int attempt = 0; attempt < 45; attempt++)
+                            {
+                                System.Threading.Thread.Sleep(2000);
+                                var foundProcess = FindRunningProcess(targetProcess, expectedTargetPath);
+                                if (foundProcess.HasValue)
+                                {
+                                    string taskSnapshot = "estado indisponível";
+                                    try
+                                    {
+                                        using var verifyService = new TaskService();
+                                        var verifyTask = verifyService.GetTask(taskName);
+                                        if (verifyTask != null)
+                                            taskSnapshot = $"estado={verifyTask.State}; último resultado=0x{verifyTask.LastTaskResult:X8}; última execução={verifyTask.LastRunTime:O}";
+                                    }
+                                    catch (Exception verifyEx) { taskSnapshot = "estado indisponível: " + verifyEx.Message; }
+                                    Logger.Log($"[KitBoot] PROCESSO DETECTADO: '{targetProcess}' PID={foundProcess.Value.Pid}; imagem={foundProcess.Value.ImagePath ?? "não acessível"}; solicitado por '{appName}' após {(attempt + 1) * 2}s; tarefa={taskSnapshot}. A detecção do processo é uma correlação, não prova causalidade.");
+                                    return;
+                                }
+                            }
+                            string finalTaskSnapshot = "estado indisponível";
+                            try
+                            {
+                                using var verifyService = new TaskService();
+                                var verifyTask = verifyService.GetTask(taskName);
+                                if (verifyTask != null)
+                                    finalTaskSnapshot = $"estado={verifyTask.State}; último resultado=0x{verifyTask.LastTaskResult:X8}; última execução={verifyTask.LastRunTime:O}";
+                            }
+                            catch (Exception verifyEx) { finalTaskSnapshot = "estado indisponível: " + verifyEx.Message; }
+                            Logger.LogWarning("KitBoot", $"VERIFICAÇÃO: o processo '{targetProcess}' não apareceu em 90s após solicitar '{appName}'. Tarefa: {finalTaskSnapshot}. Confira usuário, permissões e comando.");
+                        }
+                        catch (Exception ex) { Logger.LogWarning("KitBoot.VerifyLaunch " + appName, ex.Message); }
+                    }) { IsBackground = true, Name = "KitBoot-Verify-" + appName }.Start();
+                }
+                return true;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.LogError("KitBoot.RunNonAdminTask " + appName, ex.Message); return false; }
         }
 
         #endregion
@@ -3146,15 +4383,24 @@ namespace KitLugia.Core
             try
             {
                 using var key = Registry.CurrentUser.OpenSubKey(KitLugiaStartupKey);
-                if (key == null) return;
+                if (key == null)
+                {
+                    Logger.Log("[KitBoot] Nenhum aplicativo configurado: a chave StartupApps não existe.");
+                    return;
+                }
+
+                int scheduledCount = 0;
 
                 foreach (var name in key.GetValueNames())
                 {
-                    if (name.EndsWith("__Admin")) continue;
+                    if (IsKitLugiaMetadataValueName(name)
+                        || name.EndsWith("__Backup", StringComparison.OrdinalIgnoreCase)) continue;
                     string command = key.GetValue(name)?.ToString() ?? "";
                     if (string.IsNullOrEmpty(command)) continue;
 
                     bool runAsAdmin = forceNonAdmin ?? (key.GetValue(name + "__Admin")?.ToString() != "0");
+                    scheduledCount++;
+                    Logger.Log($"[KitBoot] Preparando abertura: {name}; modo={(runAsAdmin ? "direto/elevado" : "tarefa sem elevação")}; comando={command}");
 
                     // OTIMIZAÇÃO: Thread.Start garante concorrência absoluta e imediata.
                     // O Task.Run usa o ThreadPool que, em picos de estresse de CPU na inicialização,
@@ -3176,7 +4422,10 @@ namespace KitLugia.Core
                                     WindowStyle = ProcessWindowStyle.Normal,
                                     WorkingDirectory = Path.GetDirectoryName(path) ?? ""
                                 };
-                                Process.Start(startInfo);
+                                var started = Process.Start(startInfo);
+                                Logger.Log(started != null
+                                    ? $"[KitBoot] Processo iniciado diretamente: {name}; PID={started.Id}; executável=\"{path}\" {args}".TrimEnd()
+                                    : $"[KitBoot] O Windows não retornou um processo ao iniciar '{name}' diretamente.");
                             }
                             else
                             {
@@ -3186,6 +4435,8 @@ namespace KitLugia.Core
                         catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                     }){ IsBackground = true, Priority = System.Threading.ThreadPriority.AboveNormal }.Start();
                 }
+
+                Logger.Log($"[KitBoot] Disparo concluído: {scheduledCount} aplicativo(s) enviado(s) para inicialização em paralelo.");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -3253,6 +4504,13 @@ namespace KitLugia.Core
         #endregion
 
         private const string RemovedAppsBackupKey = @"Software\KitLugia\RemovedApps";
+
+        private static string GetRunBackupPrefix(string valueName, string hive, string path)
+        {
+            string identity = $"{hive.ToUpperInvariant()}\0{path.ToUpperInvariant()}\0{valueName.ToUpperInvariant()}";
+            string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..16];
+            return $"{valueName}__Run_{hash}";
+        }
 
         private static void BackupStartupItem(StartupAppDetails app)
         {
@@ -3357,22 +4615,31 @@ namespace KitLugia.Core
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
 
-        private static void CleanStartupApproved(string appName)
+        private static void CleanStartupApprovedForRegistry(StartupAppDetails app, string valueName, string registryPath, RegistryKey baseKey)
         {
             try
             {
-                string[] approvedPaths = {
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"
-                };
-                foreach (var path in approvedPaths)
-                {
-                    try { using var key = Registry.CurrentUser.OpenSubKey(path, true); key?.DeleteValue(appName, false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                    try { using var key = Registry.LocalMachine.OpenSubKey(path, true); key?.DeleteValue(appName, false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                }
+                bool isWow64 = registryPath.Contains("WOW6432Node", StringComparison.OrdinalIgnoreCase);
+                bool isRunOnce = registryPath.Contains("Once", StringComparison.OrdinalIgnoreCase);
+                string approvedPath = $"{StartupApprovedRoot}\\{ApprovedSubKeyLeaf(registryPath, isWow64, isRunOnce)}";
+                using var approvedKey = baseKey.OpenSubKey(approvedPath, writable: true);
+                approvedKey?.DeleteValue(valueName, false);
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.LogWarning("StartupManager", $"Falha ao limpar StartupApproved da origem exata '{app.Location}': {ex.Message}"); }
+        }
+
+        private static void CleanStartupApprovedForFolder(StartupAppDetails app)
+        {
+            try
+            {
+                string commonStartup = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup).TrimEnd('\\');
+                bool common = string.Equals((app.Location ?? "").TrimEnd('\\'), commonStartup, StringComparison.OrdinalIgnoreCase);
+                RegistryKey baseKey = common ? Registry.LocalMachine : Registry.CurrentUser;
+                using var approvedKey = baseKey.OpenSubKey($"{StartupApprovedRoot}\\StartupFolder", writable: true);
+                approvedKey?.DeleteValue(app.Name, false);
+                approvedKey?.DeleteValue(app.Name + ".lnk", false);
+            }
+            catch (Exception ex) { Logger.LogWarning("StartupManager", $"Falha ao limpar StartupApproved da pasta '{app.Location}': {ex.Message}"); }
         }
 
         #region Helpers
@@ -3522,7 +4789,10 @@ namespace KitLugia.Core
                         {
                             try
                             {
-                                if (task.Definition.Actions.FirstOrDefault() is ExecAction action)
+                                bool hasStartupTrigger = task.Definition.Triggers.Any(t =>
+                                    t is LogonTrigger || t is BootTrigger || t is SessionStateChangeTrigger);
+                                if (task.Enabled && hasStartupTrigger
+                                    && task.Definition.Actions.OfType<ExecAction>().FirstOrDefault() is ExecAction action)
                                 {
                                     bool isElevated = task.Name.StartsWith("KitLUGIA_Elevated_") ||
                                                        task.Definition.Principal.RunLevel == TaskRunLevel.Highest;

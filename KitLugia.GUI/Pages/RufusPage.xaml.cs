@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -29,6 +30,8 @@ namespace KitLugia.GUI.Pages
             ChkBadBlocks.Checked += ChkBadBlocks_Checked;
             ChkBadBlocks.Unchecked += ChkBadBlocks_Unchecked;
             CboDevice.SelectionChanged += CboDevice_SelectionChanged;
+            CboBootType.SelectionChanged += CboBootType_SelectionChanged;
+            CboScheme.SelectionChanged += CboScheme_SelectionChanged;
         }
 
         private void ChkMultiBoot_Checked(object sender, RoutedEventArgs e) => MultiIsoPanel.Visibility = Visibility.Visible;
@@ -36,6 +39,13 @@ namespace KitLugia.GUI.Pages
         private void ChkBadBlocks_Checked(object sender, RoutedEventArgs e) => CboNBPasses.IsEnabled = true;
         private void ChkBadBlocks_Unchecked(object sender, RoutedEventArgs e) => CboNBPasses.IsEnabled = false;
         private void CboDevice_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateButtons();
+        private void CboBootType_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateButtons();
+        private void CboScheme_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            string scheme = (CboScheme.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "MBR";
+            if (scheme == "GPT" && CboTargetSystem.SelectedIndex != 1)
+                CboTargetSystem.SelectedIndex = 1;
+        }
 
         private async void RufusPage_Loaded(object sender, RoutedEventArgs e)
         {
@@ -57,6 +67,8 @@ namespace KitLugia.GUI.Pages
             ChkBadBlocks.Checked -= ChkBadBlocks_Checked;
             ChkBadBlocks.Unchecked -= ChkBadBlocks_Unchecked;
             CboDevice.SelectionChanged -= CboDevice_SelectionChanged;
+            CboBootType.SelectionChanged -= CboBootType_SelectionChanged;
+            CboScheme.SelectionChanged -= CboScheme_SelectionChanged;
             _multiIsoPaths.Clear();
             this.DataContext = null;
         }
@@ -70,16 +82,17 @@ namespace KitLugia.GUI.Pages
         private async Task RefreshDevices()
         {
             CboDevice.ItemsSource = null;
-            var drives = await Task.Run(() => BootableMediaManager.GetUsbDrives());
+            var drives = await Task.Run(() => BootableMediaManager.GetUsbPhysicalDisks());
             var items = drives.Select(d => new
             {
-                Name = $"{d.DriveLetter} ({d.Label} - {FormatSize(d.Size)} - {d.BusType})",
+                Name = $"{(string.IsNullOrWhiteSpace(d.DriveLetter) ? "(sem letra)" : d.DriveLetter)} — Disco {d.DiskNumber} — {d.Model} ({FormatSize(d.Size)}) — {d.Label}{(d.IsProtected ? " [PROTEGIDO]" : "")}",
                 DiskNumber = d.DiskNumber,
-                DriveLetter = d.DriveLetter
+                DriveLetter = d.DriveLetter,
+                IsProtected = d.IsProtected
             }).ToList();
 
             if (items.Count == 0)
-                items.Add(new { Name = "Nenhum drive detectado", DiskNumber = (uint)0, DriveLetter = "" });
+                items.Add(new { Name = "Nenhum dispositivo USB detectado", DiskNumber = (uint)0, DriveLetter = "", IsProtected = true });
 
             CboDevice.ItemsSource = items;
             CboDevice.DisplayMemberPath = "Name";
@@ -94,6 +107,13 @@ namespace KitLugia.GUI.Pages
             _ => $"{bytes / 1024.0:N1} KB"
         };
 
+        private uint GetSelectedClusterSize()
+        {
+            string selected = (CboClusterSize.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
+            string digits = new string(selected.TakeWhile(char.IsDigit).ToArray());
+            return uint.TryParse(digits, out uint size) ? size : 0;
+        }
+
         private async void BtnRefreshDevices_Click(object sender, RoutedEventArgs e)
         {
             try { await RefreshDevices(); }
@@ -102,11 +122,22 @@ namespace KitLugia.GUI.Pages
 
         private void UpdateButtons()
         {
-            dynamic sel = CboDevice.SelectedItem ?? new { DriveLetter = "" };
-            bool hasDevice = !string.IsNullOrEmpty((string)sel.DriveLetter);
+            object? sel = CboDevice.SelectedItem;
+            bool hasDevice = sel != null && !(bool)(sel.GetType().GetProperty("IsProtected")?.GetValue(sel) ?? true);
+            string driveLetter = sel?.GetType().GetProperty("DriveLetter")?.GetValue(sel) as string ?? "";
+            string mode = (CboBootType.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Disco ou ISO";
+            bool rawMode = mode == "Imagem DD (Raw)";
             bool hasIsoOrFreeDos = TxtIsoPath.Text == "FreeDOS" || File.Exists(TxtIsoPath.Text);
-            BtnStart.IsEnabled = !_isRunning && hasDevice && (hasIsoOrFreeDos || (ChkMultiBoot.IsChecked == true && _multiIsoPaths.Count > 0));
-            BtnFormatOnly.IsEnabled = !_isRunning && hasDevice;
+            BtnStart.IsEnabled = !_isRunning && hasDevice && (rawMode || !string.IsNullOrWhiteSpace(driveLetter)) &&
+                (hasIsoOrFreeDos || (ChkMultiBoot.IsChecked == true && _multiIsoPaths.Count > 0));
+            BtnFormatOnly.IsEnabled = !_isRunning && hasDevice && !string.IsNullOrWhiteSpace(driveLetter);
+        }
+
+        private void RufusSource_RequestNavigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
+        {
+            try { Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true }); }
+            catch (Exception ex) { AddLog($"Não foi possível abrir o repositório do Rufus: {ex.Message}"); }
+            e.Handled = true;
         }
 
         private async void BtnSelectIso_Click(object sender, RoutedEventArgs e)
@@ -176,7 +207,7 @@ namespace KitLugia.GUI.Pages
         {
             if (_isRunning) return;
 
-            dynamic sel = CboDevice.SelectedItem ?? new { DriveLetter = "", Name = "" };
+            dynamic sel = CboDevice.SelectedItem ?? new { DriveLetter = "", Name = "", DiskNumber = 0u, IsProtected = true };
             string name = (string)sel.Name;
             string dl = (string)sel.DriveLetter;
 
@@ -202,7 +233,8 @@ namespace KitLugia.GUI.Pages
                 FileSystem = fs,
                 Label = TxtLabel.Text.Trim(),
                 UseGPT = gpt,
-                QuickFormat = ChkQuickFormat.IsChecked == true
+                QuickFormat = ChkQuickFormat.IsChecked == true,
+                AllocationUnitSize = GetSelectedClusterSize()
             };
 
             try
@@ -251,10 +283,19 @@ namespace KitLugia.GUI.Pages
         {
             if (_isRunning) return;
 
-            dynamic sel = CboDevice.SelectedItem ?? new { DriveLetter = "", Name = "" };
+            dynamic sel = CboDevice.SelectedItem ?? new { DriveLetter = "", Name = "", DiskNumber = 0u, IsProtected = true };
             string driveLetter = (string)sel.DriveLetter;
             string deviceName = (string)sel.Name;
-            if (string.IsNullOrEmpty(driveLetter)) return;
+            uint diskNumber = (uint)sel.DiskNumber;
+
+            string mode = (CboBootType.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Disco ou ISO";
+            bool dd = mode == "Imagem DD (Raw)";
+            if (diskNumber == 0 && CboDevice.SelectedItem == null) return;
+            if (!dd && string.IsNullOrWhiteSpace(driveLetter))
+            {
+                AddLog("❌ Este modo exige uma partição USB com letra atribuída. Para discos RAW/sem letra, selecione Imagem DD.");
+                return;
+            }
 
             // System drive guard
             string systemDrive = Environment.SystemDirectory.Substring(0, 2);
@@ -264,13 +305,12 @@ namespace KitLugia.GUI.Pages
                 return;
             }
 
-            string mode = (CboBootType.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Disco ou ISO";
             string fs = (CboFileSystem.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "FAT32";
 
             // Triple safety confirmation
-            string warning = $"⚠️ GRAVAÇÃO DE MÍDIA BOOTÁVEL\n\nDispositivo: {deviceName}\nDrive: {driveLetter}\nModo: {mode}\nFormato: {fs}\n\nIsso apagará TODOS os dados do dispositivo.\nNão é possível desfazer.";
+            string warning = $"⚠️ GRAVAÇÃO DE MÍDIA BOOTÁVEL\n\nDispositivo: {deviceName}\nDisco físico: {diskNumber}\nUnidade: {(string.IsNullOrWhiteSpace(driveLetter) ? "sem letra" : driveLetter)}\nModo: {mode}\nFormato: {fs}\n\nIsso apagará TODOS os dados do dispositivo.\nNão é possível desfazer.";
             if (!await Confirm(warning)) return;
-            if (!await Confirm($"🔴 CONFIRMAÇÃO FINAL\n\nDispositivo: {driveLetter}\nModo: {mode}\n\nTem certeza absoluta?\nTodo o conteúdo será PERDIDO.")) return;
+            if (!await Confirm($"🔴 CONFIRMAÇÃO FINAL\n\nDisco físico: {diskNumber}\nDispositivo: {deviceName}\nModo: {mode}\n\nTem certeza absoluta?\nTodo o conteúdo será PERDIDO.")) return;
 
             _isRunning = true;
             _cts = new CancellationTokenSource();
@@ -278,7 +318,6 @@ namespace KitLugia.GUI.Pages
             bool gpt = (CboScheme.SelectedItem as ComboBoxItem)?.Content?.ToString() == "GPT";
             string label = TxtLabel.Text.Trim();
             bool multi = ChkMultiBoot.IsChecked == true;
-            bool dd = mode == "Imagem DD (Raw)";
             bool freedos = mode == "FreeDOS";
             bool dualBoot = mode == "Dual Boot (E2B)";
 
@@ -287,7 +326,15 @@ namespace KitLugia.GUI.Pages
             ShowProgress(true);
             TxtLog.Text = "[Iniciando]...";
 
-            var options = new BootableMediaOptions { FileSystem = fs, Label = label, UseGPT = gpt, QuickFormat = ChkQuickFormat.IsChecked == true };
+            var options = new BootableMediaOptions
+            {
+                FileSystem = fs,
+                Label = label,
+                UseGPT = gpt,
+                QuickFormat = ChkQuickFormat.IsChecked == true,
+                AllocationUnitSize = GetSelectedClusterSize(),
+                TargetSystem = (CboTargetSystem.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "BIOS ou UEFI"
+            };
             IProgress<(double Percent, string Status)> progress = new Progress<(double Percent, string Status)>(p =>
             {
                 ProgressBar.Value = p.Percent;
@@ -305,6 +352,8 @@ namespace KitLugia.GUI.Pages
                     progress.Report((0.0, "Formatando drive para FreeDOS..."));
                     result = await BootableMediaManager.FormatDrive(driveLetter, options);
                 }
+                else if (dd && File.Exists(TxtIsoPath.Text))
+                    result = await BootableMediaManager.WriteImageDD(TxtIsoPath.Text, diskNumber, progress, _cts.Token);
                 else if (dualBoot)
                 {
                     var isos = new List<string>();
@@ -319,8 +368,6 @@ namespace KitLugia.GUI.Pages
                     isos.AddRange(_multiIsoPaths.Where(File.Exists));
                     result = await BootableMediaManager.CreateMultiBootDrive(isos, driveLetter, options, progress);
                 }
-                else if (dd && File.Exists(TxtIsoPath.Text))
-                    result = await BootableMediaManager.WriteImageDD(TxtIsoPath.Text, driveLetter, progress);
                 else if (File.Exists(TxtIsoPath.Text))
                 {
                     result = await BootableMediaManager.WriteIsoRaw(TxtIsoPath.Text, driveLetter, options, progress);

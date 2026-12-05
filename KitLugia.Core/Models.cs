@@ -67,6 +67,17 @@ namespace KitLugia.Core
         public string FullCommand { get; set; }
         public string Location { get; set; }
         public StartupStatus Status { get; set; }
+        /// <summary>Preserva o nível de execução da tarefa mesmo quando ela está desabilitada.</summary>
+        public bool RunsElevated { get; set; }
+
+        /// <summary>Identidade exata da origem no Registro; preenchida para entradas de inicialização do Registro.</summary>
+        public string? StartupRegistryHive { get; set; }
+        public string? StartupRegistryPath { get; set; }
+        public string? StartupRegistryValueName { get; set; }
+        public RegistryValueKind? StartupRegistryValueKind { get; set; }
+
+        /// <summary>Caminho completo da tarefa (ex.: \\Vendor\\Task), pois nomes podem se repetir em pastas diferentes.</summary>
+        public string? StartupTaskPath { get; set; }
 
         /// <summary>Explica o que o item é / de onde vem (ex.: "Monitor de impressão nativo do Windows").
         /// Vazia para itens comuns — só os especiais (IFEO/LSA/PrintMon/UWP) a preenchem.</summary>
@@ -123,7 +134,8 @@ namespace KitLugia.Core
                 if (loc.Length == 0) return "";
 
                 if (loc.Contains("Turbo Boot", StringComparison.OrdinalIgnoreCase)) return "KitLugia Boot Tray";
-                if (loc.Contains("Agendador", StringComparison.OrdinalIgnoreCase)) return "Agendador (KitLugia)";
+                if (loc.Contains("Agendador de Tarefas (KitLugia)", StringComparison.OrdinalIgnoreCase)) return "Agendador (KitLugia)";
+                if (loc.StartsWith("Agendador de Tarefas", StringComparison.OrdinalIgnoreCase)) return "Agendador (externo)";
                 if (loc.Contains("AutorunsDisabled", StringComparison.OrdinalIgnoreCase)) return "Pasta (desabilitado)";
                 if (loc.StartsWith("UWP", StringComparison.OrdinalIgnoreCase)) return loc;
                 if (loc.Contains("Winlogon", StringComparison.OrdinalIgnoreCase)) return "Winlogon";

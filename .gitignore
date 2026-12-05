@@ -407,6 +407,10 @@ tests/WindowShot/shots/
 # dados internos do workspace (nao devem ir para o GitHub via git add -A)
 .workbuddy-ai/
 
+# Dumps de descompilacao de software de terceiros (evidencia de pesquisa local;
+# nao redistribuir no repositorio do KitLugia).
+/docs/revo-evidence-2026-12-02/
+
 # Artefatos temporarios de builds e probes locais
 .build-vram/
 tests/*/bin/

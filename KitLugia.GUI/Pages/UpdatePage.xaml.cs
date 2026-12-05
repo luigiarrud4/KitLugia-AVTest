@@ -28,7 +28,9 @@ namespace KitLugia.GUI.Pages
         private bool? _empilhado;   // null = layout ainda não ajustado
 
         /// <summary>Largura mínima para manter os dois cartões lado a lado.</summary>
-        private const double LarguraMinimaDuasColunas = 960;
+        // A página é exibida dentro do frame (não ocupa a largura total da janela).
+        // 760 permite manter Atual/Recente lado a lado no layout padrão sem esmagar os cards.
+        private const double LarguraMinimaDuasColunas = 760;
 
         public UpdatePage()
         {
@@ -37,8 +39,8 @@ namespace KitLugia.GUI.Pages
 
             Unloaded += UpdatePage_Unloaded;
 
-            // Layout responsivo: em janelas estreitas os dois cartões ficam com ~340 px cada e o
-            // texto espreme. Abaixo do limite, eles empilham em uma coluna.
+            // Layout responsivo: prioriza os dois cartões lado a lado; só empilha em janelas
+            // realmente estreitas, quando a largura interna já não comporta os dois cards.
             SizeChanged += (_, e) => AjustarColunas(e.NewSize.Width);
 
             // NOTA: aqui rodava Task.Run(() => Confidence.Benchmark()) a cada abertura da pagina.

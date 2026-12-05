@@ -1,0 +1,3 @@
+[submodule "ThirdParty/Rufus"]
+	path = ThirdParty/Rufus
+	url = https://github.com/pbatard/rufus.git

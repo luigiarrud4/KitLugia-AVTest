@@ -1,7 +1,6 @@
 using KitLugia.Core;
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
@@ -13,7 +12,9 @@ namespace KitLugia.GUI.Pages
     public partial class HopsShrinkPage : Page
     {
         private List<DiskInfoEx> _disks = new();
+        private bool _loading;
         private PartitionInfoEx? SelectedPartition => CmbPartition.SelectedItem as PartitionInfoEx;
+        private DiskInfoEx? SelectedDisk => CmbDisk.SelectedItem as DiskInfoEx;
 
         public HopsShrinkPage()
         {
@@ -23,236 +24,194 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadDisksAsync()
         {
+            _loading = true;
             try
             {
-                TxtStatus.Text = "Lendo discos...";
+                SetBusy("Enumerando discos físicos...");
+                int previousDisk = SelectedDisk?.Index is uint oldIndex ? (int)oldIndex : -1;
+                uint previousPartition = SelectedPartition?.Index ?? uint.MaxValue;
                 _disks = await Task.Run(() => PartitionManager.GetAllDisks()) ?? new List<DiskInfoEx>();
                 CmbDisk.ItemsSource = _disks;
-                CmbDisk.SelectedIndex = _disks.Count > 0 ? 0 : -1;
-                TxtStatus.Text = $"{_disks.Count} disco(s)";
+                int diskIndex = _disks.FindIndex(d => (int)d.Index == previousDisk);
+                CmbDisk.SelectedIndex = diskIndex >= 0 ? diskIndex : (_disks.Count > 0 ? 0 : -1);
+                PopulatePartitions(SelectedDisk, previousPartition);
+                WriteOutput($"Inventário atualizado: {_disks.Count} disco(s) físico(s), {_disks.Sum(d => d.Partitions?.Count(p => !p.IsUnallocated) ?? 0)} partição(ões) detectadas.");
             }
-            catch (Exception ex) { WriteOutput($"Falha ao enumerar discos: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                WriteOutput("Falha ao enumerar discos: " + ex.Message);
+                SetBusy("Falha ao carregar discos");
+            }
+            finally
+            {
+                _loading = false;
+                UpdateSelectionSummary();
+                if (TxtStatus.Text == "Enumerando discos físicos...") SetBusy("Pronto");
+            }
         }
 
         private void CmbDisk_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (CmbDisk.SelectedItem is not DiskInfoEx disk)
+            if (_loading) return;
+            PopulatePartitions(SelectedDisk, uint.MaxValue);
+            UpdateSelectionSummary();
+        }
+
+        private void PopulatePartitions(DiskInfoEx? disk, uint preferredPartition)
+        {
+            if (disk == null)
             {
                 CmbPartition.ItemsSource = null;
                 return;
             }
-            var parts = disk.Partitions?.Where(p => !p.IsUnallocated).ToList() ?? new List<PartitionInfoEx>();
+            var parts = disk.Partitions?.Where(p => !p.IsUnallocated).OrderBy(p => p.StartingOffset).ToList() ?? new List<PartitionInfoEx>();
             CmbPartition.ItemsSource = parts;
-            CmbPartition.SelectedIndex = parts.FindIndex(p =>
-                string.Equals(p.DriveLetter, "C", StringComparison.OrdinalIgnoreCase));
-            if (CmbPartition.SelectedIndex < 0 && parts.Count > 0) CmbPartition.SelectedIndex = 0;
+            int preferred = preferredPartition == uint.MaxValue
+                ? -1
+                : parts.FindIndex(p => p.Index == preferredPartition);
+            int windowsVolume = parts.FindIndex(p => string.Equals(p.DriveLetter?.TrimEnd(':'), "C", StringComparison.OrdinalIgnoreCase));
+            CmbPartition.SelectedIndex = preferred >= 0 ? preferred : (windowsVolume >= 0 ? windowsVolume : (parts.Count > 0 ? 0 : -1));
         }
 
         private void CmbPartition_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            var p = SelectedPartition;
-            if (p == null)
+            if (!_loading) UpdateSelectionSummary();
+        }
+
+        private void UpdateSelectionSummary()
+        {
+            var disk = SelectedDisk;
+            var part = SelectedPartition;
+            if (disk == null)
             {
-                TxtTarget.Text = "Selecione uma partição NTFS";
+                TxtDiskInfo.Text = "Nenhum disco detectado";
+                TxtTarget.Text = "Atualize a lista ou verifique as permissões do KitLugia.";
                 return;
             }
-            string letter = string.IsNullOrWhiteSpace(p.DriveLetter) ? "(sem letra)" : p.DriveLetter.TrimEnd(':') + ":";
-            TxtTarget.Text = $"Disco {p.DiskIndex}, partição {p.Index} | {letter} | {p.FileSystem} | " +
-                $"{p.Size / 1024d / 1024 / 1024:F2} GB | livre {p.FreeSpace / 1024d / 1024 / 1024:F2} GB";
+            TxtDiskInfo.Text = $"Disco {disk.Index} · {disk.Model} · {disk.SizeString} · {disk.Interface} · {disk.PartitionStyle} · Saúde: {(string.IsNullOrWhiteSpace(disk.Health) ? "não informada" : disk.Health)}";
+            if (part == null)
+            {
+                TxtTarget.Text = "Este disco não possui partições selecionáveis.";
+                return;
+            }
+            string letter = string.IsNullOrWhiteSpace(part.DriveLetter) ? "sem letra" : part.DriveLetter.TrimEnd(':') + ":";
+            TxtTarget.Text = $"Disco {part.DiskIndex} · Partição {part.Index} · {letter} · {part.Label} · {part.FileSystem} · {part.SizeString} · {part.FreeSpaceString} · Início: {part.StartingOffset:N0} bytes";
         }
 
-        private async void Refresh_Click(object sender, RoutedEventArgs e) => await LoadDisksAsync();
+        private void Refresh_Click(object sender, RoutedEventArgs e) => _ = LoadDisksAsync();
 
-        private char? GetDrive()
+        private char? GetNtfsDrive()
         {
-            var p = SelectedPartition;
-            if (p == null || string.IsNullOrWhiteSpace(p.DriveLetter) ||
-                !string.Equals(p.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase))
+            var part = SelectedPartition;
+            var disk = SelectedDisk;
+            if (disk == null || part == null || part.IsUnallocated || part.DiskIndex != disk.Index)
             {
-                MessageBox.Show("Selecione uma partição NTFS com letra de unidade.", "HOPS Shrink", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Selecione uma partição real do disco físico escolhido.", "Hop Shrink", MessageBoxButton.OK, MessageBoxImage.Information);
                 return null;
             }
-            return char.ToUpperInvariant(p.DriveLetter.TrimEnd(':')[0]);
-        }
-
-        private bool TryGetShrinkMb(out long mb)
-        {
-            if (!long.TryParse(TxtShrinkMb.Text, out mb) || mb < 256)
+            if (!string.Equals(part.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(part.DriveLetter))
             {
-                MessageBox.Show("Informe uma redução de pelo menos 256 MB.", "HOPS Shrink", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return false;
+                MessageBox.Show("A ação exige uma partição NTFS montada com letra de unidade. EFI, Recovery, RAW e partições sem letra não são alvos válidos.", "Hop Shrink", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return null;
             }
-            return true;
+            if (disk.HealthIsBad)
+            {
+                MessageBox.Show($"O disco {disk.Index} reporta saúde '{disk.Health}'. As operações foram bloqueadas para evitar agravar uma falha física.", "Saúde do disco", MessageBoxButton.OK, MessageBoxImage.Error);
+                return null;
+            }
+            return char.ToUpperInvariant(part.DriveLetter.TrimEnd(':')[0]);
         }
 
         private async void Diagnose_Click(object sender, RoutedEventArgs e)
         {
-            var drive = GetDrive(); if (drive == null) return;
-            SetBusy("Analisando evento 259 e limite online...");
+            var drive = GetNtfsDrive();
+            if (drive == null) return;
+            SetBusy($"Analisando {drive}: (somente leitura)...");
             try
             {
                 var report = await ShrinkDiagnostics.AnalyzeAsync(drive.Value);
+                TxtLimit.Text = report.Ok
+                    ? $"Limite online do Windows: {report.MaxShrinkMb:N0} MB · Espaço livre: {report.FreePercent} · Bloqueador: {report.Blocker?.FilePath ?? "não identificado"}"
+                    : "Diagnóstico indisponível: " + report.Error;
                 WriteOutput(report.ToText());
-                TxtLimit.Text = $"Limite online: {report.MaxShrinkMb:N0} MB";
             }
-            catch (Exception ex) { WriteOutput($"Diagnóstico falhou: {ex}"); }
+            catch (Exception ex) { WriteOutput("Diagnóstico falhou: " + ex); }
             finally { SetBusy("Pronto"); }
         }
 
-        private async void OnlineShrink_Click(object sender, RoutedEventArgs e)
+        private async void InspectMft_Click(object sender, RoutedEventArgs e)
         {
-            var drive = GetDrive(); if (drive == null || !TryGetShrinkMb(out long mb)) return;
-            var p = SelectedPartition!;
-            var (maxMb, fits) = await OnlineShrinkManager.AnalyzeAsync(drive.Value, mb);
-            TxtLimit.Text = $"Limite online: {maxMb:N0} MB";
-            if (!fits)
+            var drive = GetNtfsDrive();
+            if (drive == null) return;
+            SetBusy($"Inspecionando metadados de {drive}: (somente leitura)...");
+            try
             {
-                WriteOutput($"O Windows permite {maxMb:N0} MB neste momento; pedido: {mb:N0} MB. Use a cascata HOPS ou o método offline.");
+                string description = await Task.Run(() => NtfsMover.Describe(drive.Value.ToString(), "$Mft::$BITMAP"));
+                WriteOutput("INSPEÇÃO $MFT::$BITMAP — SOMENTE LEITURA\n" + description + "\nNenhum cluster foi movido.");
+            }
+            catch (Exception ex) { WriteOutput("Não foi possível inspecionar $MFT::$BITMAP: " + ex.Message); }
+            finally { SetBusy("Pronto"); }
+        }
+
+        private async void PrepareHop_Click(object sender, RoutedEventArgs e)
+        {
+            var drive = GetNtfsDrive();
+            if (drive == null) return;
+            if (!long.TryParse(TxtShrinkMb.Text, out long mb) || mb < 256)
+            {
+                MessageBox.Show("Informe uma redução de pelo menos 256 MB.", "Hop Shrink", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            var confirm = MessageBox.Show($"Reduzir {drive}: em {mb:N0} MB online?", "Confirmar shrink", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            var part = SelectedPartition!;
+            long freeMb = (long)(part.FreeSpace / (1024 * 1024));
+            if (mb > freeMb - 512)
+            {
+                MessageBox.Show($"O pedido é {mb:N0} MB, mas o espaço livre reportado é {freeMb:N0} MB. Reduza o pedido para deixar uma margem de pelo menos 512 MB.", "Espaço insuficiente", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            var confirm = MessageBox.Show(
+                $"Preparar Hop offline para {drive}: no disco {part.DiskIndex}, partição {part.Index}?\n\nRedução: {mb:N0} MB.\n\nO processo configura uma entrada UEFI temporária e reinicia uma vez. Não desativa pagefile/hibernação nem apaga VSS. Faça backup e mantenha o computador ligado à energia.\n\nContinuar?",
+                "Confirmar redução Hop", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
             if (confirm != MessageBoxResult.Yes) return;
-            SetBusy("Executando shrink online...");
+            SetBusy("Preparando ambiente Hop integrado...");
             try
             {
-                long newSize = checked((long)p.Size - checked(mb * 1024L * 1024L));
-                bool ok = await PartitionManager.ShrinkPartitionUsingStorageAPI(drive.Value, newSize);
-                WriteOutput(ok ? $"Shrink online concluído em {drive}: ({mb:N0} MB)." : "Shrink online falhou; veja o log do Kit.");
-                if (ok) await LoadDisksAsync();
+                var result = await HopOfflineShrinkManager.PrepareAsync(drive.Value.ToString(), mb,
+                    (pct, message) => Dispatcher.Invoke(() => { SetBusy($"{pct:F0}% · {message}"); WriteOutput(message); }));
+                WriteOutput(result.Message);
+                MessageBox.Show(result.Message, result.Ok ? "Hop preparado" : "Preparação Hop falhou", MessageBoxButton.OK,
+                    result.Ok ? MessageBoxImage.Information : MessageBoxImage.Error);
             }
-            catch (Exception ex) { WriteOutput($"Shrink online falhou: {ex}"); }
-            finally { SetBusy("Pronto"); }
-        }
-
-        private async void Cascade_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null) return;
-            var confirm = MessageBox.Show("A cascata pode desligar hibernação, apagar pontos VSS e o journal USN, além de executar defrag. VSS é irreversível. Pagefile pode exigir reboot. Use somente em VM com snapshot. Continuar?",
-                "Confirmar cascata HOPS", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (confirm != MessageBoxResult.Yes) return;
-            SetBusy("Executando cascata HOPS...");
-            try
-            {
-                var result = await DeepShrink.RunAsync(drive.Value, true, new Progress<string>(WriteOutput));
-                WriteOutput(result.ToText());
-            }
-            catch (Exception ex) { WriteOutput($"Cascata falhou: {ex}"); }
-            finally { SetBusy("Pronto"); }
-        }
-
-        private async void Defrag_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null) return;
-            SetBusy("Executando defrag /X com retries HOPS...");
-            try
-            {
-                var (ok, before) = await DeepShrink.TryGetMaxShrinkMbAsync(drive.Value);
-                var result = await DeepShrink.InvokeDefragAsync(drive.Value, before, new Progress<string>(WriteOutput));
-                WriteOutput($"{result}\nConsulta inicial: {(ok ? "OK" : "falhou")}; limite: {before:N0} MB.");
-            }
-            catch (Exception ex) { WriteOutput($"Defrag falhou: {ex}"); }
+            catch (Exception ex) { WriteOutput("Preparação Hop falhou: " + ex); }
             finally { SetBusy("Pronto"); }
         }
 
         private async void MoveMft_Click(object sender, RoutedEventArgs e)
         {
-            var drive = GetDrive(); if (drive == null) return;
-            var confirm = MessageBox.Show("FSCTL_MOVE_FILE move clusters do $Mft::$BITMAP com o Windows ativo. Uma falha pode deixar o volume inacessível. Faça snapshot da VM antes de continuar.",
-                "Risco de metadados NTFS", MessageBoxButton.YesNo, MessageBoxImage.Error);
-            if (confirm != MessageBoxResult.Yes) return;
-            SetBusy("Movendo clusters do $Mft::$BITMAP...");
+            var drive = GetNtfsDrive();
+            if (drive == null) return;
+            var part = SelectedPartition!;
+            var disk = SelectedDisk!;
+            string target = $"{drive}: (Disco {disk.Index}, partição {part.Index})";
+            var first = MessageBox.Show(
+                $"EXPERIMENTO DE ALTO RISCO\n\nAlvo: {target}\n\nO KitLugia tentará mover clusters de $MFT::$BITMAP com o Windows em execução. Uma falha, travamento ou desligamento pode corromper NTFS, tornar a unidade inacessível e causar perda de dados. O resultado não é garantido e não há rollback seguro.\n\nSó continue em VM descartável com snapshot e backup integral. Não execute no disco de produção.",
+                "⚠️ Movimento experimental de metadados NTFS", MessageBoxButton.YesNo, MessageBoxImage.Error, MessageBoxResult.No);
+            if (first != MessageBoxResult.Yes) return;
+            var second = MessageBox.Show(
+                $"ÚLTIMA CONFIRMAÇÃO\n\nVocê confirmou que {target} é uma VM descartável, que existe snapshot restaurável e que aceita perder o conteúdo desse volume se o NTFS falhar?\n\nO método não apaga VSS intencionalmente; uma corrupção do volume pode, ainda assim, tornar arquivos e pontos de restauração inacessíveis.",
+                "Risco de perda de dados", MessageBoxButton.YesNo, MessageBoxImage.Stop, MessageBoxResult.No);
+            if (second != MessageBoxResult.Yes) return;
+            SetBusy($"Movendo $MFT::$BITMAP em {drive}: — não interrompa...");
             try
             {
-                long moved = await Task.Run(() => NtfsMover.MoveDown(drive.Value.ToString(), "$Mft::$BITMAP", 0.5, 900));
-                WriteOutput($"Clusters movidos: {moved:N0}\n{NtfsMover.LastFailure}");
-            }
-            catch (Exception ex) { WriteOutput($"NtfsMover falhou: {ex}"); }
-            finally { SetBusy("Pronto"); }
-        }
-
-        private async void Offline_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null || !TryGetShrinkMb(out long mb)) return;
-            var p = SelectedPartition!;
-            var confirm = MessageBox.Show("O ntfsresize offline executará no pré-boot. Snapshot da VM é recomendado. Preparar agora?",
-                "Confirmar método offline", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (confirm != MessageBoxResult.Yes) return;
-            SetBusy("Preparando pré-boot ntfsresize...");
-            try
-            {
-                var result = await EmergencyPreBootManager.DeployAsync(checked((int)p.DiskIndex), checked((int)p.Index),
-                    checked((long)p.Size), drive.Value + ":", mb, "KL_INSTALL",
-                    (pct, text) => Dispatcher.Invoke(() => WriteOutput($"{pct:F0}% {text}")));
-                WriteOutput(result.Message);
-            }
-            catch (Exception ex) { WriteOutput($"Preparação offline falhou: {ex}"); }
-            finally { SetBusy("Pronto"); }
-        }
-
-        private async void HibernateOff_Click(object sender, RoutedEventArgs e) => await RunToolAsync("powercfg.exe", "/h off", "Desligar hibernação");
-        private async void HibernateOn_Click(object sender, RoutedEventArgs e) => await RunToolAsync("powercfg.exe", "/h on", "Ligar hibernação");
-
-        private async void DeleteVss_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null) return;
-            var confirm = MessageBox.Show($"Apagar TODOS os pontos de restauração/snapshots VSS do volume {drive}:? Esta ação não pode ser desfeita.",
-                "Remoção irreversível de VSS", MessageBoxButton.YesNo, MessageBoxImage.Error);
-            if (confirm == MessageBoxResult.Yes)
-                await RunToolAsync("vssadmin.exe", $"delete shadows /for={drive}: /all /quiet", "Remover sombras VSS");
-        }
-
-        private async void DeleteJournal_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null) return;
-            var confirm = MessageBox.Show($"Remover o journal USN de {drive}:? O Windows poderá recriá-lo; indexadores e ferramentas de backup podem precisar reconstruir o índice.",
-                "Remover journal USN", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (confirm == MessageBoxResult.Yes)
-                await RunToolAsync("fsutil.exe", $"usn deletejournal /d {drive}:", "Remover journal USN");
-        }
-
-        private async void CreateJournal_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null) return;
-            await RunToolAsync("fsutil.exe", $"usn createjournal m=0x2000000 a=0x800000 {drive}:", "Criar journal USN");
-        }
-
-        private async void PreparePagefile_Click(object sender, RoutedEventArgs e)
-        {
-            var drive = GetDrive(); if (drive == null || !TryGetShrinkMb(out long mb)) return;
-            var confirm = MessageBox.Show("O fluxo profundo salva o estado de recuperação, ajusta pagefile/obstáculos e pede reinicialização para continuar. Use snapshot da VM. Preparar?",
-                "Preparar pagefile para reboot", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-            if (confirm != MessageBoxResult.Yes) return;
-            SetBusy("Preparando estado de pagefile/reboot...");
-            try
-            {
-                var (ok, message) = await OnlineShrinkManager.PrepareDeepShrinkAsync(drive.Value, mb);
-                WriteOutput(ok ? message : $"Preparação falhou: {message}");
-            }
-            catch (Exception ex) { WriteOutput($"Preparação falhou: {ex}"); }
-            finally { SetBusy("Pronto"); }
-        }
-
-        private async Task RunToolAsync(string executable, string arguments, string label)
-        {
-            SetBusy(label + "...");
-            try
-            {
-                var psi = new ProcessStartInfo(executable, arguments)
+                var result = await Task.Run(() =>
                 {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using var process = Process.Start(psi);
-                if (process == null) throw new InvalidOperationException("Não foi possível iniciar " + executable);
-                Task<string> stdout = process.StandardOutput.ReadToEndAsync();
-                Task<string> stderr = process.StandardError.ReadToEndAsync();
-                await process.WaitForExitAsync();
-                string output = (await stdout) + Environment.NewLine + (await stderr);
-                WriteOutput($"{label}: exit code {process.ExitCode}\n{output.Trim()}");
+                    long moved = NtfsMover.MoveDown(drive.Value.ToString(), "$Mft::$BITMAP", 0.5, 900);
+                    return (Moved: moved, Failure: NtfsMover.LastFailure);
+                });
+                WriteOutput($"EXPERIMENTO CONCLUÍDO — {target}\nClusters movidos: {result.Moved:N0}\nDetalhes/recusas: {(string.IsNullOrWhiteSpace(result.Failure) ? "nenhuma informada" : result.Failure)}\n\nO resultado não garante que o limite de redução aumentou. Faça nova análise e verifique o volume.");
             }
-            catch (Exception ex) { WriteOutput($"{label} falhou: {ex.Message}"); }
+            catch (Exception ex) { WriteOutput("EXPERIMENTO FALHOU: " + ex); }
             finally { SetBusy("Pronto"); }
         }
 

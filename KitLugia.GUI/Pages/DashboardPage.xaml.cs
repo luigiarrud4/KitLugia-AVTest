@@ -9,6 +9,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using KitLugia.Core;
 using KitLugia.GUI.Extensions;
 using KitLugia.GUI.Helpers;
@@ -35,6 +38,19 @@ namespace KitLugia.GUI.Pages
         private static SystemSpecsCache? _sessionSpecs;
         private static readonly object _specsLock = new();
         private bool _pageCleanedUp;
+        private readonly List<Button> _dashboardPreviewButtons = new();
+        private readonly Dictionary<string, BitmapSource> _dashboardPreviewCache = new(StringComparer.Ordinal);
+        private readonly Queue<string> _dashboardPreviewCacheOrder = new();
+        private const int DashboardPreviewCacheLimit = 2;
+        private const int DashboardPreviewDwellMs = 1500;
+        private const int DashboardPreviewMovementTolerance = 3;
+        private DispatcherTimer? _dashboardPreviewOpenTimer;
+        private DispatcherTimer? _dashboardPreviewCloseTimer;
+        private DateTime _dashboardPreviewLastMovementUtc;
+        private System.Windows.Point _dashboardPreviewLastPointerPosition;
+        private Border? _dashboardPreviewBorder;
+        private Button? _dashboardPreviewTarget;
+        private System.Windows.Controls.Panel? _dashboardPreviewParent;
 
         public DashboardPage()
         {
@@ -46,6 +62,7 @@ namespace KitLugia.GUI.Pages
         private void DashboardPage_Loaded(object sender, RoutedEventArgs e)
         {
             if (_pageCleanedUp) return;
+            AttachDashboardPreviews();
             _ = LoadSystemInfo();
             _ = LoadCreatorTweaksAsync();
         }
@@ -57,6 +74,7 @@ namespace KitLugia.GUI.Pages
             _pageCleanedUp = true;
             _latencyScanCts?.Cancel();
             _latencyScanCts = null;
+            DetachDashboardPreviews();
 
             this.Loaded -= DashboardPage_Loaded;
             this.Unloaded -= DashboardPage_Unloaded;
@@ -73,6 +91,235 @@ namespace KitLugia.GUI.Pages
         private void DashboardPage_Unloaded(object sender, RoutedEventArgs e)
         {
             Cleanup();
+        }
+
+        private void AttachDashboardPreviews()
+        {
+            if (_dashboardPreviewButtons.Count > 0) return;
+
+            foreach (var button in FindVisualChildren<Button>(this))
+            {
+                if (!ReferenceEquals(button.Style, TryFindResource("SettingsCardStyle")))
+                    continue;
+
+                // A descrição continua no card (TemplateBinding ToolTip), mas o
+                // tooltip nativo não deve competir com a prévia em imagem.
+                button.MouseEnter += DashboardCard_MouseEnter;
+                button.MouseLeave += DashboardCard_MouseLeave;
+                button.MouseMove += DashboardCard_MouseMove;
+                _dashboardPreviewButtons.Add(button);
+            }
+
+            if (_dashboardPreviewButtons.Count == 0) return;
+
+            _dashboardPreviewOpenTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            _dashboardPreviewOpenTimer.Tick += DashboardPreviewOpenTimer_Tick;
+            _dashboardPreviewCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
+            _dashboardPreviewCloseTimer.Tick += DashboardPreviewCloseTimer_Tick;
+        }
+
+        private void DetachDashboardPreviews()
+        {
+            _dashboardPreviewOpenTimer?.Stop();
+            _dashboardPreviewCloseTimer?.Stop();
+            if (_dashboardPreviewOpenTimer != null)
+                _dashboardPreviewOpenTimer.Tick -= DashboardPreviewOpenTimer_Tick;
+            if (_dashboardPreviewCloseTimer != null)
+                _dashboardPreviewCloseTimer.Tick -= DashboardPreviewCloseTimer_Tick;
+            _dashboardPreviewOpenTimer = null;
+            _dashboardPreviewCloseTimer = null;
+
+            foreach (var button in _dashboardPreviewButtons)
+            {
+                button.MouseEnter -= DashboardCard_MouseEnter;
+                button.MouseLeave -= DashboardCard_MouseLeave;
+                button.MouseMove -= DashboardCard_MouseMove;
+            }
+            _dashboardPreviewButtons.Clear();
+
+            RemoveDashboardPreview();
+            _dashboardPreviewBorder = null;
+            _dashboardPreviewTarget = null;
+            _dashboardPreviewParent = null;
+            _dashboardPreviewCache.Clear();
+            _dashboardPreviewCacheOrder.Clear();
+        }
+
+        private void DashboardCard_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            if (_pageCleanedUp || sender is not Button button) return;
+            _dashboardPreviewCloseTimer?.Stop();
+            _dashboardPreviewOpenTimer?.Stop();
+            if (!ReferenceEquals(_dashboardPreviewTarget, button)) RemoveDashboardPreview();
+            _dashboardPreviewTarget = button;
+            _dashboardPreviewLastMovementUtc = DateTime.UtcNow;
+            _dashboardPreviewLastPointerPosition = e.GetPosition(button);
+            _dashboardPreviewOpenTimer?.Start();
+        }
+
+        private void DashboardCard_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            if (sender is not Button button || !ReferenceEquals(_dashboardPreviewTarget, button) ||
+                _dashboardPreviewBorder != null) return;
+
+            System.Windows.Point position = e.GetPosition(button);
+            double dx = position.X - _dashboardPreviewLastPointerPosition.X;
+            double dy = position.Y - _dashboardPreviewLastPointerPosition.Y;
+            if (dx * dx + dy * dy < DashboardPreviewMovementTolerance * DashboardPreviewMovementTolerance)
+                return;
+
+            _dashboardPreviewLastPointerPosition = position;
+            _dashboardPreviewLastMovementUtc = DateTime.UtcNow;
+        }
+
+        private void DashboardCard_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            if (ReferenceEquals(_dashboardPreviewTarget, sender))
+            {
+                _dashboardPreviewOpenTimer?.Stop();
+                _dashboardPreviewCloseTimer?.Stop();
+                _dashboardPreviewCloseTimer?.Start();
+            }
+        }
+
+        private void DashboardPreviewOpenTimer_Tick(object? sender, EventArgs e)
+        {
+            if (_pageCleanedUp || _dashboardPreviewTarget is not Button button || !button.IsMouseOver)
+            {
+                _dashboardPreviewOpenTimer?.Stop();
+                return;
+            }
+            if (_dashboardPreviewBorder != null && ReferenceEquals(_dashboardPreviewTarget, button))
+            {
+                _dashboardPreviewOpenTimer?.Stop();
+                return;
+            }
+
+            double elapsedMs = (DateTime.UtcNow - _dashboardPreviewLastMovementUtc).TotalMilliseconds;
+            if (elapsedMs < DashboardPreviewDwellMs) return;
+
+            _dashboardPreviewOpenTimer?.Stop();
+
+            string title = button.Content?.ToString() ?? "Página";
+            if (!_dashboardPreviewCache.TryGetValue(title, out var bitmap))
+            {
+                var rendered = DashboardPagePreviewRenderer.Render(title);
+                if (rendered == null)
+                {
+                    Logger.Log($"[DASHBOARD PREVIEW] Prévia real indisponível para '{title}'.");
+                    return;
+                }
+                bitmap = rendered;
+                _dashboardPreviewCache[title] = bitmap;
+                _dashboardPreviewCacheOrder.Enqueue(title);
+                while (_dashboardPreviewCacheOrder.Count > DashboardPreviewCacheLimit)
+                {
+                    string expiredTitle = _dashboardPreviewCacheOrder.Dequeue();
+                    _dashboardPreviewCache.Remove(expiredTitle);
+                }
+            }
+            if (button.Parent is not System.Windows.Controls.Panel parent) return;
+            int index = parent.Children.IndexOf(button);
+            if (index < 0) return;
+
+            _dashboardPreviewBorder = new Border
+            {
+                Height = 0,
+                Margin = new Thickness(0, -3, 0, 8),
+                Padding = new Thickness(1),
+                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(17, 17, 17)),
+                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(92, 76, 24)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0, 0, 8, 8),
+                ClipToBounds = true,
+                Child = new ScrollViewer
+                {
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    CanContentScroll = false,
+                    PanningMode = PanningMode.VerticalOnly,
+                    Focusable = true,
+                    Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(17, 17, 17)),
+                    Content = new System.Windows.Controls.Image
+                    {
+                        Source = bitmap,
+                        Height = bitmap.PixelHeight,
+                        Stretch = Stretch.Fill,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        SnapsToDevicePixels = true
+                    }
+                }
+            };
+            _dashboardPreviewParent = parent;
+            parent.Children.Insert(index + 1, _dashboardPreviewBorder);
+            _dashboardPreviewBorder.MouseEnter += DashboardPreview_MouseEnter;
+            _dashboardPreviewBorder.MouseLeave += DashboardPreview_MouseLeave;
+            if (_dashboardPreviewBorder.Child is ScrollViewer previewScrollViewer)
+                previewScrollViewer.PreviewMouseWheel += DashboardPreview_PreviewMouseWheel;
+            _dashboardPreviewBorder.BeginAnimation(HeightProperty,
+                new System.Windows.Media.Animation.DoubleAnimation(0, 205, TimeSpan.FromMilliseconds(190))
+                { EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut } });
+        }
+
+        private void DashboardPreview_PreviewMouseWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+        {
+            // A rolagem sobre a prévia pertence sempre a ela, inclusive nos limites.
+            // Isso impede que a roda do mouse mova o Dashboard por baixo da captura.
+            if (sender is ScrollViewer scrollViewer)
+            {
+                double lines = SystemParameters.WheelScrollLines > 0 ? SystemParameters.WheelScrollLines : 3;
+                scrollViewer.ScrollToVerticalOffset(scrollViewer.VerticalOffset - e.Delta / 120.0 * lines * 16.0);
+            }
+            e.Handled = true;
+        }
+
+        private void DashboardPreview_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            _dashboardPreviewCloseTimer?.Stop();
+        }
+
+        private void DashboardPreview_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            _dashboardPreviewCloseTimer?.Stop();
+            _dashboardPreviewCloseTimer?.Start();
+        }
+
+        private void DashboardPreviewCloseTimer_Tick(object? sender, EventArgs e)
+        {
+            _dashboardPreviewCloseTimer?.Stop();
+            if (_dashboardPreviewTarget?.IsMouseOver == true || _dashboardPreviewBorder?.IsMouseOver == true)
+                return;
+            RemoveDashboardPreview();
+            _dashboardPreviewTarget = null;
+        }
+
+        private void RemoveDashboardPreview()
+        {
+            if (_dashboardPreviewBorder == null) return;
+            _dashboardPreviewBorder.MouseEnter -= DashboardPreview_MouseEnter;
+            _dashboardPreviewBorder.MouseLeave -= DashboardPreview_MouseLeave;
+            if (_dashboardPreviewBorder.Child is ScrollViewer previewScrollViewer)
+                previewScrollViewer.PreviewMouseWheel -= DashboardPreview_PreviewMouseWheel;
+            _dashboardPreviewBorder.BeginAnimation(HeightProperty, null);
+            if (_dashboardPreviewParent != null && _dashboardPreviewParent.Children.Contains(_dashboardPreviewBorder))
+                _dashboardPreviewParent.Children.Remove(_dashboardPreviewBorder);
+            _dashboardPreviewBorder.Child = null;
+            _dashboardPreviewBorder = null;
+            _dashboardPreviewParent = null;
+        }
+
+        private static IEnumerable<T> FindVisualChildren<T>(DependencyObject root) where T : DependencyObject
+        {
+            if (root == null) yield break;
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is T typed) yield return typed;
+                foreach (var descendant in FindVisualChildren<T>(child))
+                    yield return descendant;
+            }
         }
 
         private void BtnPcInfo_Click(object sender, RoutedEventArgs e)
@@ -743,227 +990,29 @@ namespace KitLugia.GUI.Pages
 
         private void BtnRevertLatency_Click(object sender, RoutedEventArgs e)
         {
-            var result = SystemTweaks.RevertGamingLatencyProfile();
-            MessageBox.Show(result.Message, result.Success ? "Sucesso" : "Erro", 
-                MessageBoxButton.OK, result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
+            RevertMeasuredLatencyAdjustment();
         }
 
         private void BtnRevertLatencyMenu_Click(object sender, RoutedEventArgs e)
         {
-            var result = SystemTweaks.RevertGamingLatencyProfile();
-            if (result.Success)
-            {
-                MessageBox.Show(result.Message, "Sucesso", MessageBoxButton.OK, MessageBoxImage.Information);
-                RefreshLatencyStatus();
-            }
-            else
-            {
-                MessageBox.Show(result.Message, "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
+            RevertMeasuredLatencyAdjustment();
         }
 
-        private void BtnApplyAllLatency_Click(object sender, RoutedEventArgs e)
+        private void RevertMeasuredLatencyAdjustment()
         {
-            int win32Value = 0x26;
-            switch (CmbWin32Priority.SelectedIndex)
-            {
-                case 0: win32Value = 0x18; break;
-                case 1: win32Value = 0x26; break;
-                case 2: win32Value = 0x2A; break;
-            }
-
-            var result = SystemTweaks.ApplyFullGamingLatencyProfile(win32Value);
-            
-            if (result.Success)
-            {
-                string tweaksAplicados = string.Join("\n• ", result.Applied);
-                MessageBox.Show($"{result.Message}\n\nTweaks aplicados:\n• {tweaksAplicados}", 
-                    "Gaming Latency Profile", MessageBoxButton.OK, MessageBoxImage.Information);
-                RefreshLatencyStatus();
-            }
-            else
-            {
-                MessageBox.Show(result.Message, "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-        }
-
-        // --- TOGGLE METHODS COM CORES VISUAIS ---
-
-        private void BtnToggleCoreParking_Click(object sender, RoutedEventArgs e)
-        {
-            var status = SystemTweaks.CheckGamingLatencyStatus();
-            bool isCurrentlyOn = status["CoreParking"];
-            
-            if (!isCurrentlyOn)
-            {
-                var result = SystemTweaks.DisableCoreParking();
-                if (result.Success) UpdateToggleVisual(BtnToggleCoreParking, IndicatorCoreParking, BorderCoreParking, true);
-                MessageBox.Show(result.Message, "Core Parking", MessageBoxButton.OK, 
-                    result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
-            }
-            else
-            {
-                // Revert individual - restaura valor padrão (64)
-                try
-                {
-                    Microsoft.Win32.Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\0cc5b647-c1df-4637-891a-dec35c318583", "ValueMax", 64, Microsoft.Win32.RegistryValueKind.DWord);
-                    UpdateToggleVisual(BtnToggleCoreParking, IndicatorCoreParking, BorderCoreParking, false);
-                    MessageBox.Show("Core Parking restaurado para padrão.", "Core Parking", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Erro ao restaurar: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
+            bool restored = GamingLatencyPowerProfile.TryRestore(out string message);
+            MessageBox.Show(message, restored ? "Ajuste revertido" : "Erro",
+                MessageBoxButton.OK, restored ? MessageBoxImage.Information : MessageBoxImage.Warning);
             RefreshLatencyStatus();
         }
 
-        private void BtnToggleTimerCoalescing_Click(object sender, RoutedEventArgs e)
+        private void BtnApplyCoreParking_Click(object sender, RoutedEventArgs e)
         {
-            var status = SystemTweaks.CheckGamingLatencyStatus();
-            bool isCurrentlyOn = status["TimerCoalescing"];
-            
-            if (!isCurrentlyOn)
-            {
-                var result = SystemTweaks.DisableTimerCoalescing();
-                if (result.Success) UpdateToggleVisual(BtnToggleTimerCoalescing, IndicatorTimerCoalescing, BorderTimerCoalescing, true);
-                MessageBox.Show(result.Message, "Timer Coalescing", MessageBoxButton.OK, 
-                    result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
-            }
-            else
-            {
-                // Revert individual - deleta a chave para voltar ao padrão
-                try
-                {
-                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", true);
-                    if (key != null)
-                    {
-                        key.DeleteValue("CoalescingTimerInterval", false);
-                    }
-                    UpdateToggleVisual(BtnToggleTimerCoalescing, IndicatorTimerCoalescing, BorderTimerCoalescing, false);
-                    MessageBox.Show("Timer Coalescing restaurado para padrão.", "Timer Coalescing", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Erro ao restaurar: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
+            bool applied = GamingLatencyPowerProfile.TryApplyAcLowLatency(out bool changed, out string message);
+            MessageBox.Show(message, applied ? (changed ? "Ajuste aplicado" : "Sem alteração") : "Ajuste não aplicado",
+                MessageBoxButton.OK, applied ? MessageBoxImage.Information : MessageBoxImage.Warning);
             RefreshLatencyStatus();
         }
-
-        private void BtnToggleInputQueue_Click(object sender, RoutedEventArgs e)
-        {
-            var status = SystemTweaks.CheckGamingLatencyStatus();
-            bool isCurrentlyOn = status["InputQueue"];
-            
-            if (!isCurrentlyOn)
-            {
-                var result = SystemTweaks.OptimizeInputQueue();
-                if (result.Success) UpdateToggleVisual(BtnToggleInputQueue, IndicatorInputQueue, BorderInputQueue, true);
-                MessageBox.Show(result.Message, "Input Queue", MessageBoxButton.OK, 
-                    result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
-            }
-            else
-            {
-                // Revert individual - restaura para 100 (padrão)
-                try
-                {
-                    Microsoft.Win32.Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 100, Microsoft.Win32.RegistryValueKind.DWord);
-                    Microsoft.Win32.Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 100, Microsoft.Win32.RegistryValueKind.DWord);
-                    UpdateToggleVisual(BtnToggleInputQueue, IndicatorInputQueue, BorderInputQueue, false);
-                    MessageBox.Show("Input Queue restaurado para padrão (100).", "Input Queue", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Erro ao restaurar: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
-            RefreshLatencyStatus();
-        }
-
-        private void BtnToggleGlobalTimer_Click(object sender, RoutedEventArgs e)
-        {
-            var status = SystemTweaks.CheckGamingLatencyStatus();
-            bool isCurrentlyOn = status["GlobalTimerResolution"];
-            
-            if (!isCurrentlyOn)
-            {
-                var result = SystemTweaks.EnableGlobalTimerResolution();
-                if (result.Success) UpdateToggleVisual(BtnToggleGlobalTimer, IndicatorGlobalTimer, BorderGlobalTimer, true);
-                MessageBox.Show(result.Message, "Global Timer Resolution", MessageBoxButton.OK, 
-                    result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
-            }
-            else
-            {
-                // Revert individual
-                try
-                {
-                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power", true);
-                    key?.DeleteValue("GlobalTimerResolutionRequests", false);
-                    UpdateToggleVisual(BtnToggleGlobalTimer, IndicatorGlobalTimer, BorderGlobalTimer, false);
-                    MessageBox.Show("Global Timer Resolution restaurado para padrão.", "Global Timer", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Erro ao restaurar: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
-            RefreshLatencyStatus();
-        }
-
-        private void BtnToggleSysResp_Click(object sender, RoutedEventArgs e)
-        {
-            var status = SystemTweaks.CheckGamingLatencyStatus();
-            bool isCurrentlyOn = status["SystemResponsiveness"];
-            
-            if (!isCurrentlyOn)
-            {
-                var result = SystemTweaks.SetSystemResponsivenessGaming();
-                if (result.Success) UpdateToggleVisual(BtnToggleSysResp, IndicatorSysResp, BorderSysResp, true);
-                MessageBox.Show(result.Message, "System Responsiveness", MessageBoxButton.OK, 
-                    result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
-            }
-            else
-            {
-                // Revert individual - restaura para 20 (padrão)
-                try
-                {
-                    Microsoft.Win32.Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20, Microsoft.Win32.RegistryValueKind.DWord);
-                    UpdateToggleVisual(BtnToggleSysResp, IndicatorSysResp, BorderSysResp, false);
-                    MessageBox.Show("System Responsiveness restaurado para padrão (20).", "System Responsiveness", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Erro ao restaurar: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
-            RefreshLatencyStatus();
-        }
-
-        private void UpdateToggleVisual(Button btn, System.Windows.Shapes.Ellipse indicator, Border container, bool isOn)
-        {
-            if (isOn)
-            {
-                btn.Content = "ON";
-                btn.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(76, 175, 80)); // #4CAF50
-                btn.Foreground = System.Windows.Media.Brushes.White;
-                btn.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(76, 175, 80));
-                indicator.Fill = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(76, 175, 80)); // Verde
-                container.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(76, 175, 80));
-                container.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(37, 55, 37)); // Verde escuro
-            }
-            else
-            {
-                btn.Content = "OFF";
-                btn.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(51, 51, 51)); // #333
-                btn.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(153, 153, 153)); // #999
-                btn.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(85, 85, 85)); // #555
-                indicator.Fill = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(102, 102, 102)); // #666
-                container.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(51, 51, 51)); // #333
-                container.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(37, 37, 37)); // #252525
-            }
-        }
-
         #region Latency Analyzer Event Handlers
 
         private CancellationTokenSource? _latencyScanCts;
@@ -978,7 +1027,7 @@ namespace KitLugia.GUI.Pages
                 // Mostra loading overlay
                 LoadingOverlayBenchmark.Visibility = Visibility.Visible;
                 ProgressBarBenchmark.Value = 0;
-                TxtBenchmarkStatus.Text = "Iniciando benchmark...";
+                TxtBenchmarkStatus.Text = "Iniciando medição real e teste A/B...";
                 TxtBenchmarkLog.Text = "";
                 BtnCancelBenchmark.IsEnabled = true;
 
@@ -991,11 +1040,10 @@ namespace KitLugia.GUI.Pages
                     ScrollViewerBenchmarkLog.ScrollToBottom();
                     
                     // Atualiza progresso baseado na mensagem
-                    if (msg.Contains("PADRÃO")) ProgressBarBenchmark.Value = 25;
-                    else if (msg.Contains("CONSERVADOR")) ProgressBarBenchmark.Value = 50;
-                    else if (msg.Contains("EQUILIBRADO")) ProgressBarBenchmark.Value = 75;
-                    else if (msg.Contains("AGRESSIVO")) ProgressBarBenchmark.Value = 90;
-                    else if (msg.Contains("Aplicando")) ProgressBarBenchmark.Value = 100;
+                    if (msg.Contains("estado atual", StringComparison.OrdinalIgnoreCase)) ProgressBarBenchmark.Value = 25;
+                    else if (msg.Contains("Teste A/B", StringComparison.OrdinalIgnoreCase)) ProgressBarBenchmark.Value = 65;
+                    else if (msg.Contains("validado", StringComparison.OrdinalIgnoreCase) ||
+                             msg.Contains("Análise concluída", StringComparison.OrdinalIgnoreCase)) ProgressBarBenchmark.Value = 100;
                 });
 
                 // Executa benchmark inteligente completo
@@ -1015,30 +1063,35 @@ namespace KitLugia.GUI.Pages
                     TxtLatencyExtra.Text = BuildLatencyExtra(bestM);
 
                     // Mostra relatório completo
-                    TxtLatencyRecommendation.Text = $"🏆 Melhor: {benchmark.Best.Profile.Name}\n" +
-                        $"Despertar: {FormatMs(bestM.AvgLatencyUs)} | Score: {benchmark.Best.Score:F0} | " +
-                        $"Estável: {(benchmark.Best.IsStable ? "Sim" : "Não")}\n\n" +
+                    TxtLatencyRecommendation.Text = $"Resultado: {benchmark.Best.Profile.Name}\n" +
+                        $"Despertar do scheduler: {FormatMs(bestM.AvgLatencyUs)} | " +
+                        $"Amostras estáveis: {(benchmark.Best.IsStable ? "Sim" : "Não")}\n\n" +
                         benchmark.Report;
                     
                     PanelLatencyResults.Visibility = Visibility.Visible;
-                    BtnApplyRecommended.Visibility = Visibility.Visible;
+                    bool hasReversibleAdjustment =
+                        benchmark.Best.Profile.Name.StartsWith("CORE PARKING", StringComparison.OrdinalIgnoreCase) ||
+                        GamingLatencyPowerProfile.HasPendingAdjustment;
+                    BtnApplyRecommended.Visibility = hasReversibleAdjustment ? Visibility.Visible : Visibility.Collapsed;
+                    BtnApplyRecommended.Content = "REVERTER AJUSTE TESTADO";
                     
                     // Atualiza toggles para refletir o perfil aplicado
                     RefreshLatencyStatus();
                     
-                    Logger.Log($"Benchmark completo. Melhor perfil: {benchmark.Best.Profile.Name}");
+                    Logger.Log($"Análise de latência concluída. Resultado: {benchmark.Best.Profile.Name}");
                     
                     // Mostra mensagem de sucesso
-                    MessageBox.Show($"Benchmark concluído!\n\nMelhor perfil: {benchmark.Best.Profile.Name}\n" +
-                        $"Despertar: {FormatMs(bestM.AvgLatencyUs)}\n" +
-                        $"As configurações ótimas já foram aplicadas automaticamente.", 
-                        "Benchmark Concluído", MessageBoxButton.OK, MessageBoxImage.Information);
+                    MessageBox.Show($"Análise concluída.\n\nResultado: {benchmark.Best.Profile.Name}\n" +
+                        $"Despertar do scheduler: {FormatMs(bestM.AvgLatencyUs)}\n\n" +
+                        "O Kit só manteve o ajuste de Core Parking se a comparação A/B mostrou melhora consistente. " +
+                        "Caso contrário, o valor original foi restaurado.",
+                        "Análise de Latência", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 else
                 {
-                    TxtLatencyRecommendation.Text = $"Erro no benchmark: {benchmark.Report}";
+                    TxtLatencyRecommendation.Text = $"Falha na análise: {benchmark.Report}";
                     PanelLatencyResults.Visibility = Visibility.Visible;
-                    MessageBox.Show($"Erro no benchmark: {benchmark.Report}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show($"Erro na análise: {benchmark.Report}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
             }
             catch (OperationCanceledException)
@@ -1046,17 +1099,17 @@ namespace KitLugia.GUI.Pages
                 if (!_pageCleanedUp)
                 {
                     LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
-                    TxtLatencyRecommendation.Text = "Benchmark cancelado pelo usuário.";
+                    TxtLatencyRecommendation.Text = "Análise cancelada pelo usuário.";
                     PanelLatencyResults.Visibility = Visibility.Visible;
                 }
-                Logger.Log("Benchmark cancelado pelo usuário");
+                Logger.Log("Análise de latência cancelada pelo usuário");
             }
             catch (Exception ex)
             {
                 if (!_pageCleanedUp)
                 {
                     LoadingOverlayBenchmark.Visibility = Visibility.Collapsed;
-                    MessageBox.Show($"Erro no benchmark: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show($"Erro na análise de latência: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
             }
             finally
@@ -1066,7 +1119,7 @@ namespace KitLugia.GUI.Pages
                 if (!_pageCleanedUp)
                 {
                     BtnScanLatency.IsEnabled = true;
-                    BtnScanLatency.Content = "ANALISAR";
+                    BtnScanLatency.Content = "MEDIR + AJUSTAR";
                 }
             }
         }
@@ -1085,25 +1138,13 @@ namespace KitLugia.GUI.Pages
             try
             {
                 BtnApplyRecommended.IsEnabled = false;
-                BtnApplyRecommended.Content = "APLICANDO...";
-
-                var result = await LatencyAnalyzer.AutoOptimizeAsync();
-                
-                if (result.Success)
-                {
-                    MessageBox.Show(result.Message, "Otimização Concluída", MessageBoxButton.OK, MessageBoxImage.Information);
-                    RefreshLatencyStatus();
-                    
-                    // Atualiza os valores na UI
-                    TxtLatencyAvg.Text = FormatMs(result.After.AvgLatencyUs);
-                    TxtLatencyP95.Text = FormatMs(result.After.P95LatencyUs);
-                    TxtLatencyMax.Text = FormatMs(result.After.MaxLatencyUs);
-                    TxtLatencyExtra.Text = BuildLatencyExtra(result.After);
-                }
-                else
-                {
-                    MessageBox.Show(result.Message, "Erro", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+                BtnApplyRecommended.Content = "REVERTENDO...";
+                var result = await Task.Run(() => GamingLatencyPowerProfile.TryRestore(out string message)
+                    ? (Success: true, Message: message)
+                    : (Success: false, Message: message));
+                MessageBox.Show(result.Message, result.Success ? "Ajuste revertido" : "Erro",
+                    MessageBoxButton.OK, result.Success ? MessageBoxImage.Information : MessageBoxImage.Error);
+                if (result.Success) BtnApplyRecommended.Visibility = Visibility.Collapsed;
             }
             catch (Exception ex)
             {
@@ -1112,7 +1153,7 @@ namespace KitLugia.GUI.Pages
             finally
             {
                 BtnApplyRecommended.IsEnabled = true;
-                BtnApplyRecommended.Content = "APLICAR RECOMENDAÇÕES";
+                BtnApplyRecommended.Content = "REVERTER AJUSTE TESTADO";
             }
         }
 
@@ -1239,7 +1280,9 @@ namespace KitLugia.GUI.Pages
                     DiskTimeout: SystemTweaks.IsHardDiskDisplayTimeoutDisabled(),
                     NoReboot: SystemTweaks.IsNoAutoRebootEnabled(),
                     Fsutil: SystemTweaks.IsMemoryUsageEnabled(),
-                    GameMode: SystemTweaks.IsGamingOptimized()));
+                    GameMode: SystemTweaks.IsGamingOptimized(),
+                    Latency: GamingLatencyPowerProfile.TryReadCurrentState(out var powerState, out _) &&
+                             powerState != null && powerState.AcMinCores >= 100));
 
                 if (_pageCleanedUp) return;
                 ChkCrBgApps.IsChecked = state.BgApps;
@@ -1254,6 +1297,7 @@ namespace KitLugia.GUI.Pages
                 ChkCrNoReboot.IsChecked = state.NoReboot;
                 ChkCrFsutil.IsChecked = state.Fsutil;
                 ChkCrGameMode.IsChecked = state.GameMode;
+                ChkCrExtremeLatency.IsChecked = state.Latency;
             }
             catch (Exception ex)
             {
@@ -1405,9 +1449,21 @@ namespace KitLugia.GUI.Pages
         private void ChkCrExtremeLatency_Click(object sender, RoutedEventArgs e)
         {
             if (ChkCrExtremeLatency.IsChecked == true)
-                BtnApplyAllLatency_Click(sender, e);
+            {
+                bool applied = GamingLatencyPowerProfile.TryApplyAcLowLatency(out bool changed, out string message);
+                MessageBox.Show(message, applied ? (changed ? "Core Parking aplicado" : "Sem alteração") : "Ajuste não aplicado",
+                    MessageBoxButton.OK, applied ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
             else
-                SystemTweaks.RevertGamingLatencyProfile();
+            {
+                bool restored = GamingLatencyPowerProfile.TryRestore(out string message);
+                MessageBox.Show(message, restored ? "Ajuste revertido" : "Reversão pendente",
+                    MessageBoxButton.OK, restored ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+
+            if (GamingLatencyPowerProfile.TryReadCurrentState(out var state, out _) && state != null)
+                ChkCrExtremeLatency.IsChecked = state.AcMinCores >= 100;
+            RefreshLatencyStatus();
         }
 
         private void ChkCrFsutil_Click(object sender, RoutedEventArgs e)
@@ -1439,25 +1495,22 @@ namespace KitLugia.GUI.Pages
         {
             try
             {
-                var status = SystemTweaks.CheckGamingLatencyStatus();
-
-                // Típico: 10-20 linhas de status de latência
-                var sb = new System.Text.StringBuilder(512);
-                
-                // Atualiza visuais dos toggles
-                UpdateToggleVisual(BtnToggleCoreParking, IndicatorCoreParking, BorderCoreParking, status["CoreParking"]);
-                UpdateToggleVisual(BtnToggleTimerCoalescing, IndicatorTimerCoalescing, BorderTimerCoalescing, status["TimerCoalescing"]);
-                UpdateToggleVisual(BtnToggleInputQueue, IndicatorInputQueue, BorderInputQueue, status["InputQueue"]);
-                UpdateToggleVisual(BtnToggleGlobalTimer, IndicatorGlobalTimer, BorderGlobalTimer, status["GlobalTimerResolution"]);
-                UpdateToggleVisual(BtnToggleSysResp, IndicatorSysResp, BorderSysResp, status["SystemResponsiveness"]);
-                
-                foreach (var item in status)
+                if (!GamingLatencyPowerProfile.TryReadCurrentState(out var state, out string message) || state == null)
                 {
-                    string statusText = item.Value ? "✓ Ativado" : "✗ Padrão";
-                    sb.AppendLine($"{item.Key}: {statusText}");
+                    TxtLatencyStatus.Text = message;
+                    return;
                 }
 
-                TxtLatencyStatus.Text = sb.ToString();
+                string power = state.IsOnAcPower ? "Ligado à tomada (AC)" : "Bateria ou alimentação desconhecida";
+                string pending = GamingLatencyPowerProfile.HasPendingAdjustment
+                    ? "Sim — existe backup reversível do Kit"
+                    : "Não";
+                TxtLatencyStatus.Text =
+                    $"Plano ativo: {state.Scheme:B}\n" +
+                    $"Core Parking mínimo (AC): {state.AcMinCores}%\n" +
+                    $"Alimentação atual: {power}\n" +
+                    $"Ajuste reversível pendente: {pending}\n\n" +
+                    "100% desabilita o algoritmo de Core Parking. O Kit não altera o perfil DC/bateria.";
             }
             catch (Exception ex)
             {

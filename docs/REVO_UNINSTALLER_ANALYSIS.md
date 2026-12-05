@@ -1,4 +1,4 @@
-﻿﻿﻿# Revo Uninstaller — Análise Binária (o que ele REALMENTE faz)
+# Revo Uninstaller — Análise Binária (o que ele REALMENTE faz)
 
 > **Data:** 05/10/2026 · **Ferramentas:** IDA Pro 9.0 (`idat.exe`, batch, sem PDB),
 > parser de PE próprio em Python 3.11.
@@ -26,21 +26,30 @@ Este documento está deliberadamente escrito em dois níveis. **Não confundir.*
 
 ## 1. Resumo executivo
 
-O Revo Uninstaller **não usa snapshot pré/pós-global de arquivos** — igual ao PC Manager
-e ao KitLugia. O scan de resíduos é **pós-desinstalação** e é dirigido por
-**linha de comando** (`/leftovers`), por três vias de alvo:
+O Revo Uninstaller **não tem snapshot pré/pós-global de arquivos demonstrado**.
+O fluxo de resíduos usa vários perfis de pesquisa e um consumidor `/leftovers`
+que carrega uma árvore `VSRegTree` serializada para a UI. Os perfis observados
+incluem:
 
-1. **Caminhos gravados ANTES da desinstalação** em marcadores próprios
-   (`ADCU` / `ADAU` = AppData Current User / All Users, por app).
-2. **O caminho de instalação** do app.
-3. **Scanner de Registry Classes** (`SOFTWARE\Classes\*`).
+1. termos do aplicativo e variantes do caminho de instalação (original, short,
+   long e formas com variáveis de ambiente);
+2. roots gerais de Registro: Uninstall, ARPCache, App Paths, Run, AppCompat,
+   TaskCache, Services, Eventlog, SharedDlls e estruturas MSI;
+3. scanner especializado `SOFTWARE\Classes\*` (`sub_14018DA70`);
+4. perfil especial AppModel/WindowsApps (`sub_1401A0A20`).
+
+Os marcadores `ADCU` / `ADAU` existem como strings no binário, mas não têm
+xrefs de código. A expansão como “AppData Current User / All Users” e a
+hipótese de caminhos gravados antes da desinstalação continuam sem confirmação.
+Ver `REVO_SCAN_PROFILES_AND_ROOTS_2026-12-02.md` para os roots e perfis.
 
 Três correções importantes a um leitor apressado:
 
-- ✅ **CONFIRMADO:** a "lixeira" é implementada com **`SHFileOperationW`** e
-  `fFlags = 1044` (0x414) quando `DelToBin=1` — ou seja
-  `FOF_ALLOWUNDO | FOF_NOERRORUI | FOF_NODIRFLAGS`. Sem `DelToBin`, usa `1108` (0x454),
-  que **acrescenta `FOF_RENAMEONCOLLISION`** e perde o `ALLOWUNDO`.
+- ✅ **CONFIRMADO (corrigido pela auditoria de paridade):** a "lixeira" é implementada
+  com **`SHFileOperationW`** e `fFlags = 1108` (0x454) quando `DelToBin=1`;
+  esse valor inclui `FOF_ALLOWUNDO`. Sem `DelToBin`, usa `1044` (0x414), sem
+  `FOF_ALLOWUNDO`, portanto a exclusão é permanente. Ver §4 e
+  `KITLUGIA_VS_REVO_PARITY.md` §1.
   Isto é a diferença real entre "apagar para a lixeira" e "apagar de vez".
 - ✅ **CONFIRMADO:** o Revo **sabe escrever em chaves de registo protegidas** —
   função que faz `SetEntriesInAclW` (Everyone `GENERIC_READ`, Admins `GENERIC_ALL`) +
@@ -166,7 +175,7 @@ for ( cada item da lista ) {
       FileOp.hwnd = 0;
       memset(&FileOp.wFunc + 1, 0, 44);
       FileOp.wFunc = 3;                                      // FO_DELETE
-      FileOp.fFlags = (DelToBin == 1) ? 1044 : 1108;         // <-- A DIFFERENÇA
+      FileOp.fFlags = (DelToBin == 1) ? 1108 : 1044;         // <-- A DIFFERENÇA
       FileOp.pFrom  = pFrom;                                 // NUL-terminated, duplo NUL
       if ( sub_140163020(&FileOp) ) {                        // SHFileOperationW
         if ( !sub_140013330(&FileOp) ) {                     // aborted?
@@ -180,16 +189,16 @@ for ( cada item da lista ) {
 SetEvent(qword_14093FDD0);
 ```
 
-### Decodificação das flags
+### Decodificação das flags (corrigida pela auditoria de paridade)
 
 | `fFlags` | Hex | Flags | Significado |
 |---|---|---|---|
-| **1044** | `0x414` | `FOF_ALLOWUNDO` + `FOF_NOERRORUI` + `FOF_NODIRFLAGS` | apaga **para a Lixeira** |
-| **1108** | `0x454` | `0x414` **+ `FOF_RENAMEONCOLLISION`** | apaga **permanente**; colisão → renomeia em vez de falhar |
+| **1044** | `0x414` | `FOF_SILENT` + `FOF_NOCONFIRMATION` + `FOF_NOERRORUI` | apaga **permanentemente** |
+| **1108** | `0x454` | flags de 1044 **+ `FOF_ALLOWUNDO` (0x40)** | apaga **para a Lixeira** |
 
-Curiosidade de engenharia: `FOF_RENAMEONCOLLISION` no modo permanente **não é um bug
-aparente** — sem lixeira não há para onde colidir, e o Windows faz o "rename to `.1`"
-para não perder ficheiros. É uma salvaguarda, não um acidente.
+Não atribuir `0x20` a `FOF_NODIRFLAGS`: esse bit é `FOF_WANTMAPPINGHANDLE`.
+Também não atribuir `0x08` (`FOF_RENAMEONCOLLISION`) a estes valores: a diferença
+entre 1044 e 1108 é exatamente `0x40`, `FOF_ALLOWUNDO`.
 
 O **mesmo padrão repete-se** em `sub_14003CDA0` (1187 B), que lê a chave
 `Junk Files\General\Delete to bin` (note: nome diferente, chave diferente) e faz o
@@ -284,26 +293,50 @@ comandos, em vez de uma cadeia de `strcmp`.
 
 ## 7. O que ainda NÃO está confirmado
 
-Tudo o que segue permanece 🟡 **INFERIDO** — a string existe, a lógica interna não foi
-lida. **Não usar como base de decisão.**
+Os itens abaixo continuam total ou parcialmente em aberto. Quando uma rotina já foi descompilada, a evidência confirmada está indicada na própria linha; hipóteses pendentes não devem ser usadas como base de decisão.
 
-| Mecanismo | Evidência | Falta descompilar |
+| Mecanismo | Evidência | Estado / falta |
 |---|---|---|
 | Marcadores `ADCU`/`ADAU` | 1 ocorrência UTF-16 de cada, **0 xrefs de código** | quem escreve e quem lê |
-| `RegExclude` (`Uninstaller\RegExclude`) | 0 xrefs (`CDlgAddTracedRegExclude` é só nome RTTI) | como a exclusão é aplicada |
-| `Junk Files\Exclude` / `\Include` | 7+ xrefs, todos em código de UI | a lógica de filtragem |
-| Scanner de `Registry Classes` | `sub_14018D6C0` (~9 KB, 51 strings CLSID/…) | **não descompilado** |
-| SQLite embutido | `sqlite3_trace_v2` ligado; `SCAN %S` | esquema de tabelas |
+| `RegExclude` (`Uninstaller\RegExclude`) | writer em `sub_1400948F0` command 8696: caminho como nome de valor, DWORD 4; árvore marca descendentes como estado 4 | reader não encontrado; RTTI `CDlgAddTracedRegExclude` sem xrefs de instanciação; possível writer legado/código morto |
+| `Junk Files\Exclude` / `\Include` | `sub_14004A510` / `sub_14004AA90` leem as listas; 30 padrões built-in, wildcard/path normalization | filtro de ficheiros Junk Files confirmado; não é filtro do Registry Classes |
+| Scanner de `Registry Classes` | `sub_14018DA70` + worker recursivo `sub_140182B20`; `RegEnumKeyExW`/`RegEnumValueW`, matching de nomes/dados | **descompilado em 2026-12-02**; critérios de pós-classificação ainda abertos (ver `REVO_REGISTRY_SCANNER_APPENDIX_2026-12-02.md`) |
+| SQLite embutido | engine SQLite estático e strings internas (`sqlite_master`, `memdb`, `SCAN %S`); property-grid trata nomes `sqlite_`/`SQLITE_` | nenhum caminho de DB persistente, schema Revo ou SQL de negócio foi identificado; confirmar se há uso fora da UI/property-grid |
 | Cleaner de browsers (`places.sqlite`, `cookies.sqlite`) | strings presentes | limpeza real |
-| Ponto de restauro do sistema | **nenhum** `SRSetRestorePointA/W`, `SystemRestore`, `root\default`, `vssadmin`, `wmic` em nenhum binário | ⚠️ ver nota |
-| `RevoProcessDetector.sys` (driver) | `sc stop revoprocessdetector` confirmado no helper (`sub_14001B710`) | o que o driver faz |
+| Ponto de restauro do sistema | `RevoUnin.exe` chama `RevoSrp.exe -SRP -t=1 -name=...`; helper usa `SRSetRestorePointW` e fallback WMI | implementação e integração confirmadas; frequência/cobertura de todos os fluxos pendente |
+| `RevoProcessDetector.sys` (driver) | binding WDF + dispositivo/IRP WDM-style, `PsSetCreateProcessNotifyRoutineEx`, fila de 300 eventos, IOCTL `0x9C40E000`; helper identifica `msiexec /x {GUID}` e padrões de uninstaller e pode gerar `CNotification_LeftoversDetected` | deteção de uninstallers de terceiros confirmada; INF declara `FltMgr`/altitude 370331 mas o driver não chama `FltRegisterFilter`/`FltStartFiltering` |
 | Arquivo de autoruns | strings em sessão anterior | a classificação |
 
-> ⚠️ **Ponto de restauro — atenção.** Não encontrei API de System Restore em **nenhum**
-> binário (nem ANSI, nem WIDE, nem WMI `root\default:SystemRestore`, nem `vssadmin`).
-> A opção "Create System Restore Pont" da UI (nota: erro de grafia da VS, "Pont")
-> pode ser: (a) implementada via COM `ISystemRestore` sem strings reconhecíveis, ou
-> (b) removida nesta build. **Não afirmar ao utilizador que o Revo cria ponto de restauro.**
+> ✅ **Correção 2026-12-02 — ponto de restauro.** A conclusão anterior estava
+> incompleta porque não tinha sido descompilado o executável separado
+> `RevoSrp.exe` (356.144 bytes). A função `sub_140007860` carrega
+> `SrClient.dll`, resolve `SRSetRestorePointW` / `SRRemoveRestorePointW`, envia
+> eventos 100/101 e verifica o `SequenceNumber` via WMI (`SELECT * FROM
+> SystemRestore`). Se não consegue confirmar o ponto, remove-o quando possível
+> e tenta a alternativa WMI `SystemRestore.CreateRestorePoint`
+> (`RestorePointType=dword_14004F000`, `EventType=100`, `sub_140007C20`; o
+> `3` no decompilado é `VARIANT.vt=VT_I4`). O tipo efetivo nos dois caminhos é
+> `APPLICATION_UNINSTALL` (1), passado pelo main como `-t=1`. A integração também
+> foi confirmada: `sub_140167A10` constrói
+> `RevoSrp.exe -SRP -t=1 -name="Revo Uninstaller's restore point - <app>"`;
+> `sub_140167770` lança o processo sem janela, espera pelo fim e exige exit code
+> `1`. Quatro handlers do fluxo de desinstalação (`sub_14008A230`,
+> `sub_14008ADD0`, `sub_14008F620`, `sub_140099130`) leem
+> `Uninstaller\\Create System Restore Pont`, cujo default observado é `1`, e
+> chamam essa rotina. Portanto, o Revo tenta criar o ponto nesses fluxos quando
+> a opção está ativa. Ainda falta fechar a política de frequência e comprovar
+> cobertura de todos os caminhos possíveis de desinstalação.
+
+> **Efeito colateral global:** antes de criar o ponto, `RevoSrp.exe` abre a
+> chave `SystemRestore` do HKLM com `KEY_ALL_ACCESS` e grava DWORD zero em
+> `SystemRestorePointCreationFrequency` e `RPSessionInterval` via
+> `RegSetValueExW`. Não lê os valores antigos e não foi encontrado código que
+> os restaure. Zero em `SystemRestorePointCreationFrequency` faz o Windows não
+> suprimir a criação por já existir um ponto nas últimas 24 horas; zero em
+> `RPSessionInterval` é o default que desativa checkpoints agendados durante a
+> sessão. Um valor não-zero previamente configurado em `RPSessionInterval` pode
+> ser perdido. Não reproduzir este efeito colateral no KitLugia sem decisão
+> explícita de produto.
 
 ### Achado extra: código-fonte original exposto no helper ✅ CONFIRMADO
 
@@ -339,6 +372,28 @@ Para que ninguém repita estes erros:
 decompile. Confirmei que `peinfo.py` e os `scan*.py` estão reproduzíveis em
 `%TEMP%\opencode\revo2\`.
 
+### 8.1 Árvore serializada de `/leftovers` e tratamento especial de SharedDlls
+
+`sub_1401791C0` carrega um `VSRegTree` serializado do ficheiro recebido por
+`/leftovers` (`sub_14017D5B0`), reconstrói os nós (`sub_14017D710`) e prepara a
+árvore visual (`sub_14017D850`). Os metadados dos nós são copiados para
+`VSRegTreeItem` e persistidos; portanto o payload não é uma lista plana.
+
+No pós-processamento da árvore, `sub_140012F90` filtra entradas de
+`Installer\\UserData\\...\\Components` que não pertencem ao ramo `Classes`.
+`sub_140013460` também percorre raízes de serviços, mas a semântica completa
+desse filtro ainda não está fechada.
+
+O ramo `SharedDlls` é especial e destrutivo, acionado pela ação da UI:
+`sub_140096CC0` confirma a seleção e chama `sub_140012BC0`. Esta rotina lê o
+DWORD atual em `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDlls`,
+calcula a diferença entre os dois DWORDs guardados no candidato e subtrai-a ao
+contador atual. Se o resultado for zero, usa `RegDeleteValueW`; caso contrário,
+grava o contador reduzido com `RegSetValueExW`. Há variante WOW64. Em
+`ERROR_ACCESS_DENIED`, os wrappers alteram ACL/owner (`sub_140161700`) e tentam
+novamente. Isto não é o comportamento genérico do scanner e não deve ser
+copiado para um protótipo read-only.
+
 ---
 
 ## 9. Comparação Revo × PC Manager × KitLugia (2026-10-05)
@@ -348,17 +403,18 @@ decompile. Confirmei que `peinfo.py` e os `scan*.py` estão reproduzíveis em
 | Tipo | .NET (ilspycmd) | Nativo x64 MFC + SQLite | .NET |
 | Snapshot global | ❌ | ❌ | ❌ (`captureBaseline:false`) |
 | Scan pós-uninstall | ✅ `ResidualRule` | ✅ CLI `/leftovers` | ✅ `ScanUwpLeftovers` |
-| Alvos de ficheiros | `InstalledPath` (BFS depth 9) | InstallPath + ADCU/ADAU | — |
-| AppData por app | ❌ (não varre global) | 🟡 marcadores ADCU/ADAU | ❌ |
+| Alvos de ficheiros | `InstalledPath` (BFS depth 9) | InstallPath confirmado; ADCU/ADAU só strings sem xrefs | — |
+| AppData por app | ❌ (não varre global) | 🟡 não confirmado; marcadores sem leitor/escritor identificado | ❌ |
 | Registry | Só a chave `Uninstall` própria | 🟡 `Classes\*` completo | — |
 | **Lixeira** | — | ✅ `SHFileOperationW` FOF_ALLOWUNDO | — |
 | **Take-ownership de registo** | — | ✅ Everyone leitura + Admin `GENERIC_ALL` | ❌ (e é uma decisão de projeto) |
 | **Transacção / rollback** | ❌ | ❌ **código morto** (§3) | ❌ |
-| Allowlist por app | ✅ `ResidualRule` | 🟡 `RegExclude` (não confirmada) | ❌ |
-| Exclusões | — | 🟡 `RegExclude`, `Junk Files\Exclude` | ❌ |
+| Allowlist por app | ✅ `ResidualRule` | 🟡 writer `RegExclude` confirmado, sem reader demonstrado | ❌ |
+| Exclusões | — | 🟡 `RegExclude` (writer-only/possível código morto); `Junk Files\Exclude`/`Include` confirmados apenas para o scanner de ficheiros | ❌ |
 | Filtro de tempo | — | "Ignore files accessed in last 24h" (🟡 UI string) | ❌ |
 | **Log estruturado** | — | ✅ `__FILE__`/`__LINE__` por mensagem | ⚠️ log simples |
-| Ponto de restauro | ❌ | ⚠️ **não encontrado nesta build** | ❌ |
+| Ponto de restauro | ❌ | ✅ `RevoSrp.exe` via `SRSetRestorePointW` + WMI fallback; `APPLICATION_UNINSTALL` | ❌ |
+| SharedDlls | — | 🟡 decrementa contador de referências; `RegSetValueExW`/`RegDeleteValueW` na ação especial da UI | — |
 | Proteção de caminhos | ✅ allowlist por app | 🟡 blocklist de 8 caminhos (`RevoUninHelper`) | ✅ `IsTooBroadAsInstallRoot` + `IsDirectlyInsideCriticalRoot` |
 
 ### Leitura honesta para o KitLugia
@@ -372,6 +428,10 @@ O Revo continua a dar-nos **quatro coisas concretas** e uma lição:
 3. **Log com origem (`ficheiro:linha`)** — permite diagnosticar "não apagou" sem adivinhações.
 4. **Não é transaccional.** A nossa untenção de que o Revo tinha rollback atómico estava errada.
    Isto **valida a nossa decisão** de não implementar TxF (obsoleto no Win11 24H2+).
+5. **SharedDlls tem tratamento especial:** ao remover um candidato selecionado,
+   o Revo decrementa o contador de referências em vez de apagar cegamente o valor;
+   se o contador chega a zero, apaga-o. Isto é uma operação real no Registro e
+   pode alterar ACL/owner quando recebe `ACCESS_DENIED`.
 
 E uma **lição de segurança**: alterar owner e DACL de chaves de registo alheias é
 agressivo, mesmo que a Everyone só fique com leitura. O nosso `IsDirectlyInsideCriticalRoot`
@@ -404,3 +464,8 @@ RevoProcessDetector.sys   32.464   driver
 - [PC_MANAGER_DEEP_UNINSTALL_ANALYSIS.md](PC_MANAGER_DEEP_UNINSTALL_ANALYSIS.md)
 - [REVO_UNINSTALLER_PLANO.md](REVO_UNINSTALLER_PLANO.md) — o que falta para fechar a análise
 - `KitLugia.Core/DeepUninstaller.cs` — o motor a comparar
+
+
+## 11. Adendo 2026-12-02 — scanner de Registro
+
+O scanner de `SOFTWARE\Classes` foi descompilado nesta passagem. Corrigimos a atribuição antiga: `0x14018D6C0` é interior de `sub_14018D510`; o orquestrador de Classes é `sub_14018DA70`, com worker recursivo `sub_140182B20`. O worker enumera subchaves e valores, compara nomes e conteúdo string (`REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`), aceita modo exato ou substring conforme a chamada, aplica listas de exclusão e verifica cancelamento. Roots observados incluem HKLM/HKCU `SOFTWARE\Classes`, `CLSID`, `AppID`, `Interface`, `TypeLib`, `Applications`, `Record`, `WOW6432Node`, MIME e extensões do Explorer/Internet Explorer. A profundidade 30 é usada em passagens gerais, não em todas as chamadas. A cobertura de `ActivatableClasses` e a classificação posterior de falsos positivos continuam em aberto. O pós-processamento MSI `sub_14019E5B0` também foi descompilado: cruza `LocalPackage`, `Patches\AllPatches`, Products, Features, UpgradeCodes, Components, Folders e Assemblies. Detalhes e dumps: `REVO_REGISTRY_SCANNER_APPENDIX_2026-12-02.md` e `revo-evidence-2026-12-02/`.

@@ -21,32 +21,83 @@
              Em runtime o FrameworkTemplate despacha via IComponentConnector -> cast
              Button -> EmptyStateView -> InvalidCastException no primeiro item renderizado
              (AppsPage inteira morre, "Carregando programas..." infinito). -->
-        <ContextMenu x:Key="ProgramsContextMenu">
-            <MenuItem Header="📁 Abrir Local do Arquivo" Click="MenuProgramOpenFileLocation_Click"/>
-            <MenuItem Header="🚀 Executar Aplicativo" Click="MenuProgramRun_Click"/>
-            <Separator/>
-            <MenuItem Header="🔑 Abrir no Editor do Registro (Regedit)" Click="MenuProgramOpenRegedit_Click"/>
-            <MenuItem Header="🌐 Pesquisar no Google" Click="MenuProgramSearchWeb_Click"/>
-            <Separator/>
-            <MenuItem Header="📋 Copiar Informações">
-                <MenuItem Header="Nome do Aplicativo" Click="MenuProgramCopyName_Click"/>
-                <MenuItem Header="Caminho / Local" Click="MenuProgramCopyPath_Click"/>
-                <MenuItem Header="Versão" Click="MenuProgramCopyVersion_Click"/>
-                <MenuItem Header="Chave do Registro" Click="MenuProgramCopyRegistryKey_Click"/>
+        <ContextMenu x:Key="ProgramsContextMenu" Style="{StaticResource KitContextMenuStyle}">
+            <MenuItem Header="📁 Abrir Local do Arquivo" Click="MenuProgramOpenFileLocation_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <MenuItem Header="🚀 Executar Aplicativo" Click="MenuProgramRun_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Header="🔑 Abrir no Editor do Registro (Regedit)" Click="MenuProgramOpenRegedit_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <MenuItem Header="🌐 Pesquisar no Google" Click="MenuProgramSearchWeb_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Header="📋 Copiar Informações" Style="{StaticResource KitContextMenuItemStyle}">
+                <MenuItem Header="Nome do Aplicativo" Click="MenuProgramCopyName_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+                <MenuItem Header="Caminho / Local" Click="MenuProgramCopyPath_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+                <MenuItem Header="Versão" Click="MenuProgramCopyVersion_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+                <MenuItem Header="Chave do Registro" Click="MenuProgramCopyRegistryKey_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
             </MenuItem>
-            <Separator/>
-            <MenuItem Header="🗑️ Desinstalar Programa" Click="MenuProgramUninstall_Click"/>
-            <MenuItem Header="⚡ Desinstalação Silenciosa" Click="MenuProgramQuietUninstall_Click"/>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Header="🗑️ Desinstalar Programa" Click="MenuProgramUninstall_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <MenuItem Header="⚡ Desinstalação Silenciosa" Click="MenuProgramQuietUninstall_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
         </ContextMenu>
 
-        <ContextMenu x:Key="PortableContextMenu">
-            <MenuItem Header="📁 Abrir Pasta do App" Click="MenuPortableOpenFolder_Click"/>
-            <MenuItem Header="🚀 Executar Aplicativo" Click="MenuPortableRun_Click"/>
-            <Separator/>
-            <MenuItem Header="📋 Copiar Caminho da Pasta" Click="MenuPortableCopyPath_Click"/>
-            <MenuItem Header="📋 Copiar Caminho do Executável" Click="MenuPortableCopyExe_Click"/>
-            <Separator/>
-            <MenuItem Header="🗑️ Deletar App Portátil" Click="MenuPortableRemove_Click"/>
+        <ContextMenu x:Key="PortableContextMenu" Style="{StaticResource KitContextMenuStyle}">
+            <MenuItem Header="📂  Abrir pasta do aplicativo" Click="MenuPortableOpenFolder_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <MenuItem Header="▶  Executar aplicativo" Click="MenuPortableRun_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Header="📋  Copiar caminho da pasta" Click="MenuPortableCopyPath_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <MenuItem Header="📄  Copiar caminho do executável" Click="MenuPortableCopyExe_Click" Style="{StaticResource KitContextMenuItemStyle}"/>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Header="🗑  Remover aplicativo portátil" Click="MenuPortableRemove_Click"
+                      Style="{StaticResource KitContextMenuItemStyle}" Foreground="{DynamicResource ErrorBrush}" FontWeight="SemiBold"/>
+        </ContextMenu>
+
+        <!-- Menu próprio para AppX/UWP: as ações usam AUMID/PackageFullName,
+             não caminhos de executáveis Win32. -->
+        <ContextMenu x:Key="BloatwareContextMenu"
+                     Style="{StaticResource KitContextMenuStyle}"
+                     DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+            <MenuItem Click="MenuBloatwareRun_Click" Style="{StaticResource KitContextMenuItemStyle}">
+                <MenuItem.Header>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE768;" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource InfoBrush}" Width="24" FontSize="14"/>
+                        <TextBlock Text="Abrir aplicativo"/>
+                    </StackPanel>
+                </MenuItem.Header>
+            </MenuItem>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Click="MenuBloatwareCopyName_Click" Style="{StaticResource KitContextMenuItemStyle}">
+                <MenuItem.Header>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE8C8;" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource AccentColor}" Width="24" FontSize="14"/>
+                        <TextBlock Text="Copiar nome do aplicativo"/>
+                    </StackPanel>
+                </MenuItem.Header>
+            </MenuItem>
+            <MenuItem Click="MenuBloatwareCopyPackage_Click" Style="{StaticResource KitContextMenuItemStyle}">
+                <MenuItem.Header>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE7B8;" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource PackageBrush}" Width="24" FontSize="14"/>
+                        <TextBlock Text="Copiar identidade do pacote"/>
+                    </StackPanel>
+                </MenuItem.Header>
+            </MenuItem>
+            <MenuItem Click="MenuBloatwareCopyAumid_Click" Style="{StaticResource KitContextMenuItemStyle}">
+                <MenuItem.Header>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE8A5;" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource IdentityBrush}" Width="24" FontSize="14"/>
+                        <TextBlock Text="Copiar AUMID"/>
+                    </StackPanel>
+                </MenuItem.Header>
+            </MenuItem>
+            <Separator Style="{StaticResource KitContextMenuSeparatorStyle}"/>
+            <MenuItem Click="MenuBloatwareRemove_Click" Foreground="{DynamicResource ErrorBrush}" FontWeight="SemiBold"
+                      Style="{StaticResource KitContextMenuItemStyle}">
+                <MenuItem.Header>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE74D;" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource ErrorBrush}" Width="24" FontSize="14"/>
+                        <TextBlock Text="Desinstalar aplicativo" Foreground="{DynamicResource ErrorBrush}" FontWeight="SemiBold"/>
+                    </StackPanel>
+                </MenuItem.Header>
+            </MenuItem>
         </ContextMenu>
 
     <local:WidthMinusConverter x:Key="WidthMinusConverter"/>
@@ -154,6 +205,8 @@
                                         <Setter Property="Background" Value="Transparent"/>
                                         <Setter Property="Margin" Value="0,1"/>
                                         <Setter Property="Padding" Value="15,10"/>
+                                        <Setter Property="ContextMenu" Value="{StaticResource BloatwareContextMenu}"/>
+                                        <EventSetter Event="PreviewMouseRightButtonDown" Handler="BloatwareListViewItem_PreviewMouseRightButtonDown"/>
                                         <Setter Property="Template">
                                             <Setter.Value>
                                                 <ControlTemplate TargetType="ListViewItem">
@@ -345,24 +398,50 @@
                                                     </ContentControl.Style>
                                                 </ContentControl>
                                             </Grid>
-                                            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0">
-                                                <TextBlock Text="{Binding SortMeta}" FontSize="12" FontWeight="SemiBold"
-                                                           Foreground="{Binding SortMetaBrush}" TextTrimming="CharacterEllipsis"
-                                                           ToolTip="{Binding SortMetaTooltip}"/>
-                                                <TextBlock Text="{Binding SortMetaLabel}" FontSize="9" Foreground="#666"
-                                                           Margin="0,1,0,0" ToolTip="{Binding SortMetaTooltip}">
-                                                    <TextBlock.Style>
-                                                        <Style TargetType="TextBlock">
+                                            <Grid Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                <StackPanel x:Name="ProgramMetaContent">
+                                                    <StackPanel.Style>
+                                                        <Style TargetType="StackPanel">
                                                             <Setter Property="Visibility" Value="Visible"/>
                                                             <Style.Triggers>
-                                                                <DataTrigger Binding="{Binding SortMetaLabel}" Value="">
+                                                                <DataTrigger Binding="{Binding InstallDateLoading}" Value="True">
                                                                     <Setter Property="Visibility" Value="Collapsed"/>
                                                                 </DataTrigger>
                                                             </Style.Triggers>
                                                         </Style>
-                                                    </TextBlock.Style>
-                                                </TextBlock>
-                                            </StackPanel>
+                                                    </StackPanel.Style>
+                                                    <TextBlock Text="{Binding SortMeta}" FontSize="12" FontWeight="SemiBold"
+                                                               Foreground="{Binding SortMetaBrush}" TextTrimming="CharacterEllipsis"
+                                                               ToolTip="{Binding SortMetaTooltip}"/>
+                                                    <TextBlock Text="{Binding SortMetaLabel}" FontSize="9" Foreground="#666"
+                                                               Margin="0,1,0,0" ToolTip="{Binding SortMetaTooltip}">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Visibility" Value="Visible"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding SortMetaLabel}" Value="">
+                                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </StackPanel>
+                                                <ContentControl Width="15" Height="15" HorizontalAlignment="Left"
+                                                                VerticalAlignment="Center" Template="{StaticResource Win11MiniSpinnerTemplate}"
+                                                                ToolTip="Buscando data de instalação...">
+                                                    <ContentControl.Style>
+                                                        <Style TargetType="ContentControl">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding InstallDateLoading}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </ContentControl.Style>
+                                                </ContentControl>
+                                            </Grid>
                                             <StackPanel Grid.Column="3" VerticalAlignment="Center" Margin="10,0,0,0">
                                                 <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" FontSize="13" Foreground="White" TextTrimming="CharacterEllipsis" ToolTip="{Binding DisplayName}"/>
                                                 <TextBlock Text="{Binding Publisher}" FontSize="11" Foreground="#666" TextTrimming="CharacterEllipsis" Margin="0,1,0,0" ToolTip="{Binding Publisher}"/>
@@ -566,10 +645,19 @@
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
-                        <StackPanel Grid.Row="0" Margin="0,0,0,10">
-                            <TextBlock Text="Resíduos Detectados" FontSize="20" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Arquivos e registro deixados por apps já desinstalados. Selecione os itens que deseja limpar." Foreground="#AAA" Margin="0,3,0,0"/>
-                        </StackPanel>
+                        <Grid Grid.Row="0" Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="280"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock Text="Resíduos Detectados" FontSize="20" FontWeight="SemiBold" Foreground="White"/>
+                                <TextBlock Text="Pesquise por aplicativo ou caminho. Itens seguros ficam pré-selecionados; os duvidosos exigem revisão." Foreground="#AAA" Margin="0,3,0,0"/>
+                            </StackPanel>
+                            <TextBox x:Name="TxtSearchJunk" Grid.Column="1" Height="34" VerticalAlignment="Center"
+                                     Style="{StaticResource SearchTextBoxStyle}" Tag="Buscar app, arquivo ou chave do Registro..."
+                                     TextChanged="TxtSearchJunk_TextChanged" Margin="12,0,0,0"/>
+                        </Grid>
 
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel>
@@ -613,9 +701,32 @@
                                                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                                                         <TextBlock Text="{Binding AppName}" FontWeight="SemiBold" FontSize="13" Foreground="White" TextTrimming="CharacterEllipsis"/>
                                                                         <TextBlock Text="{Binding DateString}" FontSize="11" Foreground="#666"/>
+                                                                        <TextBlock Text="APLICATIVO INSTALADO — resíduos históricos bloqueados" FontSize="10" Foreground="{DynamicResource WarningBrush}" FontWeight="SemiBold">
+                                                                            <TextBlock.Style>
+                                                                                <Style TargetType="TextBlock">
+                                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                                    <Style.Triggers>
+                                                                                        <DataTrigger Binding="{Binding IsCurrentlyInstalled}" Value="True">
+                                                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                                                        </DataTrigger>
+                                                                                    </Style.Triggers>
+                                                                                </Style>
+                                                                            </TextBlock.Style>
+                                                                        </TextBlock>
                                                                     </StackPanel>
                                                                     <TextBlock Grid.Column="2" Text="{Binding SelectionSummary}" FontSize="11" Foreground="{DynamicResource AccentColor}" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                                                                    <Button Grid.Column="3" Content="&#x1F5D1; Limpar" Height="28" FontSize="11" Padding="10,0" Background="#C0392B" Foreground="White" BorderThickness="0" Cursor="Hand" Tag="{Binding}" Click="BtnJunkClean_Click"/>
+                                                                    <Button Grid.Column="3" Content="&#x1F5D1; Limpar" Height="28" FontSize="11" Padding="10,0" Background="#C0392B" Foreground="White" BorderThickness="0" Cursor="Hand" Tag="{Binding}" Click="BtnJunkClean_Click">
+                                                                        <Button.Style>
+                                                                            <Style TargetType="Button">
+                                                                                <Style.Triggers>
+                                                                                    <DataTrigger Binding="{Binding IsCurrentlyInstalled}" Value="True">
+                                                                                        <Setter Property="IsEnabled" Value="False"/>
+                                                                                        <Setter Property="ToolTip" Value="Este aplicativo está instalado. Os resíduos históricos estão bloqueados para evitar remover dados da instalação atual."/>
+                                                                                    </DataTrigger>
+                                                                                </Style.Triggers>
+                                                                            </Style>
+                                                                        </Button.Style>
+                                                                    </Button>
                                                                     <Button Grid.Column="4" Content="&#x2716;" Width="28" Height="28" FontSize="12" Background="Transparent" Foreground="#666" BorderThickness="0" Cursor="Hand" Tag="{Binding}" Click="BtnJunkDismiss_Click" Margin="6,0,0,0"/>
                                                                 </Grid>
                                                             </Border>
@@ -663,6 +774,7 @@
                                                                                             <ColumnDefinition Width="Auto"/>
                                                                                             <ColumnDefinition Width="*"/>
                                                                                             <ColumnDefinition Width="Auto"/>
+                                                                                            <ColumnDefinition Width="Auto"/>
                                                                                         </Grid.ColumnDefinitions>
                                                                                         <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,6,0">
                                                                                             <CheckBox.Style>
@@ -677,7 +789,7 @@
                                                                                             </CheckBox.Style>
                                                                                         </CheckBox>
                                                                                         <TextBlock Grid.Column="1" Text="{Binding SafetyIcon}" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" ToolTip="{Binding SafetyTooltip}"/>
-                                                                                        <TextBlock Grid.Column="2" Text="{Binding Path}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
+                                                                                        <TextBlock Grid.Column="2" Text="{Binding DisplayPath}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip="{Binding Path}">
                                                                                             <TextBlock.Style>
                                                                                                 <Style TargetType="TextBlock">
                                                                                                     <Setter Property="Foreground" Value="#CCC"/>
@@ -704,6 +816,10 @@
                                                                                                 </Style>
                                                                                             </TextBlock.Style>
                                                                                         </TextBlock>
+                                                                                        <Button Grid.Column="4" Content="↗" Width="25" Height="22" Margin="6,0,0,0"
+                                                                                                Padding="0" FontSize="12" ToolTip="Abrir localização ou copiar caminho"
+                                                                                                Tag="{Binding}" Click="BtnJunkOpenLocation_Click"
+                                                                                                Background="Transparent" Foreground="#AAA" BorderBrush="#444"/>
                                                                                     </Grid>
                                                                                 </Border>
                                                                             </DataTemplate>
@@ -740,6 +856,7 @@
                                                                                             <ColumnDefinition Width="Auto"/>
                                                                                             <ColumnDefinition Width="*"/>
                                                                                             <ColumnDefinition Width="Auto"/>
+                                                                                            <ColumnDefinition Width="Auto"/>
                                                                                         </Grid.ColumnDefinitions>
                                                                                         <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,6,0">
                                                                                             <CheckBox.Style>
@@ -754,7 +871,7 @@
                                                                                             </CheckBox.Style>
                                                                                         </CheckBox>
                                                                                         <TextBlock Grid.Column="1" Text="{Binding SafetyIcon}" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" ToolTip="{Binding SafetyTooltip}"/>
-                                                                                        <TextBlock Grid.Column="2" Text="{Binding Path}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
+                                                                                        <TextBlock Grid.Column="2" Text="{Binding DisplayPath}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" ToolTip="{Binding Path}">
                                                                                             <TextBlock.Style>
                                                                                                 <Style TargetType="TextBlock">
                                                                                                     <Setter Property="Foreground" Value="#CCC"/>
@@ -781,6 +898,10 @@
                                                                                                 </Style>
                                                                                             </TextBlock.Style>
                                                                                         </TextBlock>
+                                                                                        <Button Grid.Column="4" Content="↗" Width="25" Height="22" Margin="6,0,0,0"
+                                                                                                Padding="0" FontSize="12" ToolTip="Copiar caminho e abrir o Editor do Registro"
+                                                                                                Tag="{Binding}" Click="BtnJunkOpenLocation_Click"
+                                                                                                Background="Transparent" Foreground="#AAA" BorderBrush="#444"/>
                                                                                     </Grid>
                                                                                 </Border>
                                                                             </DataTemplate>
@@ -841,7 +962,9 @@
                         </Border>
 
                         <ListBox x:Name="LogsList" Grid.Row="2" Height="170" Background="#1E1E1E" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" Foreground="White" SelectionChanged="LogsList_SelectionChanged"
-                                 ScrollViewer.VerticalScrollBarVisibility="Visible" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                 ScrollViewer.VerticalScrollBarVisibility="Visible" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.CanContentScroll="True" VirtualizingStackPanel.IsVirtualizing="True"
+                                 VirtualizingStackPanel.VirtualizationMode="Recycling">
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <Grid Margin="2">

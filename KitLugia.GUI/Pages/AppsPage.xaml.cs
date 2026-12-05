@@ -16,6 +16,7 @@ using System.Windows.Data;
 using System.Windows.Threading;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows.Input;
 using Microsoft.Win32;
 using MessageBox = System.Windows.MessageBox;
@@ -58,7 +59,8 @@ namespace KitLugia.GUI.Pages
         private ObservableCollection<PortableDetectedViewModel>? PortableCollection;
         private ObservableCollection<PortableDetectedViewModel>? FilteredPortableCollection;
         private CancellationTokenSource? _portableCts;
-        private bool _portableLoaded = false;
+        private bool _portableLoadInProgress;
+        private bool _portableScanCompleted;
         private string _portableSort = "Default";
 
         private bool _isAppOperation;
@@ -99,11 +101,35 @@ namespace KitLugia.GUI.Pages
             LoadBloatware();
             // Programs carrega apenas quando aba é selecionada (lazy)
             MainTabs.SelectionChanged += MainTabs_SelectionChanged;
+            this.Loaded += AppsPage_Loaded;
             this.Unloaded += AppsPage_Unloaded;
+        }
+
+        private void AppsPage_Loaded(object sender, RoutedEventArgs e)
+        {
+            // Cleanup() remove os handlers ao descarregar a página. O WPF pode
+            // reutilizar a mesma instância ao navegar de volta; reassocie aqui.
+            MainTabs.SelectionChanged -= MainTabs_SelectionChanged;
+            MainTabs.SelectionChanged += MainTabs_SelectionChanged;
+            this.Unloaded -= AppsPage_Unloaded;
+            this.Unloaded += AppsPage_Unloaded;
+
+            if (MainTabs.SelectedItem is TabItem selectedTab &&
+                selectedTab.Header?.ToString()?.Contains("Portáteis", StringComparison.OrdinalIgnoreCase) == true &&
+                !_portableLoadInProgress && !_portableScanCompleted)
+            {
+                LoadPortableApps();
+            }
         }
 
         private void MainTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            // SelectionChanged e um evento roteado (Bubble). Combos e listas
+            // dentro da aba tambem chegam aqui; so a troca do proprio TabControl
+            // deve disparar carregamentos lazy ou reabrir o seletor de escopo.
+            if (!ReferenceEquals(e.OriginalSource, MainTabs))
+                return;
+
             try
             {
                 if (MainTabs.SelectedItem is TabItem selectedTab)
@@ -115,9 +141,10 @@ namespace KitLugia.GUI.Pages
                         LoadPrograms();
                     }
                     // Aba de Portáteis carrega lazy também
-                    if (selectedTab.Header?.ToString()?.Contains("Portáteis") == true && !_portableLoaded)
+                    if (selectedTab.Header?.ToString()?.Contains("Portáteis", StringComparison.OrdinalIgnoreCase) == true &&
+                        !_portableLoadInProgress && !_portableScanCompleted)
                     {
-                        _portableLoaded = true;
+                        Logger.Log("[Portatil] Aba selecionada sem resultado valido; abrindo seletor de escopo.");
                         LoadPortableApps();
                     }
                     // Aba de Resíduos carrega lazy também
@@ -219,6 +246,7 @@ namespace KitLugia.GUI.Pages
                 FilteredPortableCollection?.Clear();
                 PortableCollection = null;
                 FilteredPortableCollection = null;
+                _portableScanCompleted = false;
 
                 // Dispor resources
                 _bloatwareCts?.Dispose();
@@ -286,18 +314,15 @@ namespace KitLugia.GUI.Pages
             {
                 var apps = await Task.Run(() => SystemTweaks.GetBloatwareAppsStatus(), token);
 
+                // A lista ainda nao esta vinculada ao controle. Monte o snapshot
+                // de uma vez em vez de disparar CollectionChanged para cada pacote.
                 foreach (var app in apps)
                 {
-                    if (BloatwareCollection != null)
-                    {
-                        string packageName = app.PackageName.Split('_')[0];
-                        if (oldIcons.ContainsKey(packageName))
-                        {
-                            app.Icon = oldIcons[packageName];
-                        }
-                        BloatwareCollection.Add(app);
-                    }
+                    string packageName = app.PackageName.Split('_')[0];
+                    if (oldIcons.TryGetValue(packageName, out var oldIcon))
+                        app.Icon = oldIcon;
                 }
+                BloatwareCollection = new ObservableCollection<BloatwareApp>(apps);
 
                 FilteredBloatwareCollection = new ObservableCollection<BloatwareApp>(BloatwareCollection ?? Enumerable.Empty<BloatwareApp>());
                 if (BloatwareList != null) BloatwareList.ItemsSource = FilteredBloatwareCollection;
@@ -426,15 +451,16 @@ namespace KitLugia.GUI.Pages
         {
             if (_isAppOperation) return;
             _isAppOperation = true;
+            Button? actionButton = sender as Button;
             try
             {
-                if (sender is Button btn && btn.Tag is BloatwareApp app)
+                if (actionButton?.Tag is BloatwareApp app)
                 {
                     if (!app.IsInstalled) return;
 
                     // Feedback visual IMEDIATO: botão mostra "⏳" antes de qualquer bloqueio
-                    btn.Content = "⏳";
-                    btn.IsEnabled = false;
+                    actionButton.Content = "⏳";
+                    actionButton.IsEnabled = false;
 
                     // Confirmação simples
                     if (!await ShowConfirmAsync(
@@ -442,12 +468,10 @@ namespace KitLugia.GUI.Pages
                         "O app será desinstalado e os resíduos ficarão disponíveis na aba \"Resíduos\" para limpeza posterior.",
                         "Remover App"))
                     {
-                        btn.Content = "REMOVER";
-                        btn.IsEnabled = true;
                         return;
                     }
 
-                    BloatwareLoadingPanel.Visibility = Visibility.Visible;
+                    if (BloatwareLoadingPanel != null) BloatwareLoadingPanel.Visibility = Visibility.Visible;
                     IProgress<string> bloatProgress = new Progress<string>(msg =>
                     {
                         if (BloatwareLoadingPanel != null)
@@ -455,28 +479,29 @@ namespace KitLugia.GUI.Pages
                     });
 
                     bloatProgress.Report($"Removendo {app.DisplayName}...");
-                    var result = await SystemTweaks.DeepRemoveBloatwareAppAsync(app.PackageName, app.DisplayName);
+                    // DeepRemoveBloatwareAppAsync also performs WMI and filesystem work.
+                    // Keep the entire method off the Dispatcher to prevent a frozen page.
+                    var result = await Task.Run(() => SystemTweaks.DeepRemoveBloatwareAppAsync(app.PackageName, app.DisplayName, bloatProgress));
 
-                    bloatProgress.Report($"Verificando resíduos de {app.DisplayName}...");
-                    var (leftFiles, leftReg) = await Task.Run(() => DeepUninstaller.ScanUwpLeftovers(app.PackageName, app.DisplayName));
-
-                    // Salva resíduos focados na aba "Resíduos" (localizações determinísticas do pacote)
-                    if (leftFiles.Count > 0 || leftReg.Count > 0)
+                    if (result.Success)
                     {
-                        LeftoverJunkManager.Add(new LeftoverJunkEntry
-                        {
-                            AppName = app.DisplayName,
-                            Date = DateTime.Now,
-                            LeftoverFiles = leftFiles,
-                            LeftoverRegistry = leftReg,
-                            BaselineFileCount = leftFiles.Count,
-                            BaselineRegistryCount = leftReg.Count
-                        });
-                    }
+                        bloatProgress.Report($"Verificando resíduos de {app.DisplayName}...");
+                        var (leftFiles, leftReg) = await Task.Run(() => DeepUninstaller.ScanUwpLeftovers(app.PackageName, app.DisplayName));
 
-                    BloatwareLoadingPanel.Visibility = Visibility.Collapsed;
-                    btn.Content = "REMOVER";
-                    btn.IsEnabled = true;
+                        // O scanner UWP roda somente após a remoção confirmada; como não
+                        // existe pre-scan completo do AppX, estes candidatos são heurísticos.
+                        if (leftFiles.Count > 0 || leftReg.Count > 0)
+                        {
+                            LeftoverJunkManager.Add(new LeftoverJunkEntry
+                            {
+                                AppName = app.DisplayName,
+                                InstallLocation = "",
+                                Date = DateTime.Now,
+                                HeuristicFiles = leftFiles,
+                                HeuristicRegistry = leftReg
+                            });
+                        }
+                    }
 
                     if (result.Success)
                         MessageBox.Show($"✅ {app.DisplayName} removido com sucesso!", "Concluído", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -491,9 +516,17 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogError("BtnBloatwareAction_Click", ex.Message);
+                MessageBox.Show($"Não foi possível concluir a remoção do aplicativo.\n\n{ex.Message}",
+                    "Falha na desinstalação", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally
             {
+                if (BloatwareLoadingPanel != null) BloatwareLoadingPanel.Visibility = Visibility.Collapsed;
+                if (actionButton != null)
+                {
+                    actionButton.Content = "REMOVER";
+                    actionButton.IsEnabled = true;
+                }
                 _isAppOperation = false;
             }
         }
@@ -826,7 +859,7 @@ namespace KitLugia.GUI.Pages
                         await semaphore.WaitAsync();
                         try
                         {
-                            bool ok = await SystemTweaks.DeepRemoveBloatwareAppAsync(app.PackageName, app.DisplayName) is { Success: true };
+                            bool ok = await Task.Run(() => SystemTweaks.DeepRemoveBloatwareAppAsync(app.PackageName, app.DisplayName, batchProgress)) is { Success: true };
 
                             int completed = Interlocked.Increment(ref completedCount);
                             batchProgress.Report($"Removendo {completed}/{total}...");
@@ -864,11 +897,10 @@ namespace KitLugia.GUI.Pages
                                 LeftoverJunkManager.Add(new LeftoverJunkEntry
                                 {
                                     AppName = ps.App.DisplayName,
+                                    InstallLocation = "",
                                     Date = DateTime.Now,
-                                    LeftoverFiles = ps.LeftFiles,
-                                    LeftoverRegistry = ps.LeftReg,
-                                    BaselineFileCount = ps.LeftFiles.Count,
-                                    BaselineRegistryCount = ps.LeftReg.Count
+                                    HeuristicFiles = ps.LeftFiles,
+                                    HeuristicRegistry = ps.LeftReg
                                 });
                             }
                         }
@@ -959,11 +991,16 @@ namespace KitLugia.GUI.Pages
                 // os metadados que exigem I/O de disco (InstallLocation real, versão/
                 // fabricante do binário, data de instalação) e, ao final, mede os tamanhos
                 // que o registro não declara via MFT.
-                _ = EnrichProgramsMetadataAsync(programs, token);
+                Task metadataTask = EnrichProgramsMetadataAsync(programs, token);
 
                 // Carrega ícones em paralelo após delay para lista aparecer rápido
                 await Task.Delay(100, token);
                 await LoadProgramsIconsAsync(token);
+
+                // As datas continuam sendo enriquecidas em background. Nao segure o
+                // overlay/lista por causa delas: cada linha sem data tem seu proprio
+                // spinner e passa a exibir a data assim que seu enriquecimento termina.
+                _ = metadataTask;
             }
             // Sair da pagina (Cleanup cancela/descarta o CTS) e fluxo NORMAL: sem dialogo.
             catch (OperationCanceledException) { }
@@ -991,6 +1028,41 @@ namespace KitLugia.GUI.Pages
             var dispatcher = Dispatcher;
             var semaphore = new SemaphoreSlim(5, 5); // Limite de 5 ícones simultâneos (mais responsivo)
             var tasks = new List<Task>(collection.Count);
+            var pendingIcons = new System.Collections.Concurrent.ConcurrentQueue<(ProgramViewModel Program, BitmapSource Icon)>();
+            var flushGate = new SemaphoreSlim(1, 1);
+            int pendingCount = 0;
+
+            async Task FlushIconBatchAsync(bool flushAll)
+            {
+                await flushGate.WaitAsync(cancellationToken);
+                try
+                {
+                    do
+                    {
+                        int limit = flushAll ? int.MaxValue : 32;
+                        var batch = new List<(ProgramViewModel Program, BitmapSource Icon)>(Math.Min(limit, 64));
+                        while (batch.Count < limit && pendingIcons.TryDequeue(out var entry))
+                            batch.Add(entry);
+                        if (batch.Count == 0) break;
+
+                        Interlocked.Add(ref pendingCount, -batch.Count);
+                        await dispatcher.InvokeAsync(() =>
+                        {
+                            foreach (var entry in batch)
+                                entry.Program.Icon = entry.Icon;
+
+                            _iconsLoaded += batch.Count;
+                            if (ProgramsIconProgressText != null)
+                                ProgramsIconProgressText.Text = $"Ícones carregados: {_iconsLoaded}/{collection.Count}";
+                        }, System.Windows.Threading.DispatcherPriority.Background);
+                    }
+                    while (flushAll && Volatile.Read(ref pendingCount) > 0);
+                }
+                finally
+                {
+                    flushGate.Release();
+                }
+            }
 
             foreach (var program in collection)
             {
@@ -1025,24 +1097,9 @@ namespace KitLugia.GUI.Pages
 
                         if (icon != null && !cancellationToken.IsCancellationRequested)
                         {
-                            await dispatcher.InvokeAsync(() =>
-                            {
-                                // Icon agora notifica via INotifyPropertyChanged: nao precisa
-                                // de Items.Refresh() (que re-renderizava todos os containers).
-                                program.Icon = icon;
-
-                                // Contador incremental O(1): a versao anterior fazia
-                                // Count(p => p.Icon != null) por icone — O(n) na UI thread
-                                // a cada conclusao, virando travada com ~440+ apps.
-                                _iconsLoaded++;
-                                if (ProgramsIconProgressText != null)
-                                {
-                                    // Texto do progresso so a cada 16 icones: 1100 updates
-                                    // de texto = 1100 passes de layout na UI thread.
-                                    if (_iconsLoaded % 16 == 0 || _iconsLoaded == collection.Count)
-                                        ProgramsIconProgressText.Text = $"Ícones carregados: {_iconsLoaded}/{collection.Count}";
-                                }
-                            }, System.Windows.Threading.DispatcherPriority.Background);
+                            pendingIcons.Enqueue((program, icon));
+                            if (Interlocked.Increment(ref pendingCount) >= 32)
+                                await FlushIconBatchAsync(flushAll: false);
                         }
                     }
                     finally
@@ -1056,6 +1113,8 @@ namespace KitLugia.GUI.Pages
             try { await Task.WhenAll(tasks); }
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
+
+            await FlushIconBatchAsync(flushAll: true);
 
             await dispatcher.InvokeAsync(() =>
             {
@@ -1185,11 +1244,11 @@ namespace KitLugia.GUI.Pages
                 }
 
                 p.SortMeta = meta;
-                p.SortMetaLabel = hasMeta ? (showSize ? "TAMANHO" : "INSTALADO") : "";
+                p.SortMetaLabel = hasMeta ? (showSize ? "TAMANHO" : GetInstallDateLabel(p.InstallDateSource)) : "";
                 string src = bytes > 0 && p.SizeSource == "mft" ? " (medido no disco)" : "";
                 p.SortMetaTooltip = bytes > 0
-                    ? "Instalado em " + metaDate + "  |  Tamanho: " + FormatSizeBytes(bytes) + src
-                    : "Sem informacao registrada pelo instalador";
+                    ? GetInstallDateTooltip(p.InstallDate, p.InstallDateSource) + "  |  Tamanho: " + FormatSizeBytes(bytes) + src
+                    : GetInstallDateTooltip(p.InstallDate, p.InstallDateSource);
                 p.SortMetaBrush = hasMeta ? MetaValueBrush : MetaEmptyBrush;
             }
 
@@ -1315,61 +1374,86 @@ namespace KitLugia.GUI.Pages
             {
                 if (programs.Count == 0) return;
 
-                if (ProgramsLoadingPanel != null)
-                    await Dispatcher.InvokeAsync(() => ProgramsLoadingPanel.Progress = "Completando informações dos apps...");
-
-                await Task.Run(() =>
+                // Indexe os ViewModels uma vez na UI thread. A versao anterior
+                // fazia FirstOrDefault (O(n)) para cada programa e ainda enfileirava
+                // ate ~1.100 operacoes individuais no Dispatcher.
+                var viewModelsByRegistryPath = await Dispatcher.InvokeAsync(() =>
                 {
-                    foreach (var program in programs)
-                    {
-                        if (token.IsCancellationRequested) return;
-                        RegistryProgramFactory.EnrichProgramMetadataFromDisk(program);
-                    }
-                }, token);
-                if (token.IsCancellationRequested) return;
+                    var index = new Dictionary<string, ProgramViewModel>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var vm in ProgramsCollection ?? Enumerable.Empty<ProgramViewModel>())
+                        index[vm.RegistryPath] = vm;
+                    return index;
+                });
 
-                // FASE FINAL DE COMPLETUDE: os apps que terminaram o enriquecimento ainda
-                // sem pasta de instalação entram aqui. A pasta é procurada pelo nome nas
-                // raízes padrão — sem ela o app fica sem data E sem tamanho para sempre.
-                // Só 40 de ~1100 apps chegam a esta etapa, então o custo é irrelevante.
-                await Task.Run(() =>
+                // Cada programa termina seu proprio enriquecimento antes de a linha
+                // correspondente perder o spinner. Assim a lista vai sendo preenchida
+                // progressivamente em pequenos lotes, sem esperar os ~1.100 itens.
+                await Task.Run(async () =>
                 {
-                    foreach (var program in programs)
+                    var pendingDates = programs
+                        .Where(p => string.IsNullOrWhiteSpace(p.InstallDate))
+                        .Select(p => p.RegistryPath)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var ready = new List<RegistryProgram>(16);
+
+                    async Task FlushReadyAsync()
                     {
-                        if (token.IsCancellationRequested) return;
-                        if (string.IsNullOrWhiteSpace(program.InstallLocation))
+                        if (ready.Count == 0) return;
+                        var batch = ready.ToArray();
+                        ready.Clear();
+                        await Dispatcher.InvokeAsync(() =>
                         {
-                            if (!RegistryProgramFactory.TryResolveMissingInstallLocation(program)) continue;
+                            foreach (var program in batch)
+                            {
+                                if (!viewModelsByRegistryPath.TryGetValue(program.RegistryPath, out var vm))
+                                    continue;
+                                ApplyProgramMetadata(vm, program);
+                                UpdateProgramMetaForItem(vm);
+                                vm.InstallDateLoading = false;
+                            }
+                        }, DispatcherPriority.Background);
+                    }
 
-                            // Pasta nova => re-enriquece para preencher data (CreationTime),
-                            // versao e fabricante a partir do conteudo real da pasta.
-                            RegistryProgramFactory.EnrichProgramMetadataFromDisk(program);
+                    foreach (var program in programs)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        RegistryProgramFactory.EnrichProgramMetadataFromDisk(program);
+
+                        // O caminho do Registro pode estar vazio ou obsoleto. Tenta a
+                        // descoberta por nome antes de concluir a data desta linha.
+                        if (string.IsNullOrWhiteSpace(program.InstallLocation) || !Directory.Exists(program.InstallLocation))
+                        {
+                            if (RegistryProgramFactory.TryResolveMissingInstallLocation(program))
+                                RegistryProgramFactory.EnrichProgramMetadataFromDisk(program);
+                        }
+
+                        if (pendingDates.Contains(program.RegistryPath))
+                        {
+                            ready.Add(program);
+                            if (ready.Count >= 16)
+                                await FlushReadyAsync();
                         }
                     }
+                    await FlushReadyAsync();
                 }, token);
 
                 if (token.IsCancellationRequested) return;
 
                 await Dispatcher.InvokeAsync(() =>
                 {
-                    // Índice por caminho de registro (único por entrada do uninstaller).
-                    var byPath = new Dictionary<string, ProgramViewModel>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var vm in ProgramsCollection ?? Enumerable.Empty<ProgramViewModel>())
-                        byPath[vm.RegistryPath] = vm;
-
                     foreach (var program in programs)
                     {
-                        if (!byPath.TryGetValue(program.RegistryPath, out var vm)) continue;
-                        vm.InstallLocation = program.InstallLocation;
-                        vm.Publisher = program.Publisher;
-                        vm.DisplayVersion = program.DisplayVersion;
-                        vm.InstallDate = program.InstallDate;
-                        vm.EstimatedSize = program.EstimatedSize;
-                        vm.MissingOnDisk = program.MissingOnDisk;
+                        if (!viewModelsByRegistryPath.TryGetValue(program.RegistryPath, out var vm)) continue;
+                        ApplyProgramMetadata(vm, program);
+                        vm.InstallDateLoading = false;
                     }
 
-                    // Meta in-place (INotifyPropertyChanged): nada de recriar a coleção.
-                    UpdateProgramMetaOnly();
+                    // Datas podem alterar a ordenacao cronologica. Reaplica a view
+                    // somente nesses modos; nos demais atualiza os itens in-place.
+                    if (_programSort is "DateAsc" or "DateDesc")
+                        RefreshProgramsView();
+                    else
+                        UpdateProgramMetaOnly();
 
                     if (ProgramsLoadingPanel != null)
                         ProgramsLoadingPanel.Progress = "";
@@ -1385,6 +1469,17 @@ namespace KitLugia.GUI.Pages
             }
         }
 
+        private static void ApplyProgramMetadata(ProgramViewModel vm, RegistryProgram program)
+        {
+            vm.InstallLocation = program.InstallLocation;
+            vm.Publisher = program.Publisher;
+            vm.DisplayVersion = program.DisplayVersion;
+            vm.InstallDate = program.InstallDate;
+            vm.InstallDateSource = program.InstallDateSource;
+            vm.EstimatedSize = program.EstimatedSize;
+            vm.MissingOnDisk = program.MissingOnDisk;
+        }
+
         /// <summary>
         /// Recalcula a coluna de metadados (data ou tamanho) dos itens JÁ EXIBIDOS,
         /// sem recriar a coleção nem trocar o ItemsSource. Usado pelas fases de
@@ -1394,35 +1489,61 @@ namespace KitLugia.GUI.Pages
         private void UpdateProgramMetaOnly()
         {
             if (ProgramsCollection == null) return;
-
-            bool showSize = _programSort is "SizeDesc" or "SizeAsc";
             foreach (var p in ProgramsCollection)
+                UpdateProgramMetaForItem(p);
+        }
+
+        private void UpdateProgramMetaForItem(ProgramViewModel p)
+        {
+            bool showSize = _programSort is "SizeDesc" or "SizeAsc";
+            long bytes = EffectiveSizeBytes(p);
+            string metaDate = FormatInstallDate(p.InstallDate);
+            string metaSize = bytes > 0 ? FormatSizeBytes(bytes) : "-";
+            string meta = showSize ? metaSize : metaDate;
+            bool hasMeta = meta != "-";
+
+            // App desinstalado (registro orfao): o "-" nao e falha de leitura, e o
+            // arquivo nao estar mais no disco. Dizemos isso em vez de deixar vazio.
+            if (!hasMeta && p.MissingOnDisk)
             {
-                long bytes = EffectiveSizeBytes(p);
-                string metaDate = FormatInstallDate(p.InstallDate);
-                string metaSize = bytes > 0 ? FormatSizeBytes(bytes) : "-";
-                string meta = showSize ? metaSize : metaDate;
-                bool hasMeta = meta != "-";
-
-                // App desinstalado (registro orfao): o "-" nao e falha de leitura, e o
-                // arquivo nao estar mais no disco. Dizemos isso em vez de deixar vazio.
-                if (!hasMeta && p.MissingOnDisk)
-                {
-                    p.SortMeta = "removido";
-                    p.SortMetaLabel = "";
-                    p.SortMetaTooltip = "Instalacao nao encontrada no disco (app removido ou pasta apagada)";
-                    p.SortMetaBrush = MetaEmptyBrush;
-                    continue;
-                }
-
-                p.SortMeta = meta;
-                p.SortMetaLabel = hasMeta ? (showSize ? "TAMANHO" : "INSTALADO") : "";
-                string src = bytes > 0 && p.SizeSource == "mft" ? " (medido no disco)" : "";
-                p.SortMetaTooltip = bytes > 0
-                    ? "Instalado em " + metaDate + "  |  Tamanho: " + FormatSizeBytes(bytes) + src
-                    : "Sem informacao registrada pelo instalador";
-                p.SortMetaBrush = hasMeta ? MetaValueBrush : MetaEmptyBrush;
+                p.SortMeta = "removido";
+                p.SortMetaLabel = "";
+                p.SortMetaTooltip = "Instalacao nao encontrada no disco (app removido ou pasta apagada)";
+                p.SortMetaBrush = MetaEmptyBrush;
+                return;
             }
+
+            p.SortMeta = meta;
+            p.SortMetaLabel = hasMeta ? (showSize ? "TAMANHO" : GetInstallDateLabel(p.InstallDateSource)) : "";
+            string src = bytes > 0 && p.SizeSource == "mft" ? " (medido no disco)" : "";
+            p.SortMetaTooltip = bytes > 0
+                ? GetInstallDateTooltip(p.InstallDate, p.InstallDateSource) + "  |  Tamanho: " + FormatSizeBytes(bytes) + src
+                : GetInstallDateTooltip(p.InstallDate, p.InstallDateSource);
+            p.SortMetaBrush = hasMeta ? MetaValueBrush : MetaEmptyBrush;
+        }
+
+        private static string GetInstallDateLabel(string? source) => source switch
+        {
+            "installer" => "INSTALADO",
+            "msi" => "MSI",
+            "folder" => "PASTA",
+            "executable" => "ARQUIVO",
+            "registry-key" => "APROX.",
+            _ => "DATA"
+        };
+
+        private static string GetInstallDateTooltip(string? rawDate, string? source)
+        {
+            string date = FormatInstallDate(rawDate);
+            return source switch
+            {
+                "installer" => "Data de instalação informada pelo instalador: " + date,
+                "msi" => "Data do Windows Installer (instalação original ou último patch/reparo): " + date,
+                "folder" => "Data estimada pela criação da pasta de instalação: " + date,
+                "executable" => "Data estimada pela criação do executável: " + date,
+                "registry-key" => "Data aproximada pela última modificação da chave de desinstalação (pode refletir atualização/reparo): " + date,
+                _ => date == "-" ? "Data de instalação não encontrada" : "Data: " + date
+            };
         }
 
         private static bool HasUsableRegistrySize(ProgramViewModel p) =>
@@ -1451,6 +1572,16 @@ namespace KitLugia.GUI.Pages
         /// </summary>
         private void StartBackgroundScan(ProgramViewModel program, DeepUninstaller.UninstallResult uninstallResult)
         {
+            if (uninstallResult.UninstallPending)
+            {
+                _scanningPrograms.Remove(program.DisplayName);
+                string detail = uninstallResult.Errors.FirstOrDefault() ?? "O instalador ainda pode estar em execução.";
+                ShowBackgroundTaskToast($"A remoção de {program.DisplayName} ainda não foi confirmada. O programa continua na lista.");
+                MessageBox.Show($"A desinstalação de \"{program.DisplayName}\" excedeu o tempo de espera.\n\n{detail}\n\nO KitLugia não encerrou o instalador à força e não iniciou a varredura enquanto ele pode estar ativo. Quando terminar, atualize a lista e tente novamente se necessário.",
+                    "Desinstalação ainda em andamento", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             if (DeepUninstallSettings.DisableScanAfterUninstall)
             {
                 // Config "não escanear resíduos": pula o scan e encerra como sucesso.
@@ -1481,7 +1612,7 @@ namespace KitLugia.GUI.Pages
                 {
                     var scanResult = await DeepUninstaller.RunScanPhaseAsync(
                         uninstallResult, program.DisplayName, program.UninstallString,
-                        program.InstallLocation, program.Publisher, program.DisplayIcon, false, scanProgress)
+                        program.InstallLocation, program.Publisher, program.DisplayIcon, true, scanProgress)
                         .ConfigureAwait(false);
 
                     await System.Windows.Application.Current.Dispatcher.InvokeAsync(() =>
@@ -1494,7 +1625,8 @@ namespace KitLugia.GUI.Pages
                         }
 
                         _scanningPrograms.Remove(program.DisplayName);
-                        int leftoversCount = scanResult.LeftoverFiles.Count + scanResult.LeftoverRegistry.Count;
+                        int leftoversCount = scanResult.LeftoverFiles.Count + scanResult.LeftoverRegistry.Count
+                            + scanResult.HeuristicFiles.Count + scanResult.HeuristicRegistry.Count;
                         BackgroundTaskTracker.Instance.CompleteTask(taskId, true, $"Resíduos encontrados: {leftoversCount}");
 
                         if (leftoversCount > 0)
@@ -1519,6 +1651,16 @@ namespace KitLugia.GUI.Pages
 
         private async void EnqueueOrShowReview(ProgramViewModel program, DeepUninstaller.UninstallResult scanResult)
         {
+            // A failed/timeout uninstall must never trigger automatic cleanup. Keep the
+            // program visible for retry and explain the failure. Do not put candidates from
+            // an app that is still installed in the normal Residues queue.
+            if (!scanResult.UninstallSuccess)
+            {
+                ShowFailedUninstallWindow(program, scanResult);
+                ShowBackgroundTaskToast($"A desinstalação de {program.DisplayName} não foi confirmada. O programa continua na lista para nova tentativa.");
+                return;
+            }
+
             // ─────────────────────────────────────────────────────────────
             // PASSO 1 — limpeza do que e' 100% CONFIRMADO, sem perguntar.
             // O objetivo e' o utilizador desinstalar e pronto: o que so pode
@@ -1531,6 +1673,9 @@ namespace KitLugia.GUI.Pages
             // falhar, o ficheiro fica) e o utilizador pode cancelar na Lixeira.
             // ─────────────────────────────────────────────────────────────
             int autoRemovidos = 0;
+            int autoFalhas = 0;
+            int autoCobertosPorPasta = 0;
+            int autoJaAusentes = 0;
             var motivosAuto = new List<string>();
             try
             {
@@ -1553,7 +1698,11 @@ namespace KitLugia.GUI.Pages
                             ct: cts.Token), cts.Token);
 
                         autoRemovidos = res.FilesDeleted;
+                        autoFalhas = res.DeleteErrors.Count + res.Errors.Count;
+                        autoCobertosPorPasta = res.FilesCoveredByParent;
+                        autoJaAusentes = res.FilesAlreadyMissing;
                         motivosAuto.AddRange(res.DeleteErrors);
+                        motivosAuto.AddRange(res.Errors);
 
                         // O que NAO saiu entra no review. Se o backup falhou ou o
                         // utilizador cancelou, o item volta para a lista — nunca
@@ -1565,12 +1714,22 @@ namespace KitLugia.GUI.Pages
                             .Distinct(StringComparer.OrdinalIgnoreCase)
                             .ToList();
 
-                        if (autoRemovidos > 0)
+                        if (auto.Count > 0)
                         {
                             string metodo = DeepUninstallSettings.SendToRecycleBin ? "Lixeira" : "permanente";
+                            int candidatosAindaExistentes = Math.Max(0, auto.Count - autoCobertosPorPasta - autoJaAusentes);
+                            int preservados = res.FilesKept.Count;
                             KitLugia.Core.Logger.Log(
-                                $"🧹 Limpeza automática: {autoRemovidos} de {auto.Count} item(ns) 100% confirmados de " +
-                                $"'{program.DisplayName}' removidos sozinhos (limiar {AutoCleanup.LimiarAutomatico}/100, metodo: {metodo}).");
+                                $"🧹 Limpeza automática de '{program.DisplayName}': {autoRemovidos}/{candidatosAindaExistentes} candidato(s) que ainda existiam removidos " +
+                                $"(limiar {AutoCleanup.LimiarAutomatico}/100, método: {metodo}); {autoCobertosPorPasta} item(ns) interno(s) abrangido(s) por pasta(s) removida(s); " +
+                                $"{autoJaAusentes} já não existiam; {preservados} preservado(s) para revisão.");
+                        }
+                        if (autoFalhas > 0)
+                        {
+                            int aindaExistem = res.FilesKept.Count(p => File.Exists(p) || Directory.Exists(p));
+                            KitLugia.Core.Logger.LogWarning("AutoCleanup",
+                                $"'{program.DisplayName}': {autoFalhas} tentativa(s) de mover itens para a Lixeira falharam; " +
+                                $"{aindaExistem} caminho(s) ainda existem e foram preservados para revisão.");
                         }
                     }
                 }
@@ -1589,26 +1748,34 @@ namespace KitLugia.GUI.Pages
             _reviewAutoRemovidos = autoRemovidos;
             _reviewAutoMotivos = motivosAuto;
 
-            // Se a desinstalação FALHOU, abre a janela nova listando SOMENTE o que o
-            // kit tem 100% de certeza que é deste programa (pastas/arquivos dentro da
-            // pasta de instalação ou pasta AppData com o nome exato; registro com a
-            // chave Uninstall do app ou nome exato). O utilizador decide apagar —
-            // sempre para a Lixeira, com backup, nunca permanente.
-            if (!scanResult.UninstallSuccess)
-            {
-                ShowFailedUninstallWindow(program, scanResult);
-            }
-
             // A revisão manual de resíduos foi movida para uma aba separada:
             // não exibe mais o painel automaticamente após cada desinstalação.
             // Os resíduos (se houver) ficam disponíveis lá para o usuário revisar
             // quando quiser. Aqui apenas removemos o app da lista e notificamos.
-            int leftoversCount = scanResult.LeftoverFiles.Count + scanResult.LeftoverRegistry.Count;
+            int leftoversCount = scanResult.LeftoverFiles.Count + scanResult.LeftoverRegistry.Count
+                + scanResult.HeuristicFiles.Count + scanResult.HeuristicRegistry.Count;
+            if (leftoversCount > 0)
+            {
+                LeftoverJunkManager.Add(new LeftoverJunkEntry
+                {
+                    AppName = program.DisplayName,
+                    InstallLocation = program.InstallLocation,
+                    Date = DateTime.Now,
+                    LeftoverFiles = scanResult.LeftoverFiles,
+                    LeftoverRegistry = scanResult.LeftoverRegistry,
+                    HeuristicFiles = scanResult.HeuristicFiles,
+                    HeuristicRegistry = scanResult.HeuristicRegistry,
+                    BaselineFileCount = scanResult.BaselineFileCount,
+                    BaselineRegistryCount = scanResult.BaselineRegistryCount
+                });
+            }
             FilteredProgramsCollection?.Remove(program);
             ProgramsCollection?.Remove(program);
 
             string toastMsg = program.DisplayName + " desinstalado"
                 + (autoRemovidos > 0 ? " — " + autoRemovidos + " resíduo(s) limpo(s) automaticamente" : "")
+                + (autoCobertosPorPasta > 0 ? " (" + autoCobertosPorPasta + " item(ns) interno(s) incluído(s) nas pastas removidas)" : "")
+                + (autoFalhas > 0 ? " — " + autoFalhas + " tentativa(s) de limpeza falharam; itens existentes foram preservados" : "")
                 + (leftoversCount > 0 ? " — " + leftoversCount + " resíduo(s) disponível(is) na aba de revisão" : " — sem resíduos");
             ShowBackgroundTaskToast(toastMsg);
 
@@ -1755,7 +1922,7 @@ namespace KitLugia.GUI.Pages
                             result = await Task.Run(() => DeepUninstaller.DeepUninstallProgram(
                                 program.DisplayName, program.UninstallString,
                                 program.InstallLocation, program.Publisher, program.DisplayIcon, false, batchProgress, captureBaseline: true,
-                                quietUninstallString: program.QuietUninstallString));
+                                quietUninstallString: program.QuietUninstallString, preferSilent: false));
                         }
                         catch (Exception ex)
                         {
@@ -1764,11 +1931,12 @@ namespace KitLugia.GUI.Pages
                             result = new DeepUninstaller.UninstallResult();
                         }
 
-                        if (result.LeftoverFiles.Count > 0 || result.LeftoverRegistry.Count > 0 || result.HeuristicFiles.Count > 0 || result.HeuristicRegistry.Count > 0)
+                        if (result.UninstallSuccess && (result.LeftoverFiles.Count > 0 || result.LeftoverRegistry.Count > 0 || result.HeuristicFiles.Count > 0 || result.HeuristicRegistry.Count > 0))
                         {
                             LeftoverJunkManager.Add(new LeftoverJunkEntry
                             {
                                 AppName = program.DisplayName,
+                                InstallLocation = program.InstallLocation,
                                 Date = DateTime.Now,
                                 LeftoverFiles = result.LeftoverFiles,
                                 LeftoverRegistry = result.LeftoverRegistry,
@@ -1872,7 +2040,10 @@ namespace KitLugia.GUI.Pages
                 bool isSys = root.TrimEnd('\\').Equals(sys, StringComparison.OrdinalIgnoreCase);
                 var cb = new System.Windows.Controls.CheckBox
                 {
-                    IsChecked = true,
+                    // Padrão conservador: apenas o volume do Windows (normalmente
+                    // C:) fica selecionado. Outros discos são opcionais e o usuário
+                    // pode marcá-los individualmente ou usar "Todos os discos".
+                    IsChecked = isSys,
                     Margin = new Thickness(0, 5, 0, 5),
                     FontSize = 13,
                     Foreground = System.Windows.Media.Brushes.White,
@@ -1921,24 +2092,29 @@ namespace KitLugia.GUI.Pages
 
         private async void LoadPortableApps()
         {
+            if (_portableLoadInProgress) return;
+            _portableLoadInProgress = true;
             int generation = _lifecycleGeneration;
-            // Escopo do scan: overlay dentro da pagina (mesmo padrao do
-            // ConfirmOverlay). Cancelar no overlay aborta sem tocar na lista.
-            var scope = await ShowPortableScopeAsync();
-            if (generation != _lifecycleGeneration || !IsLoaded) return;
-            if (scope == null)
-            {
-                if (PortableLoadingPanel != null) PortableLoadingPanel.Visibility = Visibility.Collapsed;
-                return;
-            }
-
-            if (PortableLoadingPanel != null) PortableLoadingPanel.Visibility = Visibility.Visible;
-            if (PortableList != null) PortableList.ItemsSource = null;
-            if (PortableLoadingPanel != null) PortableLoadingPanel.Progress = "Lendo índice MFT dos volumes (1ª vez ~15s)...";
-
             CancellationTokenSource? loadCts = null;
             try
             {
+                // O seletor aparece apenas enquanto ainda nao existe resultado
+                // valido. Alternar abas internas preserva o scan concluido.
+                var scope = await ShowPortableScopeAsync();
+                if (generation != _lifecycleGeneration || !IsLoaded) return;
+                if (scope == null) return;
+
+                _portableScanCompleted = false;
+
+                if (PortableLoadingPanel != null)
+                {
+                    PortableLoadingPanel.Message = "Analisando aplicativos port\u00e1teis";
+                    PortableLoadingPanel.Subtitle = "Lendo o \u00edndice NTFS e identificando pastas com execut\u00e1veis";
+                    PortableLoadingPanel.Progress = "Preparando a leitura dos volumes...";
+                    PortableLoadingPanel.Visibility = Visibility.Visible;
+                }
+                if (PortableList != null) PortableList.ItemsSource = null;
+
                 var previousCts = _portableCts;
                 loadCts = new CancellationTokenSource();
                 _portableCts = loadCts;
@@ -1967,6 +2143,10 @@ namespace KitLugia.GUI.Pages
 
                 token.ThrowIfCancellationRequested();
                 if (generation != _lifecycleGeneration || !IsLoaded) return;
+
+                // Marca a deteccao como concluida antes da extracao dos icones:
+                // icones sao enriquecimento visual e nao devem provocar outro scan.
+                _portableScanCompleted = true;
 
                 PortableCollection = new ObservableCollection<PortableDetectedViewModel>(
                     apps.Select(a => new PortableDetectedViewModel(a)));
@@ -2004,6 +2184,19 @@ namespace KitLugia.GUI.Pages
                 }
                 if (generation == _lifecycleGeneration && IsLoaded && PortableLoadingPanel != null)
                     PortableLoadingPanel.Visibility = Visibility.Collapsed;
+                _portableLoadInProgress = false;
+
+                // Se a pagina foi descarregada e reutilizada enquanto o seletor
+                // antigo ainda aguardava resposta, Loaded pode ter ocorrido antes
+                // deste finally. Nesse caso, retome uma unica vez agora que a
+                // tentativa antiga liberou o estado de carregamento.
+                if (generation != _lifecycleGeneration && IsLoaded &&
+                    MainTabs.SelectedItem is TabItem selectedTab &&
+                    selectedTab.Header?.ToString()?.Contains("Portáteis", StringComparison.OrdinalIgnoreCase) == true &&
+                    !_portableScanCompleted)
+                {
+                    Dispatcher.BeginInvoke(new Action(LoadPortableApps), DispatcherPriority.Loaded);
+                }
             }
         }
 
@@ -2209,142 +2402,286 @@ namespace KitLugia.GUI.Pages
         {
             if (_junkItems == null) return;
 
-            JunkItemsList.ItemsSource = null;
-            JunkItemsList.ItemsSource = _junkItems;
+            var visibleItems = GetVisibleJunkItems();
+            // Trocar ItemsSource diretamente evita desmontar e recriar todos os
+            // cards/controles filhos em cada filtro ou refresh.
+            JunkItemsList.ItemsSource = visibleItems;
 
             bool hasItems = _junkItems.Count > 0;
             if (JunkSection != null) JunkSection.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
             if (JunkEmptySection != null) JunkEmptySection.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
             if (TxtMaxCleanupInfo != null)
                 TxtMaxCleanupInfo.Text = hasItems
-                    ? $"{_junkItems.Count} app(s) com resíduos pendentes"
+                    ? $"{visibleItems.Count} de {_junkItems.Count} app(s) • {_junkItems.Sum(j => j.Files.Count)} arquivo(s) • {_junkItems.Sum(j => j.Registry.Count)} chave(s)/valor(es)"
                     : "Nenhum resíduo pendente";
             UpdateJunkCleanCount();
+        }
+
+        private List<LeftoverJunkItem> GetVisibleJunkItems()
+        {
+            if (_junkItems == null) return new List<LeftoverJunkItem>();
+            string query = TxtSearchJunk?.Text?.Trim() ?? "";
+            return string.IsNullOrWhiteSpace(query)
+                ? _junkItems.ToList()
+                : _junkItems.Where(j => j.AppName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || j.Files.Any(f => f.Path.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    || j.Registry.Any(r => r.Path.Contains(query, StringComparison.OrdinalIgnoreCase))).ToList();
+        }
+
+        private void TxtSearchJunk_TextChanged(object sender, TextChangedEventArgs e) => RefreshJunkList();
+
+        private async void BtnJunkOpenLocation_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button button || button.Tag is not JunkDetailItem item) return;
+            try
+            {
+                if (item.IsFile)
+                {
+                    if (Directory.Exists(item.Path))
+                        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{item.Path}\"") { UseShellExecute = true });
+                    else if (File.Exists(item.Path))
+                        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{item.Path}\"") { UseShellExecute = true });
+                    else
+                        MessageBox.Show("Este caminho não existe mais. Atualize a lista de resíduos.", "Localização indisponível", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
+                bool copied = await TrySetClipboardTextAsync(item.DisplayPath);
+                Process.Start(new ProcessStartInfo("regedit.exe") { UseShellExecute = true });
+                if (TxtMaxCleanupStatus != null)
+                    TxtMaxCleanupStatus.Text = copied
+                        ? "Caminho do Registro copiado. O Editor do Registro foi aberto."
+                        : "O Editor do Registro foi aberto, mas a área de transferência estava ocupada. Copie o caminho manualmente: " + item.DisplayPath;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("BtnJunkOpenLocation_Click", ex.Message);
+                MessageBox.Show($"Não foi possível abrir a localização.\n\n{ex.Message}", "Aviso", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private static Task<bool> TrySetClipboardTextAsync(string text)
+        {
+            // Clipboard.SetText pode bloquear a thread WPF enquanto outro processo
+            // mantém o clipboard aberto. Tenta em uma STA descartável, com backoff.
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    for (int attempt = 0; attempt < 6; attempt++)
+                    {
+                        try
+                        {
+                            Clipboard.SetText(text);
+                            completion.TrySetResult(true);
+                            return;
+                        }
+                        catch (COMException ex) when (unchecked((uint)ex.HResult) == 0x800401D0)
+                        {
+                            if (attempt == 5) break;
+                            Thread.Sleep(100 + attempt * 100);
+                        }
+                    }
+                    completion.TrySetResult(false);
+                }
+                catch (Exception ex) { completion.TrySetException(ex); }
+            })
+            {
+                IsBackground = true,
+                Name = "KitLugia-Clipboard-STA"
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            return completion.Task;
+        }
+
+        private void PersistJunkItems()
+        {
+            if (_junkItems == null) return;
+            LeftoverJunkManager.Save(_junkItems.Select(j => new LeftoverJunkEntry
+            {
+                AppName = j.AppName,
+                InstallLocation = j.InstallLocation,
+                Date = j.Date,
+                LeftoverFiles = j.Files.Where(f => !f.IsHeuristic).Select(f => f.Path).ToList(),
+                LeftoverRegistry = j.Registry.Where(r => !r.IsHeuristic).Select(r => r.Path).ToList(),
+                HeuristicFiles = j.Files.Where(f => f.IsHeuristic).Select(f => f.Path).ToList(),
+                HeuristicRegistry = j.Registry.Where(r => r.IsHeuristic).Select(r => r.Path).ToList(),
+                BaselineFileCount = j.BaselineFileCount,
+                BaselineRegistryCount = j.BaselineRegistryCount
+            }).ToList());
         }
 
         private void UpdateJunkCleanCount()
         {
             if (_junkItems == null || BtnMaxClean == null) return;
-            int totalSelected = _junkItems.Sum(j => j.SelectedCount);
+            int totalSelected = GetVisibleJunkItems().Sum(j => j.SelectedCount);
             BtnMaxClean.Content = totalSelected > 0
                 ? $"\U0001F5D1 Limpar Selecionados ({totalSelected})"
                 : "\U0001F5D1 Limpar Selecionados (0)";
             BtnMaxClean.IsEnabled = totalSelected > 0;
         }
 
-        private void LoadJunkItems()
+        private bool _junkLoading;
+
+        private async void LoadJunkItems()
         {
-            _junkItems = new List<LeftoverJunkItem>();
+            if (_junkLoading) return;
+            _junkLoading = true;
+            int generation = _lifecycleGeneration;
             if (TxtMaxCleanupInfo != null) TxtMaxCleanupInfo.Text = "Carregando...";
             try
             {
-                var entries = LeftoverJunkManager.Load();
-                foreach (var e in entries)
+                // JSON, montagem dos detalhes e classificação de segurança não
+                // precisam ocupar a thread WPF. Só a publicação da lista fica na UI.
+                var items = await Task.Run(() =>
                 {
-                    var item = new LeftoverJunkItem
+                    var loaded = new List<LeftoverJunkItem>();
+                    var entries = LeftoverJunkManager.Load();
+                    // Um app pode ter sido reinstalado depois de gerar um registro
+                    // de resíduos. Nunca ofereça para apagar arquivos/chaves que
+                    // agora pertencem a uma instalação ativa (caso DDU encontrado
+                    // na auditoria de 04/12).
+                    var installedPrograms = RegistryProgramFactory.GetInstalledPrograms();
+                    var installedNames = installedPrograms
+                        .Select(p => p.DisplayName)
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var installedLocations = installedPrograms
+                        .Select(p => NormalizeInstallPath(p.InstallLocation))
+                        .Where(p => p.Length > 0)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach (var e in entries)
                     {
-                        AppName = e.AppName,
-                        Date = e.Date,
-                        BaselineFileCount = e.BaselineFileCount,
-                        BaselineRegistryCount = e.BaselineRegistryCount,
-                        Files = e.LeftoverFiles.Select(f => new JunkDetailItem
+                        string entryLocation = NormalizeInstallPath(e.InstallLocation);
+                        bool currentlyInstalled = installedNames.Contains(e.AppName) ||
+                            (entryLocation.Length > 0 && installedLocations.Contains(entryLocation));
+                        var item = new LeftoverJunkItem
                         {
-                            Path = f,
-                            IsFile = true,
-                            CanDelete = true,
-                            Safety = CleanupSafety.Moderate,
-                            IsSelected = true
-                        }).ToList(),
-                        Registry = e.LeftoverRegistry.Select(r => new JunkDetailItem
+                            AppName = e.AppName,
+                            InstallLocation = e.InstallLocation,
+                            Date = e.Date,
+                            IsCurrentlyInstalled = currentlyInstalled,
+                            BaselineFileCount = e.BaselineFileCount,
+                            BaselineRegistryCount = e.BaselineRegistryCount,
+                            Files = e.LeftoverFiles.Select(f => new JunkDetailItem
+                            {
+                                Path = f,
+                                IsFile = true,
+                                CanDelete = true,
+                                Safety = CleanupSafety.Moderate,
+                                IsSelected = true
+                            }).ToList(),
+                            Registry = e.LeftoverRegistry.Select(r => new JunkDetailItem
+                            {
+                                Path = r,
+                                IsFile = false,
+                                CanDelete = true,
+                                Safety = CleanupSafety.Moderate,
+                                IsSelected = true
+                            }).ToList()
+                        };
+                        // Heuristic items são pós-scan e permanecem desmarcados.
+                        foreach (var hf in e.HeuristicFiles)
                         {
-                            Path = r,
-                            IsFile = false,
-                            CanDelete = true,
-                            Safety = CleanupSafety.Moderate,
-                            IsSelected = true
-                        }).ToList()
-                    };
-                    // Load heuristic items (post-scan only, lower confidence)
-                    foreach (var hf in e.HeuristicFiles)
-                    {
-                        item.Files.Add(new JunkDetailItem
+                            item.Files.Add(new JunkDetailItem
+                            {
+                                Path = hf, IsFile = true, CanDelete = true,
+                                Safety = CleanupSafety.Moderate, IsSelected = false,
+                                IsHeuristic = true
+                            });
+                        }
+                        foreach (var hr in e.HeuristicRegistry)
                         {
-                            Path = hf, IsFile = true, CanDelete = true,
-                            Safety = CleanupSafety.Moderate, IsSelected = false,
-                            IsHeuristic = true
-                        });
+                            item.Registry.Add(new JunkDetailItem
+                            {
+                                Path = hr, IsFile = false, CanDelete = true,
+                                Safety = CleanupSafety.Moderate, IsSelected = false,
+                                IsHeuristic = true
+                            });
+                        }
+                        ReclassifyJunkItem(item);
+                        if (currentlyInstalled)
+                        {
+                            foreach (var detail in item.Files.Concat(item.Registry))
+                            {
+                                detail.CanDelete = false;
+                                detail.Safety = CleanupSafety.Uncertain;
+                                detail.IsSelected = false;
+                            }
+                        }
+                        loaded.Add(item);
                     }
-                    foreach (var hr in e.HeuristicRegistry)
-                    {
-                        item.Registry.Add(new JunkDetailItem
-                        {
-                            Path = hr, IsFile = false, CanDelete = true,
-                            Safety = CleanupSafety.Moderate, IsSelected = false,
-                            IsHeuristic = true
-                        });
-                    }
-                    // Reclassify for safety (heuristic items remain unselected)
-                    ReclassifyJunkItem(item);
-                    _junkItems.Add(item);
+                    return loaded;
+                });
+
+                if (generation != _lifecycleGeneration || !IsLoaded)
+                {
+                    _junkLoaded = false;
+                    return;
                 }
+                _junkItems = items;
                 RefreshJunkList();
             }
             catch (Exception ex)
             {
                 Logger.LogError("LoadJunkItems", ex.Message);
                 if (TxtMaxCleanupInfo != null) TxtMaxCleanupInfo.Text = $"Erro: {ex.Message}";
+                _junkLoaded = false;
             }
+            finally
+            {
+                _junkLoading = false;
+            }
+        }
+
+        private static string NormalizeInstallPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            try { return Path.GetFullPath(path.Trim().Trim('"')).TrimEnd('\\', '/'); }
+            catch { return ""; }
         }
 
         private static void ReclassifyJunkItem(LeftoverJunkItem item)
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            string temp = Environment.GetFolderPath(Environment.SpecialFolder.InternetCache);
-            string tempPath = Environment.GetEnvironmentVariable("TEMP") ?? "";
-            string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-
             foreach (var f in item.Files)
             {
-                // Confirmed items (pre-scan baseline) are always deletable and safe
-                if (!f.IsHeuristic)
-                {
-                    f.CanDelete = true;
-                    f.IsSelected = true;
-                    f.Safety = CleanupSafety.Safe;
-                    continue;
-                }
-
-                string fl = f.Path.ToLowerInvariant();
-                if (fl.Contains("\\temp\\") || fl.Contains(tempPath.ToLowerInvariant()))
-                { f.Safety = CleanupSafety.Safe; f.CanDelete = true; f.IsSelected = true; }
-                else if (fl.StartsWith(localAppData.ToLowerInvariant()))
-                { f.Safety = CleanupSafety.Moderate; f.CanDelete = true; f.IsSelected = true; }
-                else if (fl.StartsWith(appData.ToLowerInvariant()))
-                { f.Safety = CleanupSafety.Moderate; f.CanDelete = true; f.IsSelected = true; }
-                else if (fl.StartsWith(programData.ToLowerInvariant()))
-                { f.Safety = CleanupSafety.Uncertain; f.CanDelete = false; f.IsSelected = false; }
-                else
-                { f.Safety = CleanupSafety.Moderate; f.CanDelete = true; f.IsSelected = true; }
+                f.Safety = DeepUninstaller.ClassifyFileSafety(item.AppName, item.InstallLocation, f.Path);
+                // Pastas-pai do fornecedor podem conter dados de vários produtos
+                // (ex.: Roaming\Rizonesoft com Chromin, Edgemin e Firemin). Mesmo
+                // que o caminho esteja em Roaming, não permita apagar o contêiner
+                // inteiro como se fosse exclusivo do app desinstalado.
+                if (Directory.Exists(f.Path) && IsSharedAppDataContainer(item.AppName, f.Path))
+                    f.Safety = CleanupSafety.Uncertain;
+                f.CanDelete = f.Safety != CleanupSafety.Uncertain;
+                f.IsSelected = !f.IsHeuristic && f.Safety == CleanupSafety.Safe
+                    && DeepUninstallSettings.SelectLeftoversByDefault;
             }
 
             foreach (var r in item.Registry)
             {
-                // Confirmed items (pre-scan baseline) are always deletable and safe
-                if (!r.IsHeuristic)
-                {
-                    r.CanDelete = true;
-                    r.IsSelected = true;
-                    r.Safety = CleanupSafety.Safe;
-                    continue;
-                }
-
-                string lower = r.Path.ToLowerInvariant();
-                if (lower.StartsWith("hkey_local_machine") || lower.StartsWith("hklm"))
-                { r.Safety = CleanupSafety.Uncertain; r.CanDelete = false; r.IsSelected = false; }
-                else
-                { r.Safety = CleanupSafety.Moderate; r.CanDelete = true; r.IsSelected = true; }
+                r.Safety = DeepUninstaller.ClassifyRegistrySafety(item.AppName, item.InstallLocation, r.Path);
+                r.CanDelete = r.Safety != CleanupSafety.Uncertain;
+                r.IsSelected = !r.IsHeuristic && r.Safety == CleanupSafety.Safe
+                    && DeepUninstallSettings.SelectLeftoversByDefault;
             }
+        }
+
+        private static bool IsSharedAppDataContainer(string appName, string path)
+        {
+            try
+            {
+                string leaf = Path.GetFileName(path.TrimEnd('\\', '/'));
+                if (leaf.Length > 0 && (leaf.Contains(appName, StringComparison.OrdinalIgnoreCase) ||
+                    appName.Contains(leaf, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+
+                // Basta confirmar dois diretórios filhos: o caminho é um
+                // contêiner compartilhado, não um resíduo exclusivo.
+                return Directory.EnumerateDirectories(path).Take(2).Count() >= 2;
+            }
+            catch { return false; }
         }
 
         private void JunkCardHeader_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -2356,8 +2693,9 @@ namespace KitLugia.GUI.Pages
         private void BtnMaxSelectAll_Click(object sender, RoutedEventArgs e)
         {
             if (_junkItems == null) return;
-            bool anyUnselected = _junkItems.Any(j => j.SelectedCount < j.TotalSelectableCount);
-            foreach (var item in _junkItems)
+            var visibleItems = GetVisibleJunkItems();
+            bool anyUnselected = visibleItems.Any(j => j.SelectedCount < j.TotalSelectableCount);
+            foreach (var item in visibleItems)
             {
                 foreach (var f in item.Files) { if (f.CanDelete) f.IsSelected = anyUnselected; }
                 foreach (var r in item.Registry) { if (r.CanDelete) r.IsSelected = anyUnselected; }
@@ -2371,12 +2709,13 @@ namespace KitLugia.GUI.Pages
             _isAppOperation = true;
             try
             {
-                var toDeleteFiles = _junkItems
+                var visibleItems = GetVisibleJunkItems();
+                var toDeleteFiles = visibleItems
                     .SelectMany(j => j.Files.Where(f => f.IsSelected && f.CanDelete))
                     .Select(f => f.Path)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                var toDeleteReg = _junkItems
+                var toDeleteReg = visibleItems
                     .SelectMany(j => j.Registry.Where(r => r.IsSelected && r.CanDelete))
                     .Select(r => r.Path)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -2399,7 +2738,7 @@ namespace KitLugia.GUI.Pages
                 // A limpeza em lote cobre varios apps, entao o nome vai resumido
                 // em vez de vazio — o historico mostrava "(sem nome)" e ficava
                 // impossivel saber o que tinha sido limpo.
-                var nomes = _junkItems
+                var nomes = visibleItems
                     .Select(j => j.AppName)
                     .Where(n => !string.IsNullOrWhiteSpace(n))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -2414,35 +2753,27 @@ namespace KitLugia.GUI.Pages
                 await Task.Run(() => DeepUninstaller.PerformCleanup(toDeleteFiles, toDeleteReg, result, displayName: rotuloLote, ct: cleanupCts.Token, forceToRecycleBin: true));
 
                 // Remove deleted paths from junk entries and persist
-                var fileSet = new HashSet<string>(toDeleteFiles, StringComparer.OrdinalIgnoreCase);
-                var regSet = new HashSet<string>(toDeleteReg, StringComparer.OrdinalIgnoreCase);
-
                 for (int i = _junkItems.Count - 1; i >= 0; i--)
                 {
                     var item = _junkItems[i];
-                    item.Files.RemoveAll(f => fileSet.Contains(f.Path) && f.CanDelete);
-                    item.Registry.RemoveAll(r => regSet.Contains(r.Path) && r.CanDelete);
+                    item.Files.RemoveAll(f => toDeleteFiles.Contains(f.Path, StringComparer.OrdinalIgnoreCase)
+                        && f.CanDelete && !File.Exists(f.Path) && !Directory.Exists(f.Path));
+                    item.Registry.RemoveAll(r => toDeleteReg.Contains(r.Path, StringComparer.OrdinalIgnoreCase)
+                        && r.CanDelete && !DeepUninstaller.RegistryItemStillExists(r.Path));
 
                     if (item.Files.Count == 0 && item.Registry.Count == 0)
                         _junkItems.RemoveAt(i);
                 }
 
                 // Persist updated junk list (only items with remaining leftovers)
-                var toSave = _junkItems.Select(j => new LeftoverJunkEntry
-                {
-                    AppName = j.AppName,
-                    Date = j.Date,
-                    LeftoverFiles = j.Files.Select(f => f.Path).ToList(),
-                    LeftoverRegistry = j.Registry.Select(r => r.Path).ToList()
-                }).ToList();
-                LeftoverJunkManager.Save(toSave);
+                PersistJunkItems();
 
                 RefreshJunkList();
 
                 if (TxtMaxCleanupStatus != null)
                     TxtMaxCleanupStatus.Text = $"{result.FilesDeleted + result.RegistryDeleted} item(ns) limpos";
 
-                if (result.Errors.Count > 0)
+                if (result.Errors.Count > 0 || result.DeleteErrors.Count > 0 || result.FilesKept.Count > 0)
                     MessageBox.Show($"Erros ao limpar:\n{string.Join("\n", result.Errors.Take(5))}",
                         "Aviso", MessageBoxButton.OK, MessageBoxImage.Warning);
                 else
@@ -2490,27 +2821,28 @@ namespace KitLugia.GUI.Pages
                     });
                     await Task.Run(() => DeepUninstaller.PerformCleanup(selectedFiles, selectedReg, result, displayName: item.AppName, ct: cleanupCts.Token, progress: junkProgress, forceToRecycleBin: true));
 
-                    item.Files.RemoveAll(f => selectedFiles.Contains(f.Path));
-                    item.Registry.RemoveAll(r => selectedReg.Contains(r.Path));
+                    // Remove from the UI only after verifying the item really disappeared.
+                    // Cancelled Recycle Bin operations, backup failures and ACL errors remain
+                    // visible so the user can retry or inspect them.
+                    item.Files.RemoveAll(f => selectedFiles.Contains(f.Path, StringComparer.OrdinalIgnoreCase)
+                        && !File.Exists(f.Path) && !Directory.Exists(f.Path));
+                    item.Registry.RemoveAll(r => selectedReg.Contains(r.Path, StringComparer.OrdinalIgnoreCase)
+                        && !DeepUninstaller.RegistryItemStillExists(r.Path));
 
                     if (item.Files.Count == 0 && item.Registry.Count == 0)
                         _junkItems.RemoveAt(index);
 
                     // Persist
-                    var toSave = _junkItems.Select(j => new LeftoverJunkEntry
-                    {
-                        AppName = j.AppName,
-                        Date = j.Date,
-                        LeftoverFiles = j.Files.Select(f => f.Path).ToList(),
-                        LeftoverRegistry = j.Registry.Select(r => r.Path).ToList()
-                    }).ToList();
-                    LeftoverJunkManager.Save(toSave);
+                    PersistJunkItems();
 
                     RefreshJunkList();
 
-                    int total = selectedFiles.Count + selectedReg.Count;
-                    MessageBox.Show($"{item.AppName}: {total} item(ns) limpos.",
-                        "Concluído", MessageBoxButton.OK, MessageBoxImage.Information);
+                    int removed = selectedFiles.Count + selectedReg.Count
+                        - item.Files.Count(f => selectedFiles.Contains(f.Path, StringComparer.OrdinalIgnoreCase))
+                        - item.Registry.Count(r => selectedReg.Contains(r.Path, StringComparer.OrdinalIgnoreCase));
+                    MessageBox.Show($"{item.AppName}: {removed} item(ns) removido(s). Os itens que falharam ou foram cancelados continuam na lista.",
+                        removed > 0 ? "Limpeza concluída" : "Nenhum item removido", MessageBoxButton.OK,
+                        removed > 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
                 }
                 catch (Exception ex)
                 {
@@ -3155,6 +3487,7 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
                 var entry = new LeftoverJunkEntry
                 {
                     AppName = appName,
+                InstallLocation = _reviewProgramContext?.InstallLocation ?? "",
                     Date = DateTime.Now,
                     LeftoverFiles = remainingFiles,
                     LeftoverRegistry = remainingReg
@@ -3410,6 +3743,90 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
             }
         }
 
+        private void BloatwareListViewItem_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is ListViewItem item)
+            {
+                item.IsSelected = true;
+                item.Focus();
+            }
+        }
+
+        private BloatwareApp? GetSelectedBloatware(object sender)
+        {
+            if (sender is MenuItem menuItem)
+            {
+                if (menuItem.DataContext is BloatwareApp vm) return vm;
+                if (menuItem.Tag is BloatwareApp tagVm) return tagVm;
+                if (menuItem.Parent is ContextMenu cm && cm.PlacementTarget is FrameworkElement fe && fe.DataContext is BloatwareApp placementVm)
+                    return placementVm;
+            }
+            return BloatwareList?.SelectedItem as BloatwareApp;
+        }
+
+        private void MenuBloatwareRun_Click(object sender, RoutedEventArgs e)
+        {
+            var app = GetSelectedBloatware(sender);
+            if (app == null) return;
+
+            if (string.IsNullOrWhiteSpace(app.Aumid))
+            {
+                MessageBox.Show($"O pacote de \"{app.DisplayName}\" não expõe um identificador de aplicativo (AUMID) para inicialização.",
+                    "Aplicativo não inicializável", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            try
+            {
+                // Apps empacotados devem ser iniciados pelo AppsFolder/AUMID; não
+                // tente adivinhar um .exe dentro do WindowsApps (permissões/alias).
+                Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{app.Aumid}") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("MenuBloatwareRun_Click", ex.ToString());
+                MessageBox.Show($"Não foi possível abrir {app.DisplayName}.\n\n{ex.Message}",
+                    "Falha ao abrir aplicativo", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void MenuBloatwareCopyName_Click(object sender, RoutedEventArgs e)
+        {
+            var app = GetSelectedBloatware(sender);
+            if (app != null && !string.IsNullOrWhiteSpace(app.DisplayName))
+                Clipboard.SetDataObject(app.DisplayName);
+        }
+
+        private void MenuBloatwareCopyPackage_Click(object sender, RoutedEventArgs e)
+        {
+            var app = GetSelectedBloatware(sender);
+            if (app != null && !string.IsNullOrWhiteSpace(app.PackageName))
+                Clipboard.SetDataObject(app.PackageName);
+        }
+
+        private void MenuBloatwareCopyAumid_Click(object sender, RoutedEventArgs e)
+        {
+            var app = GetSelectedBloatware(sender);
+            if (app == null) return;
+            if (string.IsNullOrWhiteSpace(app.Aumid))
+            {
+                MessageBox.Show($"Não há AUMID disponível para {app.DisplayName}.",
+                    "Identificador indisponível", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            Clipboard.SetDataObject(app.Aumid);
+        }
+
+        private void MenuBloatwareRemove_Click(object sender, RoutedEventArgs e)
+        {
+            var app = GetSelectedBloatware(sender);
+            if (app == null || !app.IsInstalled) return;
+
+            // Reutiliza exatamente o fluxo de confirmação, remoção profunda,
+            // verificação de resíduos e atualização da lista do botão REMOVER.
+            BtnBloatwareAction_Click(new Button { Tag = app }, new RoutedEventArgs());
+        }
+
         private ProgramViewModel? GetSelectedProgram(object sender)
         {
             if (sender is MenuItem menuItem)
@@ -3477,8 +3894,8 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
 
                     return DeepUninstaller.RunUninstallPhaseAsync(
                         r, program.DisplayName, uninstCmd,
-                        program.InstallLocation, program.Publisher, program.DisplayIcon, quiet, progress, captureBaseline: true,
-                        quietUninstallString: program.QuietUninstallString);
+                        program.InstallLocation, program.Publisher, program.DisplayIcon, createRestorePoint: false, progress: progress, captureBaseline: true,
+                        quietUninstallString: program.QuietUninstallString, preferSilent: quiet);
                 });
 
                 if (ProgramsLoadingPanel != null) ProgramsLoadingPanel.Progress = "";
@@ -3783,6 +4200,7 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
         #region Logs de Limpeza (aba Logs)
 
         private bool _cleanupLogsLoaded;
+        private bool _cleanupLogsLoading;
 
         private sealed class CleanupLogItem
         {
@@ -3795,27 +4213,45 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
 
         private static string CleanupLogsDir => Path.Combine(DeepUninstallSettings.PersistentRoot, "Logs");
 
-        private void LoadCleanupLogs()
+        private async void LoadCleanupLogs()
         {
+            if (_cleanupLogsLoading) return;
+            _cleanupLogsLoading = true;
+            int generation = _lifecycleGeneration;
+            TxtLogsInfo.Text = "Carregando logs...";
             try
             {
-                var items = new List<CleanupLogItem>();
-                long totalBytes = 0;
-                if (Directory.Exists(CleanupLogsDir))
+                // Listagem, FileInfo e leitura das primeiras 60 linhas de cada
+                // log são I/O; faça tudo fora da UI thread.
+                var result = await Task.Run(() =>
                 {
-                    // O nome ja e yyyyMMdd_HHmmss: ordenacao lexicografica = cronologica
-                    foreach (var path in Directory.GetFiles(CleanupLogsDir, "cleanup_*.log")
-                                                 .OrderByDescending(p => p, StringComparer.OrdinalIgnoreCase))
+                    var items = new List<CleanupLogItem>();
+                    long totalBytes = 0;
+                    if (Directory.Exists(CleanupLogsDir))
                     {
-                        try
+                        // O nome ja e yyyyMMdd_HHmmss: ordenacao lexicografica = cronologica
+                        foreach (var path in Directory.GetFiles(CleanupLogsDir, "cleanup_*.log")
+                                                     .OrderByDescending(p => p, StringComparer.OrdinalIgnoreCase))
                         {
-                            var fi = new FileInfo(path);
-                            totalBytes += fi.Length;
-                            items.Add(BuildCleanupLogItem(path, fi));
+                            try
+                            {
+                                var fi = new FileInfo(path);
+                                totalBytes += fi.Length;
+                                items.Add(BuildCleanupLogItem(path, fi));
+                            }
+                            catch { /* arquivo sumiu no meio do listing — ignora */ }
                         }
-                        catch { /* arquivo sumiu no meio do listing — ignora */ }
                     }
+                    return (Items: items, TotalBytes: totalBytes);
+                });
+
+                if (generation != _lifecycleGeneration || !IsLoaded)
+                {
+                    _cleanupLogsLoaded = false;
+                    return;
                 }
+                var items = result.Items;
+                long totalBytes = result.TotalBytes;
 
                 LogsList.ItemsSource = items;
                 TxtLogsInfo.Text = items.Count == 0
@@ -3836,6 +4272,11 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
             {
                 Logger.LogError("LoadCleanupLogs", ex.ToString());
                 TxtLogsInfo.Text = "Erro ao listar logs: " + ex.Message;
+                _cleanupLogsLoaded = false;
+            }
+            finally
+            {
+                _cleanupLogsLoading = false;
             }
         }
 
@@ -4096,6 +4537,16 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
         private bool _isSelected = true;
 
         public string Path { get; set; } = "";
+        public string DisplayPath
+        {
+            get
+            {
+                const string sharedPrefix = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs\#VALUE#";
+                return Path.StartsWith(sharedPrefix, StringComparison.OrdinalIgnoreCase)
+                    ? "SharedDLLs value: " + Path[sharedPrefix.Length..]
+                    : Path;
+            }
+        }
         public bool IsFile { get; set; }
         public bool CanDelete { get; set; } = true;
         public CleanupSafety Safety { get; set; } = CleanupSafety.Moderate;
@@ -4111,8 +4562,8 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
             ? "Heurístico — encontrado apenas após desinstalação (menor confiança)"
             : Safety switch
             {
-                CleanupSafety.Safe => "Seguro — confirmado no pré-scan",
-                CleanupSafety.Moderate => "Provável — confirmado no pré-scan",
+                CleanupSafety.Safe => "Vínculo forte com o aplicativo; caminho específico",
+                CleanupSafety.Moderate => "Correspondência provável; revise antes de remover",
                 _ => "Informativo — não recomendado deletar"
             };
 
@@ -4132,7 +4583,9 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
         private bool _isExpanded;
 
         public string AppName { get; set; } = "";
+        public string InstallLocation { get; set; } = "";
         public DateTime Date { get; set; }
+        public bool IsCurrentlyInstalled { get; set; }
         public string DateString => Date.ToString("g");
         public string ExpandIcon => IsExpanded ? "\u25BC" : "\u25B6";
 
@@ -4183,6 +4636,8 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
             UninstallString = program.UninstallString;
             QuietUninstallString = program.QuietUninstallString;
             InstallDate = program.InstallDate;
+            InstallDateSource = program.InstallDateSource;
+            InstallDateLoading = string.IsNullOrWhiteSpace(program.InstallDate);
             EstimatedSize = program.EstimatedSize;
             DisplayIcon = program.DisplayIcon;
             AboutUrl = program.AboutUrl;
@@ -4198,6 +4653,8 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
         private string _displayVersion = "";
         private string _installLocation = "";
         private string _installDate = "";
+        private string _installDateSource = "";
+        private bool _installDateLoading;
         private string _estimatedSize = "";
         private BitmapSource? _icon;
         private string _sortMeta = "";
@@ -4245,6 +4702,18 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
         {
             get => _installDate;
             set { if (_installDate == value) return; _installDate = value; OnPropertyChanged(nameof(InstallDate)); }
+        }
+
+        public string InstallDateSource
+        {
+            get => _installDateSource;
+            set { if (_installDateSource == value) return; _installDateSource = value; OnPropertyChanged(nameof(InstallDateSource)); }
+        }
+
+        public bool InstallDateLoading
+        {
+            get => _installDateLoading;
+            set { if (_installDateLoading == value) return; _installDateLoading = value; OnPropertyChanged(nameof(InstallDateLoading)); }
         }
 
         public string EstimatedSize

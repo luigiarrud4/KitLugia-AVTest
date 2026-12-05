@@ -35,10 +35,12 @@
             <!-- 2. &#xC1;REA DE SA&#xCD;DA (Output) -->
             <ScrollViewer x:Name="ConsoleScroller" Grid.Row="1" Background="Transparent" 
                           VerticalScrollBarVisibility="Hidden" Margin="5">
-                <TextBlock x:Name="TxtOutput" 
-                           FontFamily="Consolas" FontSize="16" 
-                           Foreground="#00FF00" TextWrapping="Wrap" 
-                           Text="Inicializando sistema..."/>
+                <TextBox x:Name="TxtOutput" IsReadOnly="True" AcceptsReturn="True"
+                         Background="Transparent" BorderThickness="0"
+                         FontFamily="Consolas" FontSize="14"
+                         Foreground="#00FF00" CaretBrush="#00FF00"
+                         TextWrapping="Wrap" VerticalScrollBarVisibility="Hidden"
+                         Text="Inicializando sistema..."/>
             </ScrollViewer>
 
             <!-- 3. &#xC1;REA DE ENTRADA (Input) -->

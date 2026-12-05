@@ -278,6 +278,7 @@ namespace KitLugia.GUI.Services
 
         public static void SetProcessPagePriority(IntPtr handle, int pagePriority)
         {
+            AdaptiveProcessMemoryController.NotifyExternalPriorityChange(handle);
             if (_pagePrioProbe == 2) return;
             TrySetNtdllClass(handle, ProcessPagePriority, pagePriority, ref _pagePrioProbe, "Page priority");
         }
@@ -365,6 +366,7 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public static void SetThreadMemoryPriority(IntPtr processHandle, uint priority)
         {
+            AdaptiveProcessMemoryController.NotifyExternalPriorityChange(processHandle);
             ConditionalLog.Try("SetThreadMemoryPriority", () =>
             {
                 var memPrio = new MEMORY_PRIORITY_INFORMATION { MemoryPriority = priority };
@@ -1185,6 +1187,7 @@ namespace KitLugia.GUI.Services
         public bool IslcAutoTune { get; set; } = true;
         public long IslcLastCleanMB { get; set; } = 0; // Standby List no ultimo clean
         public DateTime IslcLastCleanTime { get; set; } = DateTime.MinValue;
+        private DateTime _islcLastAttemptTime = DateTime.MinValue;
         public int IslcCleanCount { get; set; } = 0; // quantas vezes limpos
 
         // --- Standby: os tres criterios que faltavam (ver docs/ISLC_VS_KITLUGIA_COMPARISON.md) ---
@@ -6042,10 +6045,10 @@ private static void RescueOrphanedBoostState()
                 // Intervalo minimo: o ISLC nao tem (a protecao dele e emergente e
                 // so vale se o purge funcionou, o que nem sempre e verdade).
                 if (IslcMinIntervalSeconds > 0 &&
-                    IslcLastCleanTime != DateTime.MinValue &&
-                    (DateTime.Now - IslcLastCleanTime).TotalSeconds < IslcMinIntervalSeconds)
+                    _islcLastAttemptTime != DateTime.MinValue &&
+                    (DateTime.Now - _islcLastAttemptTime).TotalSeconds < IslcMinIntervalSeconds)
                 {
-                    int restante = (int)Math.Ceiling(IslcMinIntervalSeconds - (DateTime.Now - IslcLastCleanTime).TotalSeconds);
+                    int restante = (int)Math.Ceiling(IslcMinIntervalSeconds - (DateTime.Now - _islcLastAttemptTime).TotalSeconds);
                     IslcLastSkipReason = $"intervalo mínimo ({restante}s)";
                     return;
                 }
@@ -6073,13 +6076,15 @@ private static void RescueOrphanedBoostState()
                 {
                     try
                     {
-                        // Reconfere o intervalo dentro da task: entre a checagem acima e o inicio
-                    // desta task outro ciclo pode ter limpado a standby e definido
-                    // IslcLastCleanTime. A guarda _isPurgingStandby ja impede dois
+                    // Reconfere o intervalo dentro da task: entre a checagem acima e o inicio
+                    // desta task outro ciclo pode ter iniciado uma tentativa e definido
+                    // _islcLastAttemptTime. A guarda _isPurgingStandby ja impede dois
                     // purges simultaneos; aqui so evita o segundo logo em seguida.
-                    if (IslcMinIntervalSeconds > 0 && IslcLastCleanTime != DateTime.MinValue &&
-                        (DateTime.Now - IslcLastCleanTime).TotalSeconds < IslcMinIntervalSeconds)
+                    if (IslcMinIntervalSeconds > 0 && _islcLastAttemptTime != DateTime.MinValue &&
+                        (DateTime.Now - _islcLastAttemptTime).TotalSeconds < IslcMinIntervalSeconds)
                         return;
+
+                    _islcLastAttemptTime = DateTime.Now;
 
                         bool ok = KitLugia.Core.MemoryOptimizer.TryPurgeStandbyList(out int ntStatus);
                         IslcLastNtStatus = ntStatus;
@@ -6087,8 +6092,6 @@ private static void RescueOrphanedBoostState()
                         // Mede o DEPOIS: so conta se a standby realmente caiu.
                         bool leuDepois = KitLugia.Core.MemoryOptimizer.TryGetStandbyListSizeMB(out long standbyDepois);
                         KitLugia.Core.MemoryOptimizer.TryGetFreePagesMB(out long freeDepois);
-
-                        IslcLastCleanTime = DateTime.Now;
 
                         if (!ok)
                         {
@@ -6106,6 +6109,7 @@ private static void RescueOrphanedBoostState()
 
                         if (leuDepois && standbyDepois < standbyAntes)
                         {
+                            IslcLastCleanTime = DateTime.Now;
                             // Seguro sem Interlocked: a guarda _isPurgingStandby
                             // garante um purge por vez.
                             IslcCleanCount++;
@@ -6420,6 +6424,7 @@ private static void RescueOrphanedBoostState()
             }
 
             StopRamLimiterTimer();
+            AdaptiveProcessMemoryController.Shutdown();
             
             foreach (var job in _cpuJobObjects.Values)
                 Win32Api.CloseHandle(job);
@@ -6797,7 +6802,7 @@ private static void RescueOrphanedBoostState()
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _memPrioPendingByName =
             new(System.StringComparer.OrdinalIgnoreCase);
 
-        private void LogTrimOcasional(ProcessRamLimit limit, long totalRamMB, int limpos)
+        private void LogTrimOcasional(ProcessRamLimit limit, long totalRamMB, int limpos, string? detalhePorPid = null)
         {
             limit.TrimCountSinceLog++;
             var agora = DateTime.Now;
@@ -6807,10 +6812,14 @@ private static void RescueOrphanedBoostState()
             limit.TrimCountSinceLog = 0;
             limit.LastTrimLogTime = agora;
 
-            KitLugia.Core.Logger.Log(
+            KitLugia.Core.Logger.LogOnce(
+                $"ramlimit|direct-trim|{limit.ProcessName}",
                 $"⚡ RAM Limiter DIRETO: {limit.ProcessName} em {totalRamMB} MB (limite {limit.LimitMB} MB) → " +
-                $"esvaziado em {limpos} processo(s)." +
-                (acumulados > 1 ? $" [+{acumulados - 1} corte(s) nos últimos {TrimLogWindow.TotalMinutes:F0} min]" : ""));
+                $"esvaziado seletivamente em {limpos} processo(s)." +
+                (string.IsNullOrWhiteSpace(detalhePorPid) ? "" : $" PID/WS: {detalhePorPid}.") +
+                (acumulados > 1 ? $" [+{acumulados - 1} corte(s) nos últimos {TrimLogWindow.TotalMinutes:F0} min]" : ""),
+                heartbeatSeconds: (int)TrimLogWindow.TotalSeconds,
+                signature: "trim-direto");
         }
 
         /// <summary>
@@ -6834,10 +6843,13 @@ private static void RescueOrphanedBoostState()
             _memPrioLoggedByName[nome] = agora;
             _memPrioPendingByName[nome] = 0;
 
-            KitLugia.Core.Logger.Log(
+            KitLugia.Core.Logger.LogOnce(
+                $"ramlimit|memory-priority|{nome}",
                 $"🧠 RAM Limiter: '{nome}' com prioridade de memória MUITO BAIXA (descarte preferencial)." +
                 (total > 1 ? $" [{total} reaplicação(ões) nesta janela de {MemPrioLogWindow.TotalMinutes:F0} min]" : "") +
-                (KitLugia.Core.Logger.VerboseCheckLogs ? $"_instances={total}" : ""));
+                (KitLugia.Core.Logger.VerboseCheckLogs ? $"_instances={total}" : ""),
+                heartbeatSeconds: (int)MemPrioLogWindow.TotalSeconds,
+                signature: "very-low-priority");
         }
 
         /// <summary>
@@ -6870,30 +6882,50 @@ private static void RescueOrphanedBoostState()
             KitLugia.Core.Logger.Log($"💾 Limite de RAM definido: {key} → {limitMB} MB ({(enabled ? "ativo" : "inativo")})");
         }
 
+        public enum ProcessRamMode { Direct, Governor, Adaptive }
+
+        public ProcessRamMode GetProcessRamMode(string processName)
+        {
+            string key = processName.ToLowerInvariant().Replace(".exe", "");
+            if (!_processRamLimits.TryGetValue(key, out var limit)) return ProcessRamMode.Direct;
+            if (limit.AdaptiveMode) return ProcessRamMode.Adaptive;
+            return limit.DirectMode ? ProcessRamMode.Direct : ProcessRamMode.Governor;
+        }
+
+        /// <summary>Ciclo Direto → Cérebro → Adaptativo (azul) → Direto.</summary>
+        public ProcessRamMode CycleProcessRamMode(string processName)
+        {
+            string key = processName.ToLowerInvariant().Replace(".exe", "");
+            if (!_processRamLimits.TryGetValue(key, out var limit)) return ProcessRamMode.Direct;
+            var next = GetProcessRamMode(key) switch
+            {
+                ProcessRamMode.Direct => ProcessRamMode.Governor,
+                ProcessRamMode.Governor => ProcessRamMode.Adaptive,
+                ProcessRamMode.Adaptive => ProcessRamMode.Direct,
+                _ => ProcessRamMode.Direct
+            };
+            if (next != ProcessRamMode.Adaptive)
+            {
+                AdaptiveProcessMemoryController.RestoreProcessName(key);
+                limit.AdaptivePressureActive = false;
+            }
+            limit.DirectMode = next == ProcessRamMode.Direct;
+            limit.AdaptiveMode = next == ProcessRamMode.Adaptive;
+            SaveProcessLimits();
+            KitLugia.Core.Logger.Log($"💾 '{key}' modo RAM: {next}.");
+            return next;
+        }
+
+        // Compatibilidade com chamadores antigos: true = Direto; false = outro modo.
+        public bool ToggleProcessRamDirectMode(string processName)
+            => CycleProcessRamMode(processName) == ProcessRamMode.Direct;
+
         public ProcessEngineConfig? GetProcessEngineConfig(string processName)
         {
             string key = processName.ToLowerInvariant().Replace(".exe", "");
             if (_processRamLimits.TryGetValue(key, out var limit))
                 return limit.EngineConfig;
             return null;
-        }
-
-        /// <summary>
-        /// Alterna o modo DIRETO (estilo Firemin) de um limite: true = o kit só obedece
-        /// (passou do valor, esvazia); false = governador com verificações. Persiste no JSON.
-        /// </summary>
-        public bool ToggleProcessRamDirectMode(string processName)
-        {
-            string key = processName.ToLowerInvariant().Replace(".exe", "");
-            if (_processRamLimits.TryGetValue(key, out var limit))
-            {
-                limit.DirectMode = !limit.DirectMode;
-                SaveProcessLimits();
-                KitLugia.Core.Logger.Log(
-                    $"💾 '{key}' modo {(limit.DirectMode ? "DIRETO ⚡ (obedece o valor, estilo Firemin)" : "GOVERNADOR 🧠 (com verificações)")}.");
-                return limit.DirectMode;
-            }
-            return false;
         }
 
         public void SetProcessEngineConfig(string processName, ProcessEngineConfig config)
@@ -6912,6 +6944,19 @@ private static void RescueOrphanedBoostState()
         public void RemoveProcessRamLimit(string processName)
         {
             string key = processName.ToLowerInvariant().Replace(".exe", "");
+            AdaptiveProcessMemoryController.RestoreProcessName(key);
+            if (_processRamLimits.TryGetValue(key, out var existing))
+            {
+                var running = Process.GetProcessesByName(key);
+                try
+                {
+                    if (existing.WorkingSetCeilingApplied)
+                        foreach (var process in running) ReleaseWorkingSetCeiling(process, existing);
+                    if (existing.MemPriorityApplied)
+                        ApplyMemPriority(running, Win32Api.MEMORY_PRIORITY_NORMAL);
+                }
+                finally { foreach (var process in running) try { process.Dispose(); } catch { } }
+            }
             _processRamLimits.TryRemove(key, out _);
             SaveProcessLimits();
         }
@@ -7001,6 +7046,41 @@ private static void RescueOrphanedBoostState()
             return any;
         }
 
+        /// <summary>
+        /// Seleciona instâncias individualmente, priorizando as que superam o mínimo
+        /// configurado/seguro. Se o grupo continua acima do alvo, os PIDs menores também
+        /// entram como fallback: um navegador pode distribuir 500 MB por vários renderers
+        /// abaixo de 80/200 MB, e ignorá-los todos impediria qualquer limpeza.
+        /// O mínimo ordena a preferência; não é uma barreira que bloqueia o alvo agregado.
+        /// EmptyWorkingSet não garante manter esse mínimo após o trim.
+        /// </summary>
+        private static System.Diagnostics.Process[] GetProcessTrimCandidates(
+            System.Diagnostics.Process[] processes,
+            System.Collections.Generic.Dictionary<int, long> wsByPid,
+            long minimumProcessMB)
+        {
+            return processes
+                .Where(proc => wsByPid.TryGetValue(proc.Id, out long ws) && ws > 0)
+                .OrderByDescending(proc => wsByPid.TryGetValue(proc.Id, out long ws) && ws > minimumProcessMB)
+                .ThenByDescending(proc => wsByPid.TryGetValue(proc.Id, out long ws) ? ws : 0)
+                .ToArray();
+        }
+
+        private static long MeasureTotalWorkingSetMB(System.Diagnostics.Process[] processes)
+        {
+            long total = 0;
+            foreach (var proc in processes)
+            {
+                try
+                {
+                    proc.Refresh();
+                    total += proc.WorkingSet64 / (1024 * 1024);
+                }
+                catch { }
+            }
+            return total;
+        }
+
         private void ApplyProcessRamLimits()
         {
             if (_processRamLimits.IsEmpty) return;
@@ -7018,6 +7098,8 @@ private static void RescueOrphanedBoostState()
             {
                 if (!limit.Enabled)
                 {
+                    AdaptiveProcessMemoryController.RestoreProcessName(limit.ProcessName);
+                    limit.AdaptivePressureActive = false;
                     // Desligar o limite na TELA precisa desfazer o que ele aplicou no PROCESSO.
                     // Sem isto, o teto de working set ficava grudado mesmo com o limite off.
                     if (limit.WorkingSetCeilingApplied)
@@ -7027,6 +7109,13 @@ private static void RescueOrphanedBoostState()
                         finally { foreach (var p in vivos) try { p.Dispose(); } catch { } }
                         KitLugia.Core.Logger.Log($"🧹 RAM Limiter: '{limit.ProcessName}' desativado — teto de memória liberado.");
                     }
+                    if (limit.MemPriorityApplied)
+                    {
+                        var vivos = Process.GetProcessesByName(limit.ProcessName);
+                        try { ApplyMemPriority(vivos, Win32Api.MEMORY_PRIORITY_NORMAL); }
+                        finally { foreach (var p in vivos) try { p.Dispose(); } catch { } }
+                        limit.MemPriorityApplied = false;
+                    }
                     continue;
                 }
 
@@ -7035,6 +7124,7 @@ private static void RescueOrphanedBoostState()
                     var processes = Process.GetProcessesByName(limit.ProcessName);
                     if (processes.Length == 0)
                     {
+                        AdaptiveProcessMemoryController.RestoreProcessName(limit.ProcessName);
                         limit.LastKnownMB = 0;
                         limit.ConsecutiveTrimCount = 0;
                         limit.IsForeground = false;
@@ -7066,8 +7156,11 @@ private static void RescueOrphanedBoostState()
                     limit.IsForeground = anyForeground;
                     if (totalRamMB > limit.PeakRamMB) limit.PeakRamMB = totalRamMB;
 
-                    // Nao trimma se esta em foreground
-                    if (anyForeground)
+                    // Modos Direto/Governador pausam em foreground. O Adaptativo ainda
+                    // precisa passar pelo controlador para registrar a amostra e, se já
+                    // havia reduzido a prioridade antes do alt-tab, restaurá-la agora.
+                    // O próprio shouldDeprioritize continua exigindo !anyForeground.
+                    if (anyForeground && !limit.AdaptiveMode)
                     {
                         foreach (var proc in processes) try { proc.Dispose(); } catch { }
                         continue;
@@ -7115,6 +7208,60 @@ private static void RescueOrphanedBoostState()
 
                     bool exceedsLimit = totalRamMB > limit.LimitMB;
 
+                    // 🔵 MODO ADAPTATIVO: não força trim nem aplica hard limit.
+                    // Só sinaliza páginas como BELOW_NORMAL quando o alvo foi excedido
+                    // E o objeto nativo do Windows sinaliza baixa memória física.
+                    // Cada instância é identificada por PID + creation time e o valor
+                    // original é restaurado quando a pressão termina/desativa.
+                    if (limit.AdaptiveMode)
+                    {
+                        if (limit.WorkingSetCeilingApplied)
+                            foreach (var proc in processes) ReleaseWorkingSetCeiling(proc, limit);
+                        if (limit.MemPriorityApplied)
+                        {
+                            // Encerra o estado legado antes de capturar a prioridade
+                            // original do modo adaptativo; evita salvar VERY_LOW como baseline.
+                            ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL);
+                            limit.MemPriorityApplied = false;
+                        }
+                        bool lowPressure = AdaptiveProcessMemoryController.IsSystemUnderLowMemoryPressure();
+                        bool shouldDeprioritize = exceedsLimit && lowPressure && !anyForeground;
+                        int applied = 0;
+                        foreach (var proc in processes)
+                        {
+                            uint pid = unchecked((uint)proc.Id);
+                            long individualWsMB = wsByPid.TryGetValue(proc.Id, out long sampledWsMB) ? sampledWsMB : 0;
+                            // O alvo agregado dispara o modo, mas cada PID precisa ter
+                            // consumo próprio relevante para receber a dica de prioridade.
+                            bool individualExceedsFloor = individualWsMB > limit.GetEffectiveMinMB();
+                            bool managedByGameBoost = _boostTargets.ContainsKey(pid) || _throttledProcesses.Contains(pid);
+                            bool customMemoryPriority = limit.EngineConfig != null &&
+                                ((limit.EngineConfig.PagePriorityLevel > 0 && limit.EngineConfig.PagePriorityLevel != Win32Api.MEMORY_PRIORITY_NORMAL) ||
+                                 (limit.EngineConfig.ThreadMemoryPriority > 0 && limit.EngineConfig.ThreadMemoryPriority != Win32Api.MEMORY_PRIORITY_NORMAL));
+                            if (AdaptiveProcessMemoryController.Update(proc, limit.ProcessName,
+                                    shouldDeprioritize && individualExceedsFloor && !managedByGameBoost && !customMemoryPriority))
+                                applied++;
+                        }
+
+                        limit.AdaptivePressureActive = shouldDeprioritize && applied > 0;
+                        KitLugia.Core.Logger.LogOnce(
+                            $"ramlimit|adaptive|{limit.ProcessName}",
+                            $"🔵 RAM Limiter Adaptativo: {limit.ProcessName} · WS {totalRamMB} MB / alvo {limit.LimitMB} MB · " +
+                            $"commit {commitMB} MB · pressão {(lowPressure ? "baixa memória" : "normal")}" +
+                            $" · prioridade reversível {(limit.AdaptivePressureActive ? "aplicada" : "não necessária/gerenciada por outro motor")}",
+                            heartbeatSeconds: 900,
+                            signature: $"{shouldDeprioritize}|{limit.ProcessName}|{limit.LimitMB}",
+                            minChangeIntervalSeconds: 300);
+
+                        foreach (var proc in processes) try { proc.Dispose(); } catch { }
+                        continue;
+                    }
+                    else if (limit.AdaptivePressureActive)
+                    {
+                        AdaptiveProcessMemoryController.RestoreProcessName(limit.ProcessName);
+                        limit.AdaptivePressureActive = false;
+                    }
+
                     // VERY_LOW: o Windows descarta as páginas DESTE processo primeiro quando
                     // precisa de RAM — contém sem forçar fault. Custo zero, sem rajada de disco.
                     // Aplicado 1x ao exceder; devolvido a NORMAL ao normalizar.
@@ -7140,10 +7287,10 @@ private static void RescueOrphanedBoostState()
 
                     if (exceedsLimit && cooldownPassed)
                     {
-                        // ── MODO DIRETO (estilo Firemin): passou do valor, limpa. ──
-                        // Sem idle/storm/piso: EmptyWorkingSet em todas as instâncias +
-                        // VERY_LOW. Proteções que ficam: nunca em foreground (já pulado acima)
-                        // e cooldown mínimo de 2 s (não gira em loop insano).
+                        // ── MODO DIRETO original do KitLugia: passou do valor, limpa o grupo. ──
+                        // Mantém o comportamento histórico: esvazia todas as instâncias do
+                        // executável configurado. Não usa piso nem seleção individual por PID.
+                        // Proteções: nunca em foreground e cooldown mínimo de 2 s.
                         if (limit.DirectMode)
                         {
                             TimeSpan diretoCd = TimeSpan.FromMilliseconds(Math.Max(2000, _ramLimiterIntervalMs));
@@ -7274,10 +7421,14 @@ private static void RescueOrphanedBoostState()
                         bool esvaziou = false;
                         if (idle && freeRamMB >= FreeRamParaEsvaziarMB)
                         {
-                            // IDLE + RAM livre: esvazia (vai p/ standby, barato) e põe o teto
-                            // para segurar o recrescimento. É o ciclo do Firemin.
-                            foreach (var proc in processes)
+                            // IDLE + RAM livre: esvazia somente instâncias individualmente
+                            // acima do piso seguro, começando pelas maiores. Não penaliza
+                            // subprocessos pequenos só porque o total do navegador excedeu.
+                            var candidatos = GetProcessTrimCandidates(processes, wsByPid, limit.GetEffectiveMinMB());
+                            long totalAposTrimMB = totalRamMB;
+                            foreach (var proc in candidatos)
                             {
+                                if (totalAposTrimMB <= limit.LimitMB) break;
                                 IntPtr he = IntPtr.Zero;
                                 try
                                 {
@@ -7286,6 +7437,7 @@ private static void RescueOrphanedBoostState()
                                     {
                                         tocados.Add(proc.Id);
                                         esvaziou = true;
+                                        totalAposTrimMB = MeasureTotalWorkingSetMB(processes);
                                     }
                                 }
                                 catch { }
@@ -8199,6 +8351,9 @@ private static void RescueOrphanedBoostState()
                 {
                     if (!string.IsNullOrEmpty(limit.ProcessName) && limit.LimitMB > 0)
                     {
+                        // O modo Adaptativo tem precedência se um JSON parcialmente gravado
+                        // trouxer as duas flags; os campos legados DirectMode continuam válidos.
+                        if (limit.AdaptiveMode) limit.DirectMode = false;
                         _processRamLimits[limit.ProcessName] = limit;
                         loadedCount++;
                         KitLugia.Core.Logger.Log($"   ✅ {limit.ProcessName}: {limit.LimitMB}MB (Enabled: {limit.Enabled})");
@@ -8557,11 +8712,15 @@ private static void RescueOrphanedBoostState()
             public DateTime LastFaultTime { get; set; } = DateTime.MinValue; // quando mediu
             public double LastFaultsPerSec { get; set; } = 0; // faults/s do último ciclo
             public double BaselineFaultsPerSec { get; set; } = 0; // "normal" do app (storm = 5x isso)
-            // ── Modo DIRETO (estilo Firemin) ──
-            // Governador = com verificações (idle/storm/piso). Direto = o kit só obedece:
-            // passou do limite → EmptyWorkingSet + VERY_LOW, sem idle/storm/piso.
-            // Proteções mínimas que ficam nos dois: nunca em foreground + cooldown.
+            // ── Modo DIRETO (comportamento original do KitLugia) ──
+            // Passou do alvo agregado: percorre todas as instâncias do executável e chama
+            // EmptyWorkingSet em cada PID acessível. Sem seleção/piso individual por PID.
+            // Mantém proteção de foreground, prioridade VERY_LOW e cooldown mínimo de 2 s.
             public bool DirectMode { get; set; } = false;
+            // Modo novo, independente dos modos legados. Se true, DirectMode é ignorado.
+            public bool AdaptiveMode { get; set; } = false;
+            [System.Text.Json.Serialization.JsonIgnore]
+            public bool AdaptivePressureActive { get; set; } = false;
 
             // ── Controle de log ──
             // O Modo DIRETO esvazia e o app volta a crescer, entao o ciclo oscila em torno

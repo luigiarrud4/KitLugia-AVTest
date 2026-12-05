@@ -66,42 +66,25 @@ namespace KitLugia.GUI.Pages
                     () => { var r = SystemTweaks.DisablePowerThrottling(); return r.Success; },
                     () => { var r = SystemTweaks.EnablePowerThrottling(); return r.Success; }),
 
-                new("Core Parking", "Mantém todos os cores CPU ativos sem desligar nenhum.", "Performance (CPU)", "SystemTweaks",
+                new("Core Parking (plano AC)", "Ajusta o Core Parking mínimo do plano de energia ativo para 100% somente na tomada; salva o valor original.", "Performance (CPU)", "SystemTweaks",
                     () => SystemTweaks.CheckGamingLatencyStatus()["CoreParking"],
                     () => { var r = SystemTweaks.DisableCoreParking(); return r.Success; },
-                    () => {
-                        try {
-                            string[] keys = { @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\0cc5b647-c1df-4637-891a-dec35c318583", @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c8-3b32988b1dd4\ea4be0c1-7c65-46f8-8c17-f298766665d9" };
-                            foreach (var k in keys) { using var rk = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(k, true); rk?.DeleteValue("ValueMax", false); rk?.DeleteValue("ValueMin", false); }
-                            return true;
-                        } catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
-                    }),
+                    () => SystemTweaks.RevertGamingLatencyProfile().Success),
 
-                new("Timer Coalescing", "Desativa coalescência de timers para maior precisão.", "Performance (CPU)", "SystemTweaks",
+                new("Timer Coalescing (legado)", "Desativado no Kit: a chave CoalescingTimerInterval não é um controle público universal de input lag.", "Performance (CPU)", "SystemTweaks",
                     () => SystemTweaks.CheckGamingLatencyStatus()["TimerCoalescing"],
                     () => { var r = SystemTweaks.DisableTimerCoalescing(); return r.Success; },
-                    () => {
-                        try { using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", true); k?.DeleteValue("CoalescingTimerInterval", false); return true; }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
-                    }),
+                    () => false),
 
-                new("Win32 Priority Separation", "Ajusta prioridade de processos em foreground para gaming.", "Performance (CPU)", "SystemTweaks",
-                    () => SystemTweaks.CheckGamingLatencyStatus()["Win32PrioritySeparation"],
-                    () => { var r = SystemTweaks.ApplyFullGamingLatencyProfile(0x26); return r.Success; },
-                    () => { var r = SystemTweaks.SetWin32PrioritySeparation(2); return r.Success; }),
-
-                new("Global Timer Resolution", "Permite que aplicações solicitem timers de 1ms para baixa latência.", "Performance (CPU)", "SystemTweaks",
+                new("Global Timer Resolution (legado)", "Desativado no Kit: desde Windows 10 2004, timeBeginPeriod é por processo; esta chave não cria resolução global.", "Performance (CPU)", "SystemTweaks",
                     () => SystemTweaks.CheckGamingLatencyStatus()["GlobalTimerResolution"],
                     () => { var r = SystemTweaks.EnableGlobalTimerResolution(); return r.Success; },
-                    () => {
-                        try { using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power", true); k?.DeleteValue("GlobalTimerResolutionRequests", false); return true; }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
-                    }),
+                    () => false),
 
-                new("System Responsiveness (Gaming)", "Define responsividade do sistema para máxima performance em jogos.", "Performance (CPU)", "SystemTweaks",
+                new("System Responsiveness (Gaming — legado)", "Desativado no Kit: SystemResponsiveness=0 não garante menor input lag nem prioridade máxima.", "Performance (CPU)", "SystemTweaks",
                     () => SystemTweaks.CheckGamingLatencyStatus()["SystemResponsiveness"],
                     () => { var r = SystemTweaks.SetSystemResponsivenessGaming(); return r.Success; },
-                    () => { Microsoft.Win32.Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20, Microsoft.Win32.RegistryValueKind.DWord); return true; }),
+                    () => false),
 
                 new("Timer Resolution (HPET)", "Otimiza timer resolution para baixa latência via BCD.", "Performance (CPU)", "SystemTweaks",
                     () => SystemTweaks.IsTimerResolutionOptimized(),
@@ -148,10 +131,10 @@ namespace KitLugia.GUI.Pages
                     () => { SystemTweaks.DisableNDU(); return true; },
                     () => { SystemTweaks.EnableNDU(); return true; }),
 
-                new("System Responsiveness (Padrão)", "Define SystemResponsiveness para 20 (padrão balanceado).", "Performance (CPU)", "SystemTweaks",
-                    () => !SystemTweaks.CheckGamingLatencyStatus()["SystemResponsiveness"],
-                    () => { SystemTweaks.OptimizeSystemResponsiveness(); return true; },
-                    () => SystemTweaks.RevertGamingLatencyProfile().Success),
+                new("System Responsiveness (legado)", "O Kit não grava esse valor automaticamente; preserve a configuração atual do Windows.", "Performance (CPU)", "SystemTweaks",
+                    () => false,
+                    () => false,
+                    () => false),
 
                 // ===== GPU =====
                 new("Multi-Plane Overlay (MPO)", "Desativa MPO para corrigir flickering e stuttering em GPUs.", "Performance (GPU)", "SystemTweaks",
@@ -566,10 +549,10 @@ namespace KitLugia.GUI.Pages
                     () => { SystemTweaks.ToggleFastShutdown(); return true; },
                     () => { SystemTweaks.ToggleFastShutdown(); return true; }),
 
-                new("Input Queue (Keyboard/Mouse)", "Aumenta buffer de dados de teclado e mouse (30 vs 100).", "Outros", "SystemTweaks",
+                new("Input Queue (legado)", "Desativado no Kit: reduzir os buffers não reduz latência comprovadamente e pode descartar eventos.", "Outros", "SystemTweaks",
                     () => SystemTweaks.CheckGamingLatencyStatus()["InputQueue"],
                     () => { var r = SystemTweaks.OptimizeInputQueue(); return r.Success; },
-                    () => SystemTweaks.RevertGamingLatencyProfile().Success),
+                    () => false),
 
                 new("GPU MSI Mode", "Força MSI (Message Signaled Interrupts) na GPU.", "Outros", "SystemTweaks",
                     () => false,

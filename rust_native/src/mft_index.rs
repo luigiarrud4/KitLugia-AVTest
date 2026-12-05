@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::feather_index::mapped::MappedFile;
 use crate::mft::{
@@ -582,12 +583,12 @@ fn scan_folder_sizes_indexed_at(
 
 /// `dir_override` existe para os testes: aponta os `.klmft` para um diretorio
 /// temporario em vez de `%LOCALAPPDATA%\KitLugia\mftidx`.
-fn scan_volume_indexed_at(
+fn load_or_scan_volume_data_at(
     root: &str,
     prefixes: &[Vec<u16>],
     progress: ProgressFn,
     dir_override: Option<&Path>,
-) -> Result<Vec<u8>, i32> {
+) -> Result<VolumeData, i32> {
     let device = volume_device(root);
     let h = match open_handle(&device) {
         Ok(h) => h,
@@ -599,12 +600,10 @@ fn scan_volume_indexed_at(
     }
     let Some(journal) = journal else {
         // Sem journal: nao da' pra provar frescor -> scan puro.
-        let data = scan_volume_data(root, progress)?;
-        return emit_blob(&data, prefixes);
+        return scan_volume_data(root, progress);
     };
     let Some(dir) = dir_override.map(|d| d.to_path_buf()).or_else(index_dir) else {
-        let data = scan_volume_data(root, progress)?;
-        return emit_blob(&data, prefixes);
+        return scan_volume_data(root, progress);
     };
     let path = index_path_in(&dir, root);
 
@@ -673,16 +672,442 @@ fn scan_volume_indexed_at(
                 if let Some(cb) = progress {
                     unsafe { cb(1, 0, 0) };
                 }
-                return emit_blob(&data, prefixes);
+                return Ok(data);
             }
         }
     }
 
     // Miss/stale: scan completo e regrava o indice.
     let data = scan_volume_data(root, progress)?;
-    let blob = emit_blob(&data, prefixes)?;
     let _ = write_index(&path, &data, &journal);
-    Ok(blob)
+    Ok(data)
+}
+
+fn scan_volume_indexed_at(
+    root: &str,
+    prefixes: &[Vec<u16>],
+    progress: ProgressFn,
+    dir_override: Option<&Path>,
+) -> Result<Vec<u8>, i32> {
+    let data = load_or_scan_volume_data_at(root, prefixes, progress, dir_override)?;
+    emit_blob(&data, prefixes)
+}
+
+// Compact result returned to C#: no MFT entry array or name pool crosses the
+// FFI boundary. The offsets address UTF-16 code units in `strings`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PortableCandidateRaw {
+    pub prefix_index: u32,
+    pub exe_top_count: u32,
+    pub non_installer_exe_count: u32,
+    pub dll_count: u32,
+    pub file_count: u32,
+    pub flags: u32, // bit 0 = has uninstaller, bit 1 = has config file
+    pub total_bytes: u64,
+    pub main_exe_size: u64,
+    pub last_write: u64,
+    pub folder_name_offset: u32,
+    pub folder_name_len: u32,
+    pub main_exe_offset: u32,
+    pub main_exe_len: u32,
+}
+
+#[repr(C)]
+pub struct PortableCandidateResultRaw {
+    pub entries: *mut PortableCandidateRaw,
+    pub entries_len: usize,
+    pub strings: *mut u16,
+    pub strings_len: usize,
+    pub prefix_status: *mut i32,
+    pub prefix_count: usize,
+    pub status: i32, // 0 = complete, -3 = cancelled (partial results retained)
+}
+
+struct PortableCandidateOwned {
+    raw: PortableCandidateRaw,
+    folder_name: String,
+    main_exe_relative: String,
+}
+
+fn read_wide_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut value = Vec::new();
+    for i in 0..32768usize {
+        let unit = unsafe { *ptr.add(i) };
+        if unit == 0 {
+            return String::from_utf16(&value).ok();
+        }
+        value.push(unit);
+    }
+    None
+}
+
+fn parse_prefix_paths(value: &str) -> Vec<Vec<u16>> {
+    let mut result = Vec::new();
+    for raw in value.split(';') {
+        let mut path = Vec::new();
+        for component in raw.split('/') {
+            if !component.is_empty() {
+                path.extend(component.encode_utf16());
+                path.push(b'/' as u16);
+            }
+        }
+        if !path.is_empty() {
+            path.pop();
+        }
+        result.push(path);
+    }
+    if result.is_empty() {
+        result.push(Vec::new());
+    }
+    result
+}
+
+fn parse_name_set(value: &str) -> HashSet<String> {
+    value
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn entry_name(data: &VolumeData, entry: &Entry) -> String {
+    let start = entry.name_off as usize;
+    let end = start.saturating_add(entry.name_len as usize);
+    data.pool
+        .get(start..end)
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default()
+}
+
+fn portable_children(data: &VolumeData, rec: u32) -> Option<&[Entry]> {
+    let rec = rec as usize;
+    let start = *data.start.get(rec + 1)? as usize;
+    let end = *data.start.get(rec + 2)? as usize;
+    if start > end || end > data.entries.len() {
+        return None;
+    }
+    Some(&data.entries[start..end])
+}
+
+fn portable_skip_name(name: &str, names: &HashSet<String>) -> bool {
+    name.starts_with('.') || names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+fn portable_is_installer(name: &str) -> bool {
+    [
+        "setup",
+        "install",
+        "uninstall",
+        "vcredist",
+        "dotnet",
+        "dxsetup",
+        "directx",
+        "oemsetup",
+        "autorun",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn portable_is_config(name: &str) -> bool {
+    name.eq_ignore_ascii_case("appsettings.json")
+        || name.eq_ignore_ascii_case("settings.ini")
+        || name.to_ascii_lowercase().ends_with(".conf")
+}
+
+fn portable_cancelled(cancel: *const AtomicI32) -> bool {
+    !cancel.is_null() && unsafe { (*cancel).load(Ordering::Relaxed) != 0 }
+}
+
+fn analyze_portable_candidate(
+    data: &VolumeData,
+    prefix_index: usize,
+    rec: u32,
+    folder_name: String,
+    subtree_skip: &HashSet<String>,
+    cancel: *const AtomicI32,
+) -> Option<PortableCandidateOwned> {
+    let mut exe_top_count = 0u32;
+    let mut non_installer_exe_count = 0u32;
+    let mut dll_count = 0u32;
+    let mut file_count = 0u32;
+    let mut total_bytes = 0u64;
+    let mut main_exe_size = 0u64;
+    let mut main_exe_relative = String::new();
+    let mut has_uninstaller = false;
+    let mut has_config = false;
+
+    let mut stack = vec![(rec, 0usize, String::new())];
+    while let Some((current_rec, depth, relative_dir)) = stack.pop() {
+        if depth > 10 || portable_cancelled(cancel) {
+            if portable_cancelled(cancel) {
+                return None;
+            }
+            continue;
+        }
+        let children = portable_children(data, current_rec)?;
+        for child in children {
+            if child.flags & (0x2 | 0x4) != 0 {
+                continue;
+            }
+            let name = entry_name(data, child);
+            if name.is_empty() {
+                continue;
+            }
+            if child.flags & 0x1 != 0 {
+                if portable_skip_name(&name, subtree_skip) {
+                    continue;
+                }
+                let next_relative = if relative_dir.is_empty() {
+                    format!("{name}\\")
+                } else {
+                    format!("{relative_dir}{name}\\")
+                };
+                stack.push((child.rec, depth + 1, next_relative));
+                continue;
+            }
+
+            total_bytes = total_bytes.saturating_add(child.size);
+            file_count = file_count.saturating_add(1);
+            if name.to_ascii_lowercase().ends_with(".dll") {
+                dll_count = dll_count.saturating_add(1);
+            } else if name.to_ascii_lowercase().ends_with(".exe") {
+                if depth == 0 {
+                    exe_top_count = exe_top_count.saturating_add(1);
+                }
+                if name
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("unins"))
+                {
+                    has_uninstaller = true;
+                }
+                if !portable_is_installer(&name) {
+                    non_installer_exe_count = non_installer_exe_count.saturating_add(1);
+                    if child.size > main_exe_size {
+                        main_exe_size = child.size;
+                        main_exe_relative = if relative_dir.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{relative_dir}{name}")
+                        };
+                    }
+                }
+            }
+            if portable_is_config(&name) {
+                has_config = true;
+            }
+        }
+    }
+
+    let self_idx = data.rec_to_idx.get(rec as usize).copied().unwrap_or(-1);
+    let last_write = if self_idx >= 0 {
+        data.entries
+            .get(self_idx as usize)
+            .map(|e| e.last_write)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let flags = (has_uninstaller as u32) | ((has_config as u32) << 1);
+    Some(PortableCandidateOwned {
+        raw: PortableCandidateRaw {
+            prefix_index: prefix_index as u32,
+            exe_top_count,
+            non_installer_exe_count,
+            dll_count,
+            file_count,
+            flags,
+            total_bytes,
+            main_exe_size,
+            last_write,
+            ..PortableCandidateRaw::default()
+        },
+        folder_name,
+        main_exe_relative,
+    })
+}
+
+fn build_portable_candidates(
+    data: &VolumeData,
+    prefixes: &[Vec<u16>],
+    excluded_names: &HashSet<String>,
+    subtree_skip: &HashSet<String>,
+    cancel: *const AtomicI32,
+    progress: ProgressFn,
+) -> (Vec<PortableCandidateOwned>, Vec<i32>, bool) {
+    let prefix_recs = resolve_prefix_recs(data, prefixes);
+    let mut prefix_status = Vec::with_capacity(prefix_recs.len());
+    let mut top_level = Vec::<(usize, u32, String)>::new();
+    for (prefix_index, prefix_rec) in prefix_recs.iter().copied().enumerate() {
+        if prefix_rec == crate::mft::PREFIX_NOT_FOUND
+            || portable_children(data, prefix_rec).is_none()
+        {
+            prefix_status.push(0);
+            continue;
+        }
+        prefix_status.push(1);
+        for child in portable_children(data, prefix_rec).unwrap_or_default() {
+            if child.flags & (0x2 | 0x4) != 0 || child.flags & 0x1 == 0 {
+                continue;
+            }
+            let name = entry_name(data, child);
+            if name.is_empty() || portable_skip_name(&name, excluded_names) {
+                continue;
+            }
+            top_level.push((prefix_index, child.rec, name));
+        }
+    }
+
+    let total = top_level.len() as u64;
+    let mut candidates = Vec::new();
+    let mut cancelled = false;
+    for (index, (prefix_index, rec, name)) in top_level.into_iter().enumerate() {
+        if portable_cancelled(cancel) {
+            cancelled = true;
+            break;
+        }
+        if let Some(candidate) =
+            analyze_portable_candidate(data, prefix_index, rec, name, subtree_skip, cancel)
+        {
+            candidates.push(candidate);
+        } else if portable_cancelled(cancel) {
+            cancelled = true;
+            break;
+        }
+        if let Some(cb) = progress {
+            let done = index as u64 + 1;
+            if done == total || done % 32 == 0 {
+                unsafe { cb(2, done, total) };
+            }
+        }
+    }
+    (candidates, prefix_status, cancelled)
+}
+
+/// Runs the portable-app MFT traversal inside Rust and returns only candidate
+/// summaries. The large VolumeData and UTF-16 name pool never cross into C#.
+/// `cancel_flag` points to an aligned AtomicI32 owned by the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mft_portable_candidates_ffi(
+    volume_root: *const u16,
+    prefixes: *const u16,
+    excluded_names: *const u16,
+    subtree_skip_names: *const u16,
+    cancel_flag: *const AtomicI32,
+    progress: ProgressFn,
+    out_status: *mut i32,
+) -> *mut PortableCandidateResultRaw {
+    if out_status.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { *out_status = -1 };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(root) = read_wide_string(volume_root) else {
+            return Err(-1);
+        };
+        let Some(prefix_text) = read_wide_string(prefixes) else {
+            return Err(-1);
+        };
+        let excluded_text = read_wide_string(excluded_names).unwrap_or_default();
+        let subtree_text = read_wide_string(subtree_skip_names).unwrap_or_default();
+        let prefix_paths = parse_prefix_paths(&prefix_text);
+        let data = load_or_scan_volume_data_at(&root, &prefix_paths, progress, None)?;
+        let excluded = parse_name_set(&excluded_text);
+        let subtree = parse_name_set(&subtree_text);
+        let (mut candidates, prefix_status, cancelled) = build_portable_candidates(
+            &data,
+            &prefix_paths,
+            &excluded,
+            &subtree,
+            cancel_flag,
+            progress,
+        );
+
+        let mut strings = Vec::<u16>::new();
+        let mut entries = Vec::with_capacity(candidates.len());
+        for candidate in &mut candidates {
+            let folder: Vec<u16> = candidate.folder_name.encode_utf16().collect();
+            let folder_offset = u32::try_from(strings.len()).map_err(|_| -6)?;
+            let folder_len = u32::try_from(folder.len()).map_err(|_| -6)?;
+            strings.extend_from_slice(&folder);
+
+            let executable: Vec<u16> = candidate.main_exe_relative.encode_utf16().collect();
+            let executable_offset = u32::try_from(strings.len()).map_err(|_| -6)?;
+            let executable_len = u32::try_from(executable.len()).map_err(|_| -6)?;
+            strings.extend_from_slice(&executable);
+
+            candidate.raw.folder_name_offset = folder_offset;
+            candidate.raw.folder_name_len = folder_len;
+            candidate.raw.main_exe_offset = executable_offset;
+            candidate.raw.main_exe_len = executable_len;
+            entries.push(candidate.raw);
+        }
+        Ok((
+            entries,
+            strings,
+            prefix_status,
+            if cancelled { -3 } else { 0 },
+        ))
+    }));
+
+    let (entries, strings, prefix_status, status) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(code)) => {
+            unsafe { *out_status = code };
+            return ptr::null_mut();
+        }
+        Err(_) => {
+            unsafe { *out_status = -1000 };
+            return ptr::null_mut();
+        }
+    };
+
+    let mut entries = entries.into_boxed_slice();
+    let mut strings = strings.into_boxed_slice();
+    let mut prefix_status = prefix_status.into_boxed_slice();
+    let output = Box::new(PortableCandidateResultRaw {
+        entries: entries.as_mut_ptr(),
+        entries_len: entries.len(),
+        strings: strings.as_mut_ptr(),
+        strings_len: strings.len(),
+        prefix_status: prefix_status.as_mut_ptr(),
+        prefix_count: prefix_status.len(),
+        status,
+    });
+    std::mem::forget(entries);
+    std::mem::forget(strings);
+    std::mem::forget(prefix_status);
+    unsafe { *out_status = status };
+    Box::into_raw(output)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mft_portable_candidates_free_ffi(result: *mut PortableCandidateResultRaw) {
+    if result.is_null() {
+        return;
+    }
+    let result = unsafe { Box::from_raw(result) };
+    unsafe {
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+            result.entries,
+            result.entries_len,
+        )));
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+            result.strings,
+            result.strings_len,
+        )));
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+            result.prefix_status,
+            result.prefix_count,
+        )));
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +1137,113 @@ mod tests {
             rec_to_idx,
             record_count,
         }
+    }
+
+    fn named_entry(
+        rec: u32,
+        parent: u32,
+        name: &str,
+        size: u64,
+        flags: u16,
+        last_write: u64,
+        pool: &mut Vec<u16>,
+    ) -> Entry {
+        let encoded: Vec<u16> = name.encode_utf16().collect();
+        let name_off = pool.len() as u32;
+        pool.extend_from_slice(&encoded);
+        Entry {
+            rec,
+            parent,
+            size,
+            last_write,
+            flags,
+            name_off,
+            name_len: encoded.len() as u16,
+            name_rank: 0,
+        }
+    }
+
+    fn named_data(mut entries: Vec<Entry>, pool: Vec<u16>, record_count: usize) -> VolumeData {
+        entries.sort_unstable_by(|a, b| a.parent.cmp(&b.parent).then(a.rec.cmp(&b.rec)));
+        let (start, rec_to_idx) = rebuild_indices(&entries, record_count).unwrap();
+        VolumeData {
+            entries,
+            pool,
+            start,
+            rec_to_idx,
+            record_count,
+        }
+    }
+
+    #[test]
+    fn portable_summary_matches_mft_scanner_rules_and_skips_protected_trees() {
+        let mut pool = Vec::new();
+        let entries = vec![
+            named_entry(16, 5, "PortableTool", 0, 0x1, 123456, &mut pool),
+            named_entry(17, 16, "app.exe", 2 * 1024 * 1024, 0, 1, &mut pool),
+            named_entry(18, 16, "lib.dll", 20, 0, 1, &mut pool),
+            named_entry(19, 16, "settings.ini", 10, 0, 1, &mut pool),
+            named_entry(20, 16, "bin", 0, 0x1, 1, &mut pool),
+            named_entry(21, 20, "helper.exe", 4 * 1024 * 1024, 0, 1, &mut pool),
+            named_entry(22, 16, "cache", 0, 0x1, 1, &mut pool),
+            named_entry(23, 22, "ignored.exe", 10 * 1024 * 1024, 0, 1, &mut pool),
+            named_entry(24, 16, "hidden.exe", 5 * 1024 * 1024, 0x4, 1, &mut pool),
+            named_entry(25, 5, "node_modules", 0, 0x1, 1, &mut pool),
+            named_entry(26, 25, "not-an-app.exe", 20 * 1024 * 1024, 0, 1, &mut pool),
+        ];
+        let volume = named_data(entries, pool, 32);
+        let (found, prefix_status, cancelled) = build_portable_candidates(
+            &volume,
+            &[Vec::new()],
+            &parse_name_set("node_modules;Windows"),
+            &parse_name_set("cache;Logs"),
+            ptr::null(),
+            None,
+        );
+
+        assert!(!cancelled);
+        assert_eq!(prefix_status, vec![1]);
+        assert_eq!(found.len(), 1);
+        let candidate = &found[0];
+        assert_eq!(candidate.folder_name, "PortableTool");
+        assert_eq!(candidate.raw.exe_top_count, 1);
+        assert_eq!(candidate.raw.non_installer_exe_count, 2);
+        assert_eq!(candidate.raw.dll_count, 1);
+        assert_eq!(candidate.raw.file_count, 4);
+        assert_eq!(candidate.raw.total_bytes, 6 * 1024 * 1024 + 30);
+        assert_eq!(candidate.raw.main_exe_size, 4 * 1024 * 1024);
+        assert_eq!(candidate.main_exe_relative, "bin\\helper.exe");
+        assert_eq!(candidate.raw.last_write, 123456);
+        assert_eq!(candidate.raw.flags & 2, 2); // settings.ini
+    }
+
+    #[test]
+    fn portable_summary_honors_cancellation_and_reports_prefixes() {
+        let mut pool = Vec::new();
+        let entries = vec![
+            named_entry(16, 5, "PortableTool", 0, 0x1, 1, &mut pool),
+            named_entry(17, 16, "app.exe", 2 * 1024 * 1024, 0, 1, &mut pool),
+        ];
+        let volume = named_data(entries, pool, 24);
+        let cancel = AtomicI32::new(1);
+        let (found, prefix_status, cancelled) = build_portable_candidates(
+            &volume,
+            &[Vec::new(), "Missing".encode_utf16().collect()],
+            &HashSet::new(),
+            &HashSet::new(),
+            &cancel,
+            None,
+        );
+        assert!(cancelled);
+        assert!(found.is_empty());
+        assert_eq!(prefix_status, vec![1, 0]);
+    }
+
+    #[test]
+    fn portable_ffi_layout_is_fixed_width_on_windows_x64() {
+        assert_eq!(std::mem::size_of::<PortableCandidateRaw>(), 64);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<PortableCandidateResultRaw>(), 56);
     }
 
     #[test]

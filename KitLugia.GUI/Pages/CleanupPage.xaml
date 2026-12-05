@@ -10,8 +10,15 @@
         <StackPanel Margin="30,30,30,50" MaxWidth="1000">
 
             <TextBlock Style="{StaticResource PageTitleStyle}" Text="Limpeza de Sistema" Margin="0,0,0,6"/>
-            <TextBlock Text="Libere espa&#xE7;o removendo arquivos tempor&#xE1;rios, caches e hist&#xF3;rico de navegadores."
+            <TextBlock Text="Libere espaço removendo arquivos temporários e caches. As ferramentas de privacidade e histórico ficam separadas para você escolher o que apagar."
                        Foreground="#888" Margin="0,0,0,25"/>
+            <Border Background="{DynamicResource Surface1}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,18">
+                <StackPanel>
+                    <TextBlock Text="ANTES DE LIMPAR: SAIBA O QUE SERÁ ALTERADO" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource AccentColor}" Margin="0,0,0,6"/>
+                    <TextBlock Text="Arquivos temporários e caches podem ser recriados pelo Windows ou pelos aplicativos. Lixeira e histórico são dados pessoais: confira cada ação. A Limpeza Padrão não apaga documentos, downloads pessoais, cookies, senhas nem histórico de navegação." TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" FontSize="12"/>
+                    <TextBlock Text="Confira os caminhos, tipos de dados e exclusões descritos em cada seção. Itens em uso ou sem permissão são ignorados e informados no log." TextWrapping="Wrap" Foreground="#888" FontSize="11" Margin="0,5,0,0"/>
+                </StackPanel>
+            </Border>
 
             <!-- &#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550;&#x2550; -->
             <!-- SE&#xC7;&#xC3;O PRINCIPAL: 3 Cards de limpeza r&#xE1;pida                 -->
@@ -26,14 +33,14 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- CARD 1: Arquivos Tempor&#xE1;rios -->
-                <Button controls:HoverZoom.Enabled="False" Grid.Column="0" Height="130" Click="BtnCleanTemp_Click">
+                <Button controls:HoverZoom.Enabled="False" Grid.Column="0" Height="130" Click="BtnCleanTemp_Click" ToolTip="Alvos: TEMP e TMP do usuário atual (somente se apontarem para %LOCALAPPDATA%\Temp) e C:\Windows\Temp. Remove arquivos com mais de 1 hora; caminhos personalizados fora da lista segura, arquivos recentes, bloqueados ou sem permissão são preservados.">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
                             <Border x:Name="bdr" Style="{StaticResource CardStyle}" Padding="15">
                                 <StackPanel VerticalAlignment="Center">
                                     <TextBlock Text="&#x1F5D1;&#xFE0F;" FontSize="28" HorizontalAlignment="Center" Margin="0,0,0,8"/>
                                     <TextBlock Text="Arquivos Tempor&#xE1;rios" FontWeight="Bold" FontSize="13" Foreground="White" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="Limpa %TEMP% e Windows\Temp" FontSize="11" Foreground="#888" HorizontalAlignment="Center" Margin="0,4,0,0" TextWrapping="Wrap" TextAlignment="Center"/>
+                                    <TextBlock Text="%TEMP%, %TMP% e Windows\Temp; arquivos com mais de 1 hora" FontSize="11" Foreground="#888" HorizontalAlignment="Center" Margin="0,4,0,0" TextWrapping="Wrap" TextAlignment="Center"/>
                                 </StackPanel>
                             </Border>
                             <ControlTemplate.Triggers>
@@ -47,7 +54,7 @@
                 </Button>
 
                 <!-- CARD 2: Windows Update -->
-                <Button controls:HoverZoom.Enabled="False" Grid.Column="2" Height="130" Click="BtnCleanUpdate_Click">
+                <Button controls:HoverZoom.Enabled="False" Grid.Column="2" Height="130" Click="BtnCleanUpdate_Click" ToolTip="Alvo: C:\Windows\SoftwareDistribution\Download. Remove arquivos com mais de 24 horas. Downloads ativos/bloqueados podem permanecer; o Windows Update pode baixar novamente o conteúdo.">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
                             <Border x:Name="bdr" Style="{StaticResource CardStyle}" Padding="15">
@@ -68,14 +75,14 @@
                 </Button>
 
                 <!-- CARD 3: Shaders -->
-                <Button controls:HoverZoom.Enabled="False" Grid.Column="4" Height="130" Click="BtnCleanShaders_Click">
+                <Button controls:HoverZoom.Enabled="False" Grid.Column="4" Height="130" Click="BtnCleanShaders_Click" ToolTip="Alvos: NVIDIA\DXCache, NVIDIA\GLCache, AMD\DxCache e AMD\GLCache em LocalAppData. Remove arquivos com mais de 1 hora; shaders serão recompilados quando necessários.">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
                             <Border x:Name="bdr" Style="{StaticResource CardStyle}" Padding="15">
                                 <StackPanel VerticalAlignment="Center">
                                     <TextBlock Text="&#x1F3AE;" FontSize="28" HorizontalAlignment="Center" Margin="0,0,0,8"/>
                                     <TextBlock Text="Cache de Shaders" FontWeight="Bold" FontSize="13" Foreground="White" HorizontalAlignment="Center"/>
-                                    <TextBlock Text="NVIDIA &amp; AMD (DX/GL)" FontSize="11" Foreground="#888" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+                                    <TextBlock Text="NVIDIA e AMD (DirectX/OpenGL); arquivos com mais de 1 hora" FontSize="11" Foreground="#888" HorizontalAlignment="Center" Margin="0,4,0,0" TextWrapping="Wrap" TextAlignment="Center"/>
                                 </StackPanel>
                             </Border>
                             <ControlTemplate.Triggers>
@@ -105,7 +112,18 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="LOG DE EXECU&#xC7;&#xC3;O" FontSize="11" Foreground="#666" Margin="0,0,0,5" FontWeight="Bold"/>
+                    <Grid Margin="0,0,0,5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="LOG DE EXECU&#xC7;&#xC3;O" FontSize="11" Foreground="#666" VerticalAlignment="Center" FontWeight="Bold"/>
+                        <Button x:Name="BtnDiagnoseBlocked" Grid.Column="1" Content="Identificar processos" Height="28"
+                                Padding="10,2" FontSize="10" IsEnabled="False"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Click="BtnDiagnoseBlocked_Click"
+                                ToolTip="Consulta quais processos estão usando arquivos que a limpeza não conseguiu remover. Não fecha aplicativos nem encerra processos."/>
+                    </Grid>
                     <Border Grid.Row="1" Background="#111" CornerRadius="6" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" Height="200">
                         <ScrollViewer x:Name="LogScroller" VerticalScrollBarVisibility="Auto">
                             <TextBox x:Name="TxtLog" Background="Transparent" Foreground="#AAA" BorderThickness="0"
@@ -119,26 +137,33 @@
                 <StackPanel Grid.Column="2" Margin="0,20,0,0">
                     <TextBlock Text="A&#xE7;&#xF5;es Principais" FontSize="12" FontWeight="Bold" Foreground="White" Margin="0,0,0,10"/>
 
-                    <Button Content="&#x1F9F9; LIMPEZA TOTAL" Height="45" Margin="0,0,0,10"
+                    <Button Content="&#x1F9F9; LIMPEZA PADRÃO" Height="45" Margin="0,0,0,4"
                             Click="BtnFullClean_Click" Style="{StaticResource GoldButtonStyle}"/>
+                    <TextBlock Text="Somente temporários + downloads antigos do Windows Update + caches de shader. Não inclui navegador, Lixeira, Prefetch, thumbnails ou histórico."
+                               TextWrapping="Wrap" FontSize="10" Foreground="#888" Margin="0,0,0,10"/>
 
                     <Button Content="&#x1F5D1;&#xFE0F; Limpar Lixeira" Height="38" Margin="0,0,0,8"
-                            Click="BtnCleanRecycleBin_Click" Style="{StaticResource SecondaryButtonStyle}"/>
+                            Click="BtnCleanRecycleBin_Click" Style="{StaticResource SecondaryButtonStyle}"
+                            ToolTip="Esvazia a Lixeira de todas as unidades fixas. A exclusão é permanente e não pode ser desfeita pela Lixeira."/>
 
                     <Button Content="&#x1F4CB; Limpar Prefetch" Height="38" Margin="0,0,0,8"
-                            Click="BtnCleanPrefetch_Click" Style="{StaticResource SecondaryButtonStyle}"/>
+                            Click="BtnCleanPrefetch_Click" Style="{StaticResource SecondaryButtonStyle}"
+                            ToolTip="Remove somente arquivos *.pf em C:\Windows\Prefetch. Não apaga subpastas nem outros arquivos; o Windows recria os dados conforme usa os programas."/>
 
                     <Button Content="&#x1F5BC;&#xFE0F; Cache Thumbnails" Height="38" Margin="0,0,0,8"
-                            Click="BtnCleanThumbnails_Click" Style="{StaticResource SecondaryButtonStyle}"/>
+                            Click="BtnCleanThumbnails_Click" Style="{StaticResource SecondaryButtonStyle}"
+                            ToolTip="Remove somente thumbcache*.db em %LOCALAPPDATA%\Microsoft\Windows\Explorer. Preserva iconcache e os demais arquivos da pasta."/>
 
-                    <!-- CompactOS com aviso claro -->
+                    <TextBlock Text="OTIMIZAÇÃO (NÃO É LIMPEZA)" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource AccentColor}" Margin="0,8,0,6"/>
                     <Button Content="&#x1F4BD; CompactOS" Height="38" Margin="0,0,0,4"
-                            Click="BtnCompactOS_Click" Style="{StaticResource SecondaryButtonStyle}"/>
+                            Click="BtnCompactOS_Click" Style="{StaticResource SecondaryButtonStyle}"
+                            ToolTip="Executa compact.exe /CompactOS:always. Comprime arquivos do Windows, pode aumentar uso de CPU e altera o estado de compressão do sistema; não apaga caches nem arquivos pessoais."/>
                     <TextBlock TextWrapping="Wrap" Margin="0,0,0,0" FontSize="11" Foreground="#808080">
-                        <Run Text="&#x26A0;&#xFE0F; CompactOS comprime o Windows para liberar espa&#xE7;o. Leva 30-60 min, abre janela CMD. Pode ser &#xFA;til para o WinBoot em discos pequenos. N&#xE3;o use em SSDs lentos."/>
+                        <Run Text="Comprime arquivos do Windows para tentar economizar espaço. Pode levar vários minutos e consumir CPU; o ganho depende do sistema. O comando é executado em uma janela externa."/>
                     </TextBlock>
-                    <Button Content="&#x1F4A1; Inicializa&#xE7;&#xE3;o Avan&#xE7;ada" Height="38" Margin="0,0,0,8"
-                            Click="BtnAdvancedStartup_Click" Style="{StaticResource SecondaryButtonStyle}"/>
+                    <Button Content="&#x1F4A1; Auditar Inicializa&#xE7;&#xE3;o (somente leitura)" Height="38" Margin="0,0,0,8"
+                            Click="BtnAdvancedStartup_Click" Style="{StaticResource SecondaryButtonStyle}"
+                            ToolTip="Consulta Winlogon, AppInit_DLLs, BHO, BootExecute, KnownDLLs, SSODL, ShellExecuteHooks e ContextMenuHandlers. Apenas copia um relatório; não altera o Registro nem desativa itens."/>
                 </StackPanel>
             </Grid>
 
@@ -161,6 +186,8 @@
                                        Foreground="{DynamicResource AccentColor}"/>
                             <TextBlock x:Name="TxtBrowserCacheTotal" Text="Clique em 'Detectar' para verificar."
                                        FontSize="12" Foreground="#888" Margin="0,3,0,0"/>
+                            <TextBlock Text="Remove cache HTTP, Code Cache, GPUCache e caches de shader dos perfis detectados. Preserva CacheStorage (dados offline/PWA), cookies, senhas, favoritos e histórico. Passe o mouse sobre um navegador para ver os caminhos exatos."
+                                       FontSize="10" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" MaxWidth="650" Margin="0,4,0,0"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
                             <Button Content="&#x1F504; Detectar" Style="{StaticResource SecondaryButtonStyle}"
@@ -174,7 +201,8 @@
                     <ItemsControl x:Name="BrowserList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border Background="{DynamicResource Surface1}" CornerRadius="6" Padding="12,8" Margin="0,0,0,6">
+                                <Border Background="{DynamicResource Surface1}" CornerRadius="6" Padding="12,8" Margin="0,0,0,6"
+                                        ToolTip="{Binding CachePathsFormatted}">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
@@ -219,7 +247,7 @@
                                 <TextBlock Text="&#x1F50D; Limpeza de Evid&#xEA;ncias" FontSize="16" FontWeight="Bold"
                                            Foreground="{DynamicResource AccentColor}" VerticalAlignment="Center"/>
                             </StackPanel>
-                            <TextBlock Text="Remove rastros de uso: MRU, documentos recentes, jump lists, UserAssist, Timeline, etc."
+                            <TextBlock Text="Privacidade: remove somente as categorias marcadas. Pode apagar listas de arquivos recentes, comandos digitados e rastros de uso; não é necessário selecionar tudo."
                                        FontSize="11" Foreground="#888" Margin="0,3,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
@@ -281,6 +309,8 @@
                             <TextBlock x:Name="TxtPortableScanResult"
                                        Text="Detecta aplicativos port&#xE1;teis em Download, Desktop, outras unidades."
                                        FontSize="11" Foreground="#888" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                            <TextBlock Text="A confiança é uma estimativa heurística, não prova de que a pasta é um aplicativo. Confira nome e caminho antes de remover; a ação envia a pasta para a Lixeira quando possível."
+                                       FontSize="10" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,4,0,0"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
                             <Button Content="&#x1F50D; Detectar" Style="{StaticResource SecondaryButtonStyle}"
@@ -354,7 +384,7 @@
                                         Width="10" Height="10" Margin="8,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                             <TextBlock x:Name="TxtMonitorStatus"
-                                       Text="Monitora altera&#xE7;&#xF5;es em Program Files e AppData (FSW). Snapshot + Compare para diffs de registro."
+                                       Text="Observa eventos de arquivos em pastas monitoradas e compara um snapshot das entradas HKLM\Uninstall. Não desinstala nem limpa alterações; serve para investigar o que um instalador modificou."
                                        FontSize="11" Foreground="#888" Margin="0,3,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
@@ -428,7 +458,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel>
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#x1F527; Limpador de Registro" FontSize="16" FontWeight="Bold"
+                                <TextBlock Text="&#x1F527; Auditoria do Registro" FontSize="16" FontWeight="Bold"
                                            Foreground="{DynamicResource AccentColor}" VerticalAlignment="Center"/>
                                 <!-- &#xCD;cone de informa&#xE7;&#xE3;o -->
                                 <Border Background="#2A2A2A" CornerRadius="10" Width="20" Height="20"
@@ -438,18 +468,18 @@
                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                 </Border>
                             </StackPanel>
-                            <TextBlock Text="Audita entradas &#xF3;rf&#xE3;s de startup, programas, hist&#xF3;rico e extens&#xF5;es. N&#xE3;o remove itens manuais automaticamente."
+                            <TextBlock Text="Auditoria do Registro: mostra referências suspeitas e seus caminhos. Entradas Uninstall de programas ficam somente para diagnóstico; o Kit não apaga essa lista de aplicativos."
                                        FontSize="11" Foreground="#888" Margin="0,3,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
                             <Button Content="&#x1F50D; Escanear" Style="{StaticResource SecondaryButtonStyle}"
                                     Width="90" Height="34" Margin="0,0,6,0" Click="BtnScanRegistry_Click"/>
-                            <Button x:Name="BtnSelectAuto" Content="&#x2705; Auto" Style="{StaticResource SecondaryButtonStyle}"
-                                    Width="80" Height="34" Margin="0,0,6,0" IsEnabled="False" Click="BtnSelectAuto_Click"/>
+                            <Button x:Name="BtnSelectAuto" Content="&#x2705; Selecionar seguros" Style="{StaticResource SecondaryButtonStyle}"
+                                    Width="145" Height="34" Margin="0,0,6,0" IsEnabled="False" Click="BtnSelectAuto_Click"/>
                             <Button x:Name="BtnCopyRegistryIssues" Content="&#x1F4CB; Copiar" Style="{StaticResource SecondaryButtonStyle}"
                                     Width="80" Height="34" Margin="0,0,6,0" IsEnabled="False" Click="BtnCopyRegistryIssues_Click"/>
-                            <Button x:Name="BtnCleanRegistry" Content="&#x1F9F9; Limpar" Style="{StaticResource GoldButtonStyle}"
-                                    Width="100" Height="34" IsEnabled="False" Click="BtnCleanRegistry_Click"/>
+                            <Button x:Name="BtnCleanRegistry" Content="&#x1F9F9; Remover selecionados" Style="{StaticResource GoldButtonStyle}"
+                                    Width="155" Height="34" IsEnabled="False" Click="BtnCleanRegistry_Click"/>
                         </StackPanel>
                     </Grid>
 
@@ -485,8 +515,9 @@
                                                             <ColumnDefinition Width="*"/>
                                                         </Grid.ColumnDefinitions>
                                                         <TextBlock Text="{Binding Category}" FontSize="11" Foreground="#666" Margin="0,0,10,0"/>
-                                                        <TextBlock Grid.Column="1" Text="{Binding RegistryPath}" FontSize="11" Foreground="#444"/>
+                                                        <TextBlock Grid.Column="1" Text="{Binding TargetDescription}" FontSize="11" Foreground="#666" TextWrapping="Wrap"/>
                                                     </Grid>
+                                                    <TextBlock Text="{Binding CurrentValue}" FontSize="10" Foreground="#888" TextWrapping="Wrap" MaxHeight="36" ToolTip="{Binding CurrentValue}"/>
                                                 </StackPanel>
                                                 <TextBlock Grid.Column="3" Text="{Binding SafeLabel}" FontSize="11"
                                                            Foreground="{Binding SafeColor}" VerticalAlignment="Center" Margin="8,0,6,0"/>
@@ -497,7 +528,7 @@
                                             </Grid>
                                             <Border.ContextMenu>
                                                 <ContextMenu Background="{DynamicResource Surface1}" BorderBrush="{DynamicResource AccentColor}" BorderThickness="1">
-                                                    <MenuItem Header="Remover este item" Click="MenuRemoveSingleIssue_Click"
+                                                    <MenuItem Header="Remover este item" IsEnabled="{Binding CanClean}" Click="MenuRemoveSingleIssue_Click"
                                                               Foreground="#FF6F61" FontWeight="Bold"/>
                                                     <MenuItem Header="Copiar caminho do registro" Click="MenuCopyIssuePath_Click"/>
                                                     <Separator Background="{DynamicResource BorderSubtle}"/>

@@ -29,14 +29,19 @@
 		<EnableXamlDiagnostics Condition="'$(Configuration)' != 'Debug'">false</EnableXamlDiagnostics>
 		<XamlDebuggingInformation Condition="'$(Configuration)' == 'Debug'">True</XamlDebuggingInformation>
 		<XamlDebuggingInformation Condition="'$(Configuration)' != 'Debug'">False</XamlDebuggingInformation>
-<Version>2.0.62</Version>
-<AssemblyVersion>2.0.62.0</AssemblyVersion>
-<FileVersion>2.0.62.0</FileVersion>
+    <Version>2.0.68</Version>
+    <AssemblyVersion>2.0.68.0</AssemblyVersion>
+    <FileVersion>2.0.68.0</FileVersion>
 	</PropertyGroup>
 
 	<ItemGroup>
 	  <None Remove="Pages\DriversPage.xaml.txt" />
 	</ItemGroup>
+
+  <!-- Script auxiliar independente; não faz parte do executável WPF. -->
+  <ItemGroup>
+    <Compile Remove="Resources\FilterCommands.cs" />
+  </ItemGroup>
 
 	<ItemGroup>
 	  <Content Include="Iconarchive-Realistic-Fruits-Yellow-Apple.ico" />

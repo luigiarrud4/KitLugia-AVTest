@@ -103,93 +103,91 @@
         </Border>
 
         <!-- Bottom Actions -->
-        <StackPanel Grid.Row="2" Margin="0,20,0,0">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
+        <Grid Grid.Row="2" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.15*"/>
+                <ColumnDefinition Width="1.35*"/>
+            </Grid.ColumnDefinitions>
 
-                <Button x:Name="CheckButton" Grid.Column="0" Content="&#x1F50D; Verificar Agora" 
-                        Padding="20,12" Margin="0,0,10,0"
-                        Background="White" Foreground="Black"
-                        BorderThickness="1" BorderBrush="#CCCCCC" FontSize="13"
-                        Cursor="Hand"
-                        Click="CheckButton_Click">
-                    <Button.Style>
-                        <Style TargetType="Button">
-                            <Setter Property="Template">
-                                <Setter.Value>
-                                    <ControlTemplate TargetType="Button">
-                                        <Border x:Name="ButtonBorder" 
-                                                Background="White" 
-                                                BorderBrush="#CCCCCC" 
-                                                BorderThickness="1" 
-                                                CornerRadius="4">
-                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                        </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="ButtonBorder" Property="Background" Value="#F0F0F0"/>
-                                                <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="#999999"/>
-                                            </Trigger>
-                                            <Trigger Property="IsPressed" Value="True">
-                                                <Setter TargetName="ButtonBorder" Property="Background" Value="#E0E0E0"/>
-                                                <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="#666666"/>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
-                                    </ControlTemplate>
-                                </Setter.Value>
-                            </Setter>
-                        </Style>
-                    </Button.Style>
-                </Button>
-                
-                <Button x:Name="UpdateButton" Grid.Column="1" Content="&#x1F504; Atualizar Agora"
-                        Padding="20,12" Margin="10,0,0,0"
-                        Style="{StaticResource GoldButtonStyle}"
-                        IsEnabled="False"
-                        Cursor="Hand"
-                        Click="UpdateButton_Click" />
-            </Grid>
+            <!-- Ações agrupadas à esquerda: primárias lado a lado e links secundários abaixo. -->
+            <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="CheckButton" Grid.Column="0" Content="&#x1F50D; Verificar Agora"
+                            Padding="10,12" Margin="0,0,5,0"
+                            Background="White" Foreground="Black"
+                            BorderThickness="1" BorderBrush="#CCCCCC" FontSize="12"
+                            Cursor="Hand" Click="CheckButton_Click">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="ButtonBorder" Background="White" BorderBrush="#CCCCCC"
+                                                    BorderThickness="1" CornerRadius="4">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="ButtonBorder" Property="Background" Value="#F0F0F0"/>
+                                                    <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="#999999"/>
+                                                </Trigger>
+                                                <Trigger Property="IsPressed" Value="True">
+                                                    <Setter TargetName="ButtonBorder" Property="Background" Value="#E0E0E0"/>
+                                                    <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="#666666"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Style>
+                    </Button>
+                    <Button x:Name="UpdateButton" Grid.Column="1" Content="&#x1F504; Atualizar Agora"
+                            Padding="10,12" Margin="5,0,0,0"
+                            Style="{StaticResource GoldButtonStyle}" IsEnabled="False"
+                            Cursor="Hand" Click="UpdateButton_Click" />
+                </Grid>
 
-            <!-- Atalho para o repositório do KitLugia no GitHub -->
-            <Button x:Name="OpenRepoButton" Content="&#x1F419; Abrir Reposit&#xF3;rio no GitHub"
-                    Padding="14,8" Margin="0,10,0,0" HorizontalAlignment="Center"
-                    Style="{StaticResource SecondaryButtonStyle}"
-                    ToolTip="Abre a p&#xE1;gina do KitLugia no GitHub (c&#xF3;digo, releases e issues)"
-                    Click="BtnOpenRepo_Click" />
+                <WrapPanel Margin="0,7,0,0" VerticalAlignment="Center">
+                    <Button x:Name="OpenRepoButton"
+                            Style="{StaticResource GitHubIconButtonStyle}"
+                            Margin="0,0,10,0"
+                            ToolTip="Abrir o reposit&#xF3;rio do KitLugia no GitHub"
+                            Click="BtnOpenRepo_Click" />
+                    <TextBlock x:Name="ManualDownloadLink" Text="Baixar manualmente"
+                               FontSize="11" Foreground="{DynamicResource TextMuted}"
+                               VerticalAlignment="Center" Margin="0,4,0,4"
+                               Cursor="Hand" TextDecorations="Underline"
+                               MouseLeftButtonDown="ManualDownload_Click"
+                               Visibility="Collapsed" />
+                </WrapPanel>
+            </StackPanel>
 
-            <TextBlock x:Name="ManualDownloadLink" Text="ou baixar manualmente do GitHub"
-                       FontSize="11" Foreground="{DynamicResource TextMuted}"
-                       HorizontalAlignment="Center" Margin="0,6,0,0"
-                       Cursor="Hand" TextDecorations="Underline"
-                       MouseLeftButtonDown="ManualDownload_Click"
-                       Visibility="Collapsed" />
-
-            <!-- Info Box -->
-            <Border Background="#2B2B2B" CornerRadius="8" Margin="0,15,0,0" Padding="15" BorderBrush="#444444" BorderThickness="1">
-                <StackPanel>
-                    <TextBlock Text="&#x2139;&#xFE0F; SOBRE ATUALIZA&#xC7;&#xD5;ES" FontWeight="SemiBold" FontSize="12" Foreground="#FFFFFF" Margin="0,0,0,5"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="&#x2022; Verifica&#xE7;&#xE3;o autom&#xE1;tica do GitHub" FontSize="11" Foreground="#E0E0E0"/>
-                            <TextBlock Text="&#x2022; Download manual seguro" FontSize="11" Foreground="#E0E0E0"/>
-                            <TextBlock Text="&#x2022; Release notes detalhados" FontSize="11" Foreground="#E0E0E0"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1">
-                            <TextBlock Text="&#x2022; Sem permiss&#xF5;es admin" FontSize="11" Foreground="#E0E0E0"/>
-                            <TextBlock Text="&#x2022; Backup antes de atualizar" FontSize="11" Foreground="#E0E0E0"/>
-                            <TextBlock Text="&#x2022; Controle total do usu&#xE1;rio" FontSize="11" Foreground="#E0E0E0"/>
-                        </StackPanel>
-                    </Grid>
-                </StackPanel>
+            <!-- Informações resumidas ao lado das ações, sem um painel alto em largura total. -->
+            <Border Grid.Column="1" Background="#2B2B2B" CornerRadius="8" Padding="10,8"
+                    BorderBrush="#444444" BorderThickness="1" VerticalAlignment="Stretch">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="&#x2139;&#xFE0F; SOBRE ATUALIZA&#xC7;&#xD5;ES"
+                               FontWeight="SemiBold" FontSize="11" Foreground="#FFFFFF" Margin="0,0,0,5"/>
+                    <UniformGrid Grid.Row="1" Columns="2" Rows="3">
+                        <TextBlock Text="&#x2022; Verifica&#xE7;&#xE3;o GitHub" FontSize="10" Foreground="#E0E0E0" VerticalAlignment="Center"/>
+                        <TextBlock Text="&#x2022; Sem admin" FontSize="10" Foreground="#E0E0E0" VerticalAlignment="Center"/>
+                        <TextBlock Text="&#x2022; Download seguro" FontSize="10" Foreground="#E0E0E0" VerticalAlignment="Center"/>
+                        <TextBlock Text="&#x2022; Backup pr&#xE9;vio" FontSize="10" Foreground="#E0E0E0" VerticalAlignment="Center"/>
+                        <TextBlock Text="&#x2022; Notas detalhadas" FontSize="10" Foreground="#E0E0E0" VerticalAlignment="Center"/>
+                        <TextBlock Text="&#x2022; Controle do usu&#xE1;rio" FontSize="10" Foreground="#E0E0E0" VerticalAlignment="Center"/>
+                    </UniformGrid>
+                </Grid>
             </Border>
-        </StackPanel>
+        </Grid>
 
         <!-- Overlay de atualização com progresso real -->
         <Grid x:Name="OverlayBusy" Grid.RowSpan="3" Background="#CC000000" Visibility="Collapsed">

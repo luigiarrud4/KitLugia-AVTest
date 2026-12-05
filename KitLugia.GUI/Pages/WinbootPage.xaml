@@ -382,11 +382,12 @@
                             <TextBlock Text="SISTEMA DE ARQUIVOS" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,10"/>
                             <CheckBox x:Name="ChkMultiIso" Content="Modo Multi-ISO / FAT32 (Obrigatório para Strelec/Linux)" Foreground="White" Margin="0,0,0,15" IsChecked="False"/>
 
-                            <Border Background="#1A1A2E" BorderBrush="#FF4444" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,15">
+                            <Border Background="#1A1A2E" BorderBrush="#5576D39B" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,15">
                                 <StackPanel>
-                                    <CheckBox x:Name="ChkEmergencyPreBoot" Content="🚨 Emergency Pre-Boot (WinRE + DISM)" Foreground="#FF6666" Margin="0,0,0,8" IsChecked="False" Checked="ChkEmergencyPreBoot_Checked"/>
-                                    <TextBlock Text="Se o shrink falhar por arquivos travados, usa o Windows RE modificado via DISM para concluir a operação. O sistema reiniciará automaticamente." FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" Margin="22,0,0,5"/>
-                                    <TextBlock x:Name="TxtEmergencyWarning" Text="⚠️ Requer winre.wim original em C:\Windows\System32\Recovery. Usa DISM e reagentc (built-in)." FontSize="11" Foreground="#FFAA44" TextWrapping="Wrap" Margin="22,0,0,0" Visibility="Collapsed"/>
+                                    <TextBlock Text="FERRAMENTAS WINPE" Foreground="#FF9BE7B0" FontWeight="Bold" Margin="0,0,0,6"/>
+                                    <TextBlock Text="Abra a página própria do WinPE para conferir o estado e preparar o ambiente pelo botão PREPARAR. Esta opção apenas navega; não modifica o WinRE, não agenda boot e não reinicia o computador." FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                    <Button Content="ABRIR PÁGINA WINPE" Click="BtnOpenWinpeTools_Click"
+                                            Style="{StaticResource SecondaryButtonStyle}" Height="34" HorizontalAlignment="Left" Padding="14,4"/>
                                 </StackPanel>
                             </Border>
 

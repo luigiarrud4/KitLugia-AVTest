@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -19,6 +20,8 @@ namespace KitLugia.GUI.Services
         private static DispatcherTimer? _profilerTimer;
         private static bool _isRunning = false;
         private static EventHandler? _profilerTickHandler;
+        private static int _analysisBusy;
+        private static readonly object _trackedObjectsLock = new();
 
         public static void StartProfiling(int intervalSeconds = 5)
         {
@@ -51,14 +54,10 @@ namespace KitLugia.GUI.Services
 
         private static async void ProfilerTimer_Tick(object? sender, EventArgs e)
         {
-            await Task.Run(() =>
-            {
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, true);
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
-            });
-
-            AnalyzeHeap();
+            // O profiler não deve alterar o heap que está tentando observar.
+            if (Interlocked.Exchange(ref _analysisBusy, 1) != 0) return;
+            try { await System.Threading.Tasks.Task.Run(AnalyzeHeap); }
+            finally { Interlocked.Exchange(ref _analysisBusy, 0); }
         }
 
         /// <summary>
@@ -68,7 +67,7 @@ namespace KitLugia.GUI.Services
         {
             // Conta instâncias de páginas
             var pageTypes = AppDomain.CurrentDomain.GetAssemblies()
-                .SelectMany(a => a.GetTypes())
+                .SelectMany(GetLoadableTypes)
                 .Where(t => t.IsSubclassOf(typeof(Page)) && !t.IsAbstract);
 
             foreach (var pageType in pageTypes)
@@ -84,7 +83,7 @@ namespace KitLugia.GUI.Services
                         var growth = instances.Count - previousCount;
                         ConsoleManager.WriteLine($"[PROFILER] ⚠️ {key}: {previousCount} → {instances.Count} (+{growth})");
 
-                        // Se cresceu mais de 2 instâncias, é leak
+                        // Contagem de WeakReference registrada manualmente não prova leak.
                         if (instances.Count > 2)
                         {
                             ReportLeakSuspect(pageType, instances);
@@ -144,19 +143,17 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public static void TrackObject(object obj, string label)
         {
+            if (obj == null) return;
             var typeName = obj.GetType().Name;
-            if (!_trackedObjects.ContainsKey(typeName))
+            lock (_trackedObjectsLock)
             {
+                if (!_trackedObjects.ContainsKey(typeName))
+                    _trackedObjects[typeName] = new List<WeakReference>(10);
 
-                // Típico: 1-10 instâncias rastreadas por tipo
-                _trackedObjects[typeName] = new List<WeakReference>(10);
+                // Limpa referências mortas e registra a nova referência fraca.
+                _trackedObjects[typeName].RemoveAll(wr => !wr.IsAlive);
+                _trackedObjects[typeName].Add(new WeakReference(obj));
             }
-
-            // Limpa referências mortas
-            _trackedObjects[typeName].RemoveAll(wr => !wr.IsAlive);
-
-            // Adiciona nova referência
-            _trackedObjects[typeName].Add(new WeakReference(obj));
 
             ConsoleManager.WriteLine($"[PROFILER] 📊 Rastreando {label}: {typeName} (total: {_trackedObjects[typeName].Count})");
         }
@@ -166,7 +163,7 @@ namespace KitLugia.GUI.Services
         /// </summary>
         private static void ReportLeakSuspect(Type type, List<object> instances)
         {
-            ConsoleManager.WriteLine($"[PROFILER] 🚨 LEAK DETECTADO: {type.Name}");
+            ConsoleManager.WriteLine($"[PROFILER] ⚠️ SUSPEITA (não confirmada) de retenção: {type.Name}; referências rastreadas manualmente ainda vivas.");
 
             foreach (var instance in instances.Take(3)) // Analisa as 3 primeiras
             {
@@ -198,16 +195,26 @@ namespace KitLugia.GUI.Services
             // Nota: Isso é uma aproximação - não podemos realmente enumerar o heap
             // mas podemos rastrear objetos que registramos
 
-            if (_trackedObjects.ContainsKey(type.Name))
+            lock (_trackedObjectsLock)
             {
-                result = _trackedObjects[type.Name]
-                    .Where(wr => wr.IsAlive)
-                    .Select(wr => wr.Target!)
-                    .Where(o => o != null)
-                    .ToList();
+                if (_trackedObjects.ContainsKey(type.Name))
+                {
+                    result = _trackedObjects[type.Name]
+                        .Where(wr => wr.IsAlive)
+                        .Select(wr => wr.Target!)
+                        .Where(o => o != null)
+                        .ToList();
+                }
             }
 
             return result;
+        }
+
+        private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+        {
+            try { return assembly.GetTypes(); }
+            catch (ReflectionTypeLoadException ex) { return ex.Types.Where(t => t != null).Cast<Type>(); }
+            catch { return Array.Empty<Type>(); }
         }
 
         /// <summary>
@@ -216,11 +223,8 @@ namespace KitLugia.GUI.Services
         public static void ForceAnalysis()
         {
             ConsoleManager.WriteLine("[PROFILER] 🔍 Análise forçada iniciada...");
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true);
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
             AnalyzeHeap();
-            ConsoleManager.WriteLine("[PROFILER] ✅ Análise concluída");
+            ConsoleManager.WriteLine("[PROFILER] ✅ Análise concluída sem forçar GC; resultados são suspeitas, não confirmação de leak.");
         }
 
         /// <summary>
@@ -235,7 +239,7 @@ namespace KitLugia.GUI.Services
 
             foreach (var assembly in assemblies)
             {
-                var types = assembly.GetTypes();
+                var types = GetLoadableTypes(assembly);
                 foreach (var type in types)
                 {
                     var staticFields = type.GetFields(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)

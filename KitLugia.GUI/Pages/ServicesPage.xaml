@@ -13,7 +13,6 @@
     <Page.Resources>
 
         <!-- Ícone 20px do item de inicialização (caminho resolvido pelo Core + cache do ProgramIconHelper) -->
-        <conv:StartupIconConverter x:Key="StartupIconConverter"/>
 
         <!-- Cores exclusivas DESTA aba (não são tema do app: nenhuma outra página usa).
              Status "off" e o dourado do KitLugia em modo normal. Sucesso/erro usam
@@ -79,7 +78,7 @@
                     </StackPanel>
 
                     <Border Grid.Row="1" BorderBrush="{DynamicResource CardBorder}" BorderThickness="1" CornerRadius="6" Background="#111">
-                        <DataGrid x:Name="GridStartup" SelectionMode="Single" EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingStackPanel.VirtualizationMode="Recycling" PreviewMouseRightButtonDown="GridStartup_PreviewMouseRightButtonDown">
+                        <DataGrid x:Name="GridStartup" SelectionMode="Extended" SelectionUnit="FullRow" EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingStackPanel.VirtualizationMode="Recycling" PreviewMouseRightButtonDown="GridStartup_PreviewMouseRightButtonDown">
                             <!-- Linha em 3 níveis, como no optimizerDuck: nome + pill da origem,
                                  fabricante e caminho. Altura automática porque a célula empilha texto. -->
                             <DataGrid.RowStyle>
@@ -96,7 +95,8 @@
                                                  wscript do HERMES) ficavam ilegíveis em 26px. -->
                                             <Image Width="34" Height="34" VerticalAlignment="Center" Stretch="Uniform"
                                                    RenderOptions.BitmapScalingMode="HighQuality"
-                                                   Source="{Binding Converter={StaticResource StartupIconConverter}}"/>
+                                                   Loaded="StartupIcon_Loaded"
+                                                   DataContextChanged="StartupIcon_DataContextChanged"/>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
@@ -233,31 +233,48 @@
                             <!-- Menu de Contexto para Startup -->
                             <DataGrid.ContextMenu>
                                 <ContextMenu Style="{StaticResource ServiceContextMenu}" Opened="GridStartup_ContextMenuOpened">
-                                    <MenuItem Header="Habilitar / Desabilitar" Click="BtnToggleStartup_Click" Style="{StaticResource ServiceMenuItem}"/>
+                                    <MenuItem x:Name="MenuEnableSelected" Header="&#x2705; Habilitar selecionados" Click="BtnEnableStartup_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource SuccessBrush}" FontWeight="Bold"/>
+                                    <MenuItem x:Name="MenuDisableSelected" Header="&#x26D4; Desabilitar selecionados" Click="BtnDisableStartup_Click" Style="{StaticResource ServiceMenuItem}" Foreground="#FFB45B"/>
+                                    <Separator x:Name="MenuBulkActionsSeparator" Background="{DynamicResource BorderSubtle}" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuBulkMoveAdmin" Header="&#x1F680; Mover para KitLugia Boot Tray (Admin)" Click="MenuBulkMoveAdmin_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}" FontWeight="Bold" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuBulkMoveNormal" Header="&#x1F680; Mover para KitLugia Boot Tray (Normal - Sem Admin)" Click="MenuBulkMoveNormal_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuBulkRestoreNormal" Header="&#x23EA; Restaurar para Inicialização Padrão" Click="MenuBulkRestoreNormal_Click" Style="{StaticResource ServiceMenuItem}" Visibility="Collapsed"/>
+                                    <Separator x:Name="MenuBulkConversionSeparator" Background="{DynamicResource BorderSubtle}" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuBulkConvertAdmin" Header="&#x1F6E1;&#xFE0F; Converter para Admin Elevado" Click="MenuBulkConvertAdmin_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuBulkConvertAdminDelayed" Header="&#x23F3; Converter para Admin Elevado (Atraso 2min)" Click="MenuBulkConvertAdminDelayed_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}" Visibility="Collapsed"/>
+                                    <Separator x:Name="MenuBulkActionsRunSeparator" Background="{DynamicResource BorderSubtle}" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuBulkRunNow" Header="&#x25B6; Executar Agora (Testar)" Click="MenuBulkRunNow_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource SuccessBrush}" FontWeight="Bold" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuRemoveSelected" Header="Remover Permanentemente" Click="BtnRemoveStartup_Click" Style="{StaticResource ServiceMenuItem}" Foreground="#FF6F61" Visibility="Collapsed"/>
+                                    <MenuItem x:Name="MenuRemoveBootTraySelected" Header="&#x1F504; Remover do KitLugia Boot Tray" Click="MenuRemoveFromTurboBoot_Click" Style="{StaticResource ServiceMenuItem}" Foreground="#FF6F61" Visibility="Collapsed"/>
+                                    <Separator x:Name="MenuSingleOptionsSeparator" Background="{DynamicResource BorderSubtle}"/>
                                     <MenuItem x:Name="MenuMoveToTurboBoot_Admin" Header="&#x1F680; Mover para KitLugia Boot Tray (Admin)" Click="MenuMoveToTurboAdmin_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}" FontWeight="Bold"/>
                                     <MenuItem x:Name="MenuMoveToTurboBoot_Normal" Header="&#x1F680; Mover para KitLugia Boot Tray (Normal - Sem Admin)" Click="MenuMoveToTurboNormal_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
                                     <MenuItem x:Name="MenuRemoveFromTurboBoot" Header="&#x1F504; Remover do KitLugia Boot Tray" Click="MenuRemoveFromTurboBoot_Click" Style="{StaticResource ServiceMenuItem}" Foreground="#FF6F61"/>
                                     <MenuItem x:Name="MenuRestoreNormal" Header="&#x23EA; Restaurar para Inicializa&#xE7;&#xE3;o Padr&#xE3;o" Click="MenuRestoreNormal_Click" Style="{StaticResource ServiceMenuItem}"/>
-                                    <Separator Background="{DynamicResource BorderSubtle}"/>
-                                    <MenuItem Header="&#x1F6E1;&#xFE0F; Converter para Admin Elevado" Click="MenuConvertToAdmin_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
-                                    <MenuItem Header="&#x23F3; Converter para Admin Elevado (Atraso 2min)" Click="MenuConvertToAdminDelayed_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
-                                    <Separator Background="{DynamicResource BorderSubtle}"/>
-                                    <MenuItem Header="&#x25B6; Executar Agora (Testar)" Click="MenuRunNow_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource SuccessBrush}" FontWeight="Bold"/>
+                                    <Separator x:Name="MenuConversionSeparator" Background="{DynamicResource BorderSubtle}"/>
+                                    <MenuItem x:Name="MenuConvertToAdmin" Header="&#x1F6E1;&#xFE0F; Converter para Admin Elevado" Click="MenuConvertToAdmin_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
+                                    <MenuItem x:Name="MenuConvertToAdminDelayed" Header="&#x23F3; Converter para Admin Elevado (Atraso 2min)" Click="MenuConvertToAdminDelayed_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
+                                    <Separator x:Name="MenuActionsSeparator" Background="{DynamicResource BorderSubtle}"/>
+                                    <MenuItem x:Name="MenuRunNow" Header="&#x25B6; Executar Agora (Testar)" Click="MenuRunNow_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource SuccessBrush}" FontWeight="Bold"/>
                                     <MenuItem x:Name="MenuOpenLocation" Header="&#x1F4C1; Abrir Local do Arquivo" Click="MenuOpenLocation_Click" Style="{StaticResource ServiceMenuItem}" Foreground="White"
                                               ToolTip="Abre no Explorer a pasta do arquivo deste item"/>
-                                    <MenuItem Header="&#x2699; Editar Argumentos..." Click="MenuEditArgs_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
-                                    <Separator Background="{DynamicResource BorderSubtle}"/>
-                                    <MenuItem Header="Remover Permanentemente" Click="BtnRemoveStartup_Click" Style="{StaticResource ServiceMenuItem}" Foreground="#FF6F61"/>
+                                    <MenuItem x:Name="MenuEditArgs" Header="&#x2699; Editar Argumentos..." Click="MenuEditArgs_Click" Style="{StaticResource ServiceMenuItem}" Foreground="{DynamicResource AccentColor}"/>
+                                    <Separator x:Name="MenuRemoveSeparator" Background="{DynamicResource BorderSubtle}"/>
+                                    <MenuItem x:Name="MenuRemoveSingle" Header="Remover Permanentemente" Click="BtnRemoveStartup_Click" Style="{StaticResource ServiceMenuItem}" Foreground="#FF6F61"/>
                                 </ContextMenu>
                             </DataGrid.ContextMenu>
                         </DataGrid>
                     </Border>
 
                     <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
+                        <TextBlock Text="Segure Ctrl e clique para selecionar vários itens" Foreground="{DynamicResource TextMuted}" FontSize="10" VerticalAlignment="Center" Margin="0,0,12,0"/>
                         <Button Content="&#x1F4C1; Abrir Local do Arquivo" Click="BtnOpenStartupLocation_Click" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,0"
                                 ToolTip="Abre no Explorer a pasta do arquivo do item selecionado na lista de inicializa&#xE7;&#xE3;o"/>
                         <Button Content="Remover" Click="BtnRemoveStartup_Click" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,0" Foreground="#FF6F61"/>
-                        <Button Content="Desabilitar / Habilitar Selecionado" Click="BtnToggleStartup_Click" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,0"/>
+                        <Button Content="Habilitar selecionados" Click="BtnEnableStartup_Click" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,0"
+                                ToolTip="Habilita todos os itens selecionados que estiverem desabilitados."/>
+                        <Button Content="Desabilitar selecionados" Click="BtnDisableStartup_Click" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,0"
+                                ToolTip="Desabilita todos os itens selecionados que estiverem habilitados."/>
 
                         <!-- CORRE&#xC7;&#xC3;O AQUI: Aplicado o estilo preto e amarelo no ContextMenu -->
                         <Button x:Name="BtnAddStartup" Content="Adicionar Novo... &#x25BE;" Click="BtnAddStartup_Click" Style="{StaticResource GoldButtonStyle}">

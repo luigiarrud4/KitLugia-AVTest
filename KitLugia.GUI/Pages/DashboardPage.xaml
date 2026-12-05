@@ -675,11 +675,11 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Button Grid.Column="0" Style="{StaticResource InfoButtonStyle}">
-                                        <Button.ToolTip><ToolTip Content="Otimiza&#xE7;&#xF5;es agressivas de lat&#xEA;ncia de rede e GPU para reduzir ao m&#xE1;ximo o input lag."/></Button.ToolTip>
+                                        <Button Grid.Column="0" Style="{StaticResource InfoButtonStyle}">
+                                        <Button.ToolTip><ToolTip Content="Controla somente Core Parking m&#xED;nimo do plano AC. O Kit mede e s&#xF3; mant&#xE9;m o ajuste se houver ganho; n&#xE3;o altera ping ou lat&#xEA;ncia de &#xE1;udio."/></Button.ToolTip>
                                         <TextBlock Text="&#x2139;&#xFE0F;" FontSize="11" Foreground="#FFB74D" Opacity="0.7"/>
                                     </Button>
-                                    <CheckBox Grid.Column="1" x:Name="ChkCrExtremeLatency" Content="Lat&#xEA;ncia Extrema de Rede &amp; GPU" Foreground="White" FontSize="12" Click="ChkCrExtremeLatency_Click"/>
+                                    <CheckBox Grid.Column="1" x:Name="ChkCrExtremeLatency" Content="Core Parking AC (100%)" Foreground="White" FontSize="12" Click="ChkCrExtremeLatency_Click"/>
                                 </Grid>
 
                                 <Grid Margin="0,0,0,3">
@@ -753,7 +753,7 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
                     <TextBlock Text="Gaming Latency Profile" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource AccentColor}" Margin="0,0,0,5"/>
-                    <TextBlock Text="Otimize DPC/ISR, timers e input para lat&#xEA;ncia m&#xED;nima" FontSize="11" Foreground="#999" Margin="0,0,0,20"/>
+                    <TextBlock Text="Diagnostique o despertar do scheduler e DPC/ISR; o teste n&#xE3;o representa ping ou input lag f&#xED;sico." FontSize="11" Foreground="#999" Margin="0,0,0,20"/>
 
                     <!-- LATENCY ANALYZER SECTION -->
                     <Border Background="#2A2A2A" BorderBrush="{DynamicResource AccentColor}" BorderThickness="1" CornerRadius="8" Padding="15" Margin="0,0,0,15">
@@ -765,16 +765,17 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0">
                                     <TextBlock Text="&#x1F4CA; An&#xE1;lise de Lat&#xEA;ncia" Foreground="{DynamicResource AccentColor}" FontSize="13" FontWeight="Bold"/>
-                                    <TextBlock Text="Me&#xE7;a DPC/ISR e obtenha recomenda&#xE7;&#xF5;es" FontSize="11" Foreground="#888"/>
+                                    <TextBlock Text="Me&#xE7;a o despertar do scheduler e os contadores DPC/ISR" FontSize="11" Foreground="#888"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal">
                                     <Button x:Name="BtnDeepDrivers" Content="DRIVERS (ETW)" Height="30" Width="112"
                                             Style="{StaticResource GoldButtonStyle}"
                                             Click="BtnDeepDrivers_Click" FontSize="11" FontWeight="Bold" Margin="0,0,6,0"
                                             ToolTip="Analise profunda por driver: tempo real de DPC/ISR via ETW (requer administrador)"/>
-                                    <Button x:Name="BtnScanLatency" Content="ANALISAR" Height="30" Width="90"
+                                    <Button x:Name="BtnScanLatency" Content="MEDIR + AJUSTAR" Height="30" Width="132"
                                             Style="{StaticResource GoldButtonStyle}"
-                                            Click="BtnScanLatency_Click" FontSize="11" FontWeight="Bold"/>
+                                            Click="BtnScanLatency_Click" FontSize="11" FontWeight="Bold"
+                                            ToolTip="Mede o despertar do scheduler e DPC/ISR; testa Core Parking no plano AC e só mantém se houver ganho medido."/>
                                 </StackPanel>
                             </Grid>
                             
@@ -815,7 +816,7 @@
                                 <TextBlock x:Name="TxtLatencyRecommendation" Text="" FontSize="11" Foreground="#AAA" 
                                            TextWrapping="Wrap" Margin="0,0,0,8"/>
                                 
-                                <Button x:Name="BtnApplyRecommended" Content="APLICAR RECOMENDA&#xC7;&#xD5;ES" Height="32" 
+                                <Button x:Name="BtnApplyRecommended" Content="REVERTER AJUSTE TESTADO" Height="32"
                                         Background="{DynamicResource SuccessBrush}" Foreground="White" BorderThickness="0"
                                         Click="BtnApplyRecommended_Click" FontSize="11" FontWeight="Bold" Visibility="Collapsed"/>
 
@@ -827,118 +828,14 @@
 
                     <Separator Background="{DynamicResource BorderSubtle}" Margin="0,0,0,15"/>
 
-                    <!-- Win32PrioritySeparation SELETOR -->
-                    <TextBlock Text="Win32PrioritySeparation (Scheduling):" Foreground="#AAA" FontSize="12" Margin="0,0,0,5" FontWeight="SemiBold"/>
-                    <TextBlock Text="Controla a prioridade de aplica&#xE7;&#xF5;es em foreground" FontSize="11" Foreground="#666" Margin="0,0,0,8"/>
-                    <ComboBox x:Name="CmbWin32Priority" Height="35" Margin="0,0,0,15" 
-                               SelectedIndex="1">
-                        <ComboBoxItem Content="0x18 (24) - Padr&#xE3;o Windows" Foreground="White"/>
-                        <ComboBoxItem Content="0x26 (38) - Foreground Boost (Recomendado)" Foreground="White"/>
-                        <ComboBoxItem Content="0x2A (42) - M&#xE1;ximo Foreground (Avan&#xE7;ado)" Foreground="White"/>
-                    </ComboBox>
-
                     <Separator Background="{DynamicResource BorderSubtle}" Margin="0,0,0,15"/>
-
-                    <!-- TWEAKS INDIVIDUAIS COM TOGGLES -->
-                    <TextBlock Text="Tweaks Individuais (Toggle ON/OFF):" Foreground="#AAA" FontSize="12" Margin="0,0,0,10" FontWeight="SemiBold"/>
-
-                    <!-- Core Parking Toggle -->
-                    <Border x:Name="BorderCoreParking" Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,8">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Ellipse x:Name="IndicatorCoreParking" Grid.Column="0" Width="10" Height="10" Fill="#666" Margin="0,0,10,0"/>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="Core Parking Disable" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="Mant&#xE9;m todos os cores CPU ativos" FontSize="11" Foreground="#888"/>
-                            </StackPanel>
-                            <Button x:Name="BtnToggleCoreParking" Grid.Column="2" Content="OFF" Height="26" Width="50" 
-                                    Background="{DynamicResource BorderSubtle}" Foreground="#999" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1"
-                                    Click="BtnToggleCoreParking_Click" FontSize="11" FontWeight="Bold"/>
-                        </Grid>
+                    <TextBlock Text="Ajuste de energia suportado" Foreground="#AAA" FontSize="12" Margin="0,0,0,8" FontWeight="SemiBold"/>
+                    <Border Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,15">
+                        <StackPanel>
+                            <TextBlock Text="Core Parking mínimo (somente AC)" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
+                            <TextBlock Text="100% desabilita o algoritmo de estacionamento de núcleos. O Kit só mantém o ajuste automático quando a medição A/B comprova ganho; o perfil de bateria não é alterado." FontSize="11" Foreground="#888" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                        </StackPanel>
                     </Border>
-
-                    <!-- Timer Coalescing Toggle -->
-                    <Border x:Name="BorderTimerCoalescing" Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,8">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Ellipse x:Name="IndicatorTimerCoalescing" Grid.Column="0" Width="10" Height="10" Fill="#666" Margin="0,0,10,0"/>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="Timer Coalescing Disable" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="Timers de alta precis&#xE3;o (melhor para jogos)" FontSize="11" Foreground="#888"/>
-                            </StackPanel>
-                            <Button x:Name="BtnToggleTimerCoalescing" Grid.Column="2" Content="OFF" Height="26" Width="50" 
-                                    Background="{DynamicResource BorderSubtle}" Foreground="#999" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1"
-                                    Click="BtnToggleTimerCoalescing_Click" FontSize="11" FontWeight="Bold"/>
-                        </Grid>
-                    </Border>
-
-                    <!-- Input Queue Toggle -->
-                    <Border x:Name="BorderInputQueue" Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,8">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Ellipse x:Name="IndicatorInputQueue" Grid.Column="0" Width="10" Height="10" Fill="#666" Margin="0,0,10,0"/>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="Input Queue Optimize" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="Aumenta buffer de mouse/teclado (30 vs 100)" FontSize="11" Foreground="#888"/>
-                            </StackPanel>
-                            <Button x:Name="BtnToggleInputQueue" Grid.Column="2" Content="OFF" Height="26" Width="50" 
-                                    Background="{DynamicResource BorderSubtle}" Foreground="#999" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1"
-                                    Click="BtnToggleInputQueue_Click" FontSize="11" FontWeight="Bold"/>
-                        </Grid>
-                    </Border>
-
-                    <!-- Global Timer Toggle -->
-                    <Border x:Name="BorderGlobalTimer" Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,8">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Ellipse x:Name="IndicatorGlobalTimer" Grid.Column="0" Width="10" Height="10" Fill="#666" Margin="0,0,10,0"/>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="Global Timer Resolution" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="Permite apps pedir timers precisos (1ms)" FontSize="11" Foreground="#888"/>
-                            </StackPanel>
-                            <Button x:Name="BtnToggleGlobalTimer" Grid.Column="2" Content="OFF" Height="26" Width="50" 
-                                    Background="{DynamicResource BorderSubtle}" Foreground="#999" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1"
-                                    Click="BtnToggleGlobalTimer_Click" FontSize="11" FontWeight="Bold"/>
-                        </Grid>
-                    </Border>
-
-                    <!-- System Responsiveness Toggle -->
-                    <Border x:Name="BorderSysResp" Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,15">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Ellipse x:Name="IndicatorSysResp" Grid.Column="0" Width="10" Height="10" Fill="#666" Margin="0,0,10,0"/>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock Text="SystemResponsiveness Gaming" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="0 = M&#xE1;xima performance (desativa background)" FontSize="11" Foreground="#888"/>
-                            </StackPanel>
-                            <Button x:Name="BtnToggleSysResp" Grid.Column="2" Content="OFF" Height="26" Width="50" 
-                                    Background="{DynamicResource BorderSubtle}" Foreground="#999" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1"
-                                    Click="BtnToggleSysResp_Click" FontSize="11" FontWeight="Bold"/>
-                        </Grid>
-                    </Border>
-
-                    <Separator Background="{DynamicResource BorderSubtle}" Margin="0,0,0,15"/>
-
                     <!-- STATUS DOS TWEAKS -->
                     <TextBlock Text="Status Atual:" Foreground="#AAA" FontSize="11" Margin="0,0,0,8"/>
                     <TextBlock x:Name="TxtLatencyStatus" Text="Verificando..." FontSize="11" Foreground="#888" Margin="0,0,0,15" TextWrapping="Wrap"/>
@@ -952,7 +849,7 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Button Grid.Column="0" Content="FECHAR" Height="35" Style="{StaticResource SecondaryButtonStyle}" Click="BtnCancelLatencyMenu_Click"/>
-                        <Button Grid.Column="2" Content="APLICAR TODOS" Height="35" Style="{StaticResource GoldButtonStyle}" Click="BtnApplyAllLatency_Click" FontWeight="Bold"/>
+                        <Button Grid.Column="2" Content="APLICAR CORE PARKING" Height="35" Style="{StaticResource GoldButtonStyle}" Click="BtnApplyCoreParking_Click" FontWeight="Bold"/>
                         <Button Grid.Column="4" Content="REVERTER" Height="35" Style="{StaticResource SecondaryButtonStyle}" Click="BtnRevertLatencyMenu_Click" Foreground="#F44336"/>
                     </Grid>
                 </StackPanel>
@@ -961,7 +858,7 @@
         </Grid>
 
         
-        <!-- LOADING OVERLAY PARA BENCHMARK -->
+        <!-- LOADING OVERLAY PARA MEDIÇÃO E AJUSTE A/B DE LATÊNCIA -->
         <Grid x:Name="LoadingOverlayBenchmark" Visibility="Collapsed" Background="#CC000000">
             <Border Width="450" VerticalAlignment="Center" HorizontalAlignment="Center" 
                     Background="#1E1E1E" BorderBrush="{DynamicResource AccentColor}" BorderThickness="2" CornerRadius="12" Padding="30">
@@ -970,11 +867,11 @@
                     <TextBlock Text="&#x23F3;" FontSize="48" HorizontalAlignment="Center" Margin="0,0,0,15"/>
                     
                     <!-- T&#xED;tulo -->
-                    <TextBlock Text="BENCHMARK EM ANDAMENTO" FontSize="18" FontWeight="Bold" 
+                    <TextBlock Text="ANÁLISE DE LATÊNCIA EM ANDAMENTO" FontSize="18" FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}" HorizontalAlignment="Center" Margin="0,0,0,10"/>
                     
                     <!-- Descri&#xE7;&#xE3;o -->
-                    <TextBlock Text="Testando m&#xFA;ltiplos perfis de performance..." FontSize="12" 
+                    <TextBlock Text="Medindo o scheduler e validando um ajuste reversível do plano de energia..." FontSize="12"
                                Foreground="#AAA" HorizontalAlignment="Center" Margin="0,0,0,20" TextWrapping="Wrap"/>
                     
                     <!-- Progress Bar -->

@@ -5,7 +5,6 @@ using System.IO;
 using Microsoft.Win32;
 using System.Runtime.Versioning;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Linq;
 
@@ -30,31 +29,52 @@ namespace KitLugia.Core
             progressCallback?.Invoke("Limpando arquivos temporários nativamente...");
 
 
+            string localTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp");
+            string windowsTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            var allowedTempPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.GetFullPath(localTemp).TrimEnd(Path.DirectorySeparatorChar),
+                Path.GetFullPath(windowsTemp).TrimEnd(Path.DirectorySeparatorChar)
+            };
+
             var tempPaths = new[]
             {
                 Environment.GetEnvironmentVariable("TEMP"), // %TEMP% do usuário atual
                 Environment.GetEnvironmentVariable("TMP"),  // %TMP% do usuário atual
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp") // C:\Windows\Temp
+                windowsTemp // C:\Windows\Temp
             };
 
-            foreach (var tempPath in tempPaths)
+            foreach (var configuredPath in tempPaths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                if (string.IsNullOrEmpty(tempPath) || !Directory.Exists(tempPath))
+                string? tempPath = configuredPath?.Trim().Trim('"');
+                if (string.IsNullOrEmpty(tempPath))
                 {
-                    log.Add($"'{tempPath ?? "null"}': Não encontrado. Pulando.");
+                    log.Add("Variável TEMP/TMP vazia. Pulando.");
                     continue;
                 }
 
-
-                var dirName = tempPath.ToLower();
-                if (!dirName.Contains("temp") && !dirName.Contains("tmp"))
+                string canonicalTempPath;
+                try { canonicalTempPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(tempPath)).TrimEnd(Path.DirectorySeparatorChar); }
+                catch (Exception ex)
                 {
-                    log.Add($"'{tempPath}': Não é um diretório temporário. Pulando por segurança.");
+                    log.Add($"'{tempPath}': caminho inválido ({ex.Message}). Pulando por segurança.");
                     continue;
                 }
 
-                progressCallback?.Invoke($"Limpando {tempPath}...");
-                var result = CleanDirectory(tempPath, $"Temp ({Path.GetFileName(tempPath)})", progressCallback, minimumAge: TimeSpan.FromHours(1));
+                if (!Directory.Exists(canonicalTempPath))
+                {
+                    log.Add($"'{canonicalTempPath}': Não encontrado. Pulando.");
+                    continue;
+                }
+
+                if (!allowedTempPaths.Contains(canonicalTempPath))
+                {
+                    log.Add($"'{tempPath}': caminho TEMP/TMP personalizado fora dos diretórios permitidos. Pulando por segurança.");
+                    continue;
+                }
+
+                progressCallback?.Invoke($"Limpando {canonicalTempPath}...");
+                var result = CleanDirectory(canonicalTempPath, $"Temp ({Path.GetFileName(canonicalTempPath)})", progressCallback, minimumAge: TimeSpan.FromHours(1));
                 totalBytes += result.BytesFreed;
                 log.Add(result.Message);
                 log.AddRange(result.BlockedFiles);
@@ -89,6 +109,12 @@ namespace KitLugia.Core
 
             // Típico: 3-10 entradas de log
             var log = new List<string>(10);
+
+            progressCallback?.Invoke("Limpando Cache de Shader NVIDIA (DirectX)...");
+            var resultNvidiaDx = CleanDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"NVIDIA\DXCache"), "Cache de Shader NVIDIA (DirectX)", progressCallback, minimumAge: TimeSpan.FromHours(1));
+            totalBytes += resultNvidiaDx.BytesFreed;
+            log.Add(resultNvidiaDx.Message);
+            log.AddRange(resultNvidiaDx.BlockedFiles);
 
             progressCallback?.Invoke("Limpando Cache de Shader NVIDIA...");
             var resultNvidia = CleanDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"NVIDIA\GLCache"), "Cache de Shader NVIDIA", progressCallback, minimumAge: TimeSpan.FromHours(1));
@@ -240,14 +266,8 @@ namespace KitLugia.Core
         {
             var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Windows", "Explorer");
             progressCallback?.Invoke("Limpando Cache de Thumbnails...");
-            var result = CleanDirectory(path, "Cache de Thumbnails", progressCallback);
-            string sizeMb = (result.BytesFreed / (1024.0 * 1024.0)).ToString("N2");
-            var message = $"Cache de Thumbnails: {sizeMb} MB liberados";
-            if (result.BlockedFiles.Count > 0)
-            {
-                message += $" ({result.BlockedFiles.Count} arquivos travados)";
-            }
-            return (result.BytesFreed, message);
+            var result = CleanFilesByPattern(path, "thumbcache*.db", "Cache de Thumbnails", progressCallback);
+            return (result.BytesFreed, result.Message);
         }
 
         private static string CleanDnsCache()
@@ -267,14 +287,100 @@ namespace KitLugia.Core
         {
             var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Prefetch");
             progressCallback?.Invoke("Limpando Prefetch...");
-            var result = CleanDirectory(path, "Prefetch", progressCallback);
-            string sizeMb = (result.BytesFreed / (1024.0 * 1024.0)).ToString("N2");
-            var message = $"Prefetch: {sizeMb} MB liberados";
-            if (result.BlockedFiles.Count > 0)
+            var result = CleanFilesByPattern(path, "*.pf", "Prefetch", progressCallback);
+            return (result.BytesFreed, result.Message);
+        }
+
+        public static (long BytesFreed, int FilesDeleted, string Message, List<string> BlockedFiles) CleanPrefetchFiles(Action<string>? progressCallback = null)
+        {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Prefetch");
+            return CleanFilesByPattern(path, "*.pf", "Prefetch", progressCallback);
+        }
+
+        public static (long BytesFreed, int FilesDeleted, string Message, List<string> BlockedFiles) CleanThumbnailCacheFiles(Action<string>? progressCallback = null)
+        {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Windows", "Explorer");
+            return CleanFilesByPattern(path, "thumbcache*.db", "Cache de Thumbnails", progressCallback);
+        }
+
+        private static (long BytesFreed, int FilesDeleted, string Message, List<string> BlockedFiles) CleanFilesByPattern(
+            string path, string pattern, string name, Action<string>? progressCallback = null)
+        {
+            long bytes = 0;
+            int deleted = 0;
+            int blockedCount = 0;
+            var blocked = new List<string>();
+            if (!Directory.Exists(path))
+                return (0, 0, $"'{name}': diretório não encontrado; nada foi alterado.", blocked);
+
+            string canonicalPath = Path.GetFullPath(path);
+            string pathRoot = Path.GetPathRoot(canonicalPath) ?? string.Empty;
+            if (string.Equals(canonicalPath.TrimEnd(Path.DirectorySeparatorChar), pathRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                return (0, 0, $"'{name}': caminho aponta para a raiz de uma unidade; operação bloqueada.", new List<string> { canonicalPath });
+
+            if (HasReparsePointInPath(canonicalPath))
+                return (0, 0, $"'{name}': diretório raiz é um link/junction; operação bloqueada.", new List<string> { canonicalPath });
+
+            // Estes dois alvos são diretórios planos e conhecidos do Windows. Não
+            // recursar evita atravessar junctions e limita a operação ao padrão exato.
+            try
             {
-                message += $" ({result.BlockedFiles.Count} arquivos travados)";
+                foreach (string file in Directory.EnumerateFiles(canonicalPath, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        var info = new FileInfo(file);
+                        long size = info.Length;
+                        if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if ((info.Attributes & FileAttributes.ReadOnly) != 0)
+                            info.Attributes &= ~FileAttributes.ReadOnly;
+                        File.Delete(file);
+                        bytes += size;
+                        deleted++;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        blockedCount++;
+                        if (ex is IOException ioException)
+                            CleanupLockDiagnostics.RecordFileLock(file, ioException);
+                        if (blocked.Count < 10)
+                            blocked.Add($"Não removido ({Path.GetFileName(file)}): {ex.Message}");
+                    }
+                }
             }
-            return (result.BytesFreed, message);
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                blockedCount++;
+                blocked.Add($"Não foi possível enumerar '{canonicalPath}': {ex.Message}");
+            }
+
+            string mb = (bytes / (1024.0 * 1024.0)).ToString("N2");
+            string message = $"{name}: {deleted} arquivo(s) correspondentes a '{pattern}' removidos, {mb} MB liberados";
+            if (blockedCount > 0) message += $"; {blockedCount} falha(s)/arquivo(s) em uso (até 10 detalhes no log)";
+            if (blockedCount > blocked.Count)
+                blocked.Add($"... e mais {blockedCount - blocked.Count} falha(s) não exibida(s)");
+            progressCallback?.Invoke(message);
+            return (bytes, deleted, message, blocked);
+        }
+
+        private static bool HasReparsePointInPath(string path)
+        {
+            try
+            {
+                DirectoryInfo? current = new DirectoryInfo(path);
+                while (current != null)
+                {
+                    if ((current.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return true;
+                    current = current.Parent;
+                }
+                return false;
+            }
+            catch
+            {
+                // Falha ao inspecionar a cadeia de diretórios => falhar fechado.
+                return true;
+            }
         }
 
         public static (long BytesFreed, string Message) CleanRecycleBin(Action<string>? progressCallback = null)
@@ -350,6 +456,13 @@ namespace KitLugia.Core
                 return (0, 0, $"'{name}': Não encontrado. Pulando.", new List<string>());
             }
 
+            path = Path.GetFullPath(path);
+            string pathRoot = Path.GetPathRoot(path) ?? string.Empty;
+            if (string.Equals(path.TrimEnd(Path.DirectorySeparatorChar), pathRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                return (0, 0, $"'{name}': caminho aponta para a raiz de uma unidade; operação bloqueada.", new List<string> { path });
+            if (HasReparsePointInPath(path))
+                return (0, 0, $"'{name}': diretório raiz é um link/junction; operação bloqueada.", new List<string> { path });
+
             long totalSize = 0;
             int fileCount = 0;
             int errorCount = 0;
@@ -358,13 +471,99 @@ namespace KitLugia.Core
             int blockedCount = 0;
             int skippedFreshCount = 0;
             const int MAX_BLOCKED_TO_SHOW = 10;
-            const int PROGRESS_INTERVAL = 250;
-            const int YIELD_INTERVAL = 200;
+            const int PROGRESS_CHECK_INTERVAL = 250;
+            const int PROGRESS_FILE_INTERVAL = 5000;
+            const long PROGRESS_MIN_INTERVAL_MS = 1000;
             const int MAX_DEPTH = 50; // Limita profundidade para evitar loops infinitos
+            var progressTimer = Stopwatch.StartNew();
             int currentDepth = 0;
             DateTime? newestAllowedWriteTime = minimumAge.HasValue
                 ? DateTime.Now.Subtract(minimumAge.Value)
                 : null;
+
+            void ProcessFile(string filePath, long fileSize, FileAttributes attributes, DateTime lastWriteTime)
+            {
+                try
+                {
+                    if (newestAllowedWriteTime.HasValue && lastWriteTime > newestAllowedWriteTime.Value)
+                    {
+                        skippedFreshCount++;
+                        return;
+                    }
+
+                    if ((attributes & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(filePath, attributes & ~FileAttributes.ReadOnly);
+
+                    File.Delete(filePath);
+                    totalSize += fileSize;
+                    fileCount++;
+                    processedCount++;
+
+                    // Sem Sleep entre lotes; callbacks continuam limitados para
+                    // não inundar Dispatcher/LogScroller.
+                    if (progressCallback != null && processedCount % PROGRESS_CHECK_INTERVAL == 0 &&
+                        (processedCount % PROGRESS_FILE_INTERVAL == 0 || progressTimer.ElapsedMilliseconds >= PROGRESS_MIN_INTERVAL_MS))
+                    {
+                        progressCallback($"Limpando {name}: {fileCount:N0} arquivos removidos...");
+                        progressTimer.Restart();
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    errorCount++;
+                    blockedCount++;
+                    if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                        blockedFiles.Add($"🔒 Sem permissão: {Path.GetFileName(filePath)}");
+                }
+                catch (IOException ex)
+                {
+                    errorCount++;
+                    blockedCount++;
+                    CleanupLockDiagnostics.RecordFileLock(filePath, ex);
+                    if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                        blockedFiles.Add($"🔒 Em uso: {Path.GetFileName(filePath)}");
+                }
+                catch (Exception)
+                {
+                    errorCount++;
+                    blockedCount++;
+                    if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                        blockedFiles.Add($"⚠️ Erro: {Path.GetFileName(filePath)}");
+                }
+            }
+
+            void ProcessDirectory(string subDirPath, FileAttributes attributes, int depth)
+            {
+                try
+                {
+                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                        return;
+
+                    Traverse(subDirPath, depth + 1);
+                    Directory.Delete(subDirPath, recursive: false);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    errorCount++;
+                    blockedCount++;
+                    if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                        blockedFiles.Add($"🔒 Diretório sem permissão: {Path.GetFileName(subDirPath)}");
+                }
+                catch (IOException)
+                {
+                    errorCount++;
+                    blockedCount++;
+                    if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                        blockedFiles.Add($"🔒 Diretório em uso: {Path.GetFileName(subDirPath)}");
+                }
+                catch (Exception)
+                {
+                    errorCount++;
+                    blockedCount++;
+                    if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                        blockedFiles.Add($"⚠️ Erro diretório: {Path.GetFileName(subDirPath)}");
+                }
+            }
 
             void Traverse(string dirPath, int depth)
             {
@@ -376,106 +575,48 @@ namespace KitLugia.Core
 
                 try
                 {
-                    foreach (var filePath in Directory.EnumerateFiles(dirPath, "*", SearchOption.TopDirectoryOnly))
+                    // Uma chamada Rust devolve nome, atributos, tamanho e FILETIME
+                    // de todos os filhos diretos. Isso evita FileInfo por arquivo
+                    // (uma consulta extra ao filesystem). O Rust não apaga nada.
+                    // Se a DLL/export estiver ausente, o buffer estourar ou a
+                    // enumeração nativa falhar, preservamos o caminho .NET original.
+                    if (NativeCleanupEnumerator.TryEnumerate(dirPath, out var nativeEntries))
                     {
-                        try
+                        foreach (var entry in nativeEntries)
                         {
-                            var fileInfo = new FileInfo(filePath);
-                            if (newestAllowedWriteTime.HasValue && fileInfo.LastWriteTime > newestAllowedWriteTime.Value)
-                            {
-                                skippedFreshCount++;
-                                continue;
-                            }
-
-                            long fileSize = fileInfo.Length;
-                            if ((fileInfo.Attributes & FileAttributes.ReadOnly) != 0)
-                            {
-                                fileInfo.Attributes &= ~FileAttributes.ReadOnly;
-                            }
-
-                            File.Delete(filePath);
-                            totalSize += fileSize;
-                            fileCount++;
-                            processedCount++;
-
-                            if (progressCallback != null && processedCount % PROGRESS_INTERVAL == 0)
-                            {
-                                progressCallback($"Limpando {name}: {fileCount} arquivos...");
-                            }
-
-                            if (processedCount % YIELD_INTERVAL == 0)
-                            {
-                                Thread.Sleep(1);
-                            }
+                            if (entry.IsDirectory) continue;
+                            ProcessFile(Path.Combine(dirPath, entry.Name), entry.Size, entry.Attributes, entry.LastWriteTime);
                         }
-                        catch (UnauthorizedAccessException)
+                        foreach (var entry in nativeEntries)
                         {
-                            errorCount++;
-                            blockedCount++;
-                            if (blockedCount <= MAX_BLOCKED_TO_SHOW)
-                            {
-                                blockedFiles.Add($"🔒 Sem permissão: {Path.GetFileName(filePath)}");
-                            }
-                        }
-                        catch (IOException)
-                        {
-                            errorCount++;
-                            blockedCount++;
-                            if (blockedCount <= MAX_BLOCKED_TO_SHOW)
-                            {
-                                blockedFiles.Add($"🔒 Em uso: {Path.GetFileName(filePath)}");
-                            }
-                        }
-                        catch (Exception)
-                        {
-                            errorCount++;
-                            blockedCount++;
-                            if (blockedCount <= MAX_BLOCKED_TO_SHOW)
-                            {
-                                blockedFiles.Add($"⚠️ Erro: {Path.GetFileName(filePath)}");
-                            }
+                            if (!entry.IsDirectory) continue;
+                            ProcessDirectory(Path.Combine(dirPath, entry.Name), entry.Attributes, depth);
                         }
                     }
-
-                    foreach (var subDirPath in Directory.EnumerateDirectories(dirPath, "*", SearchOption.TopDirectoryOnly))
+                    else
                     {
-                        try
+                        foreach (var filePath in Directory.EnumerateFiles(dirPath, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            try
+                            {
+                                var fileInfo = new FileInfo(filePath);
+                                ProcessFile(filePath, fileInfo.Length, fileInfo.Attributes, fileInfo.LastWriteTime);
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                errorCount++;
+                                blockedCount++;
+                                if (ex is IOException ioException)
+                                    CleanupLockDiagnostics.RecordFileLock(filePath, ioException);
+                                if (blockedCount <= MAX_BLOCKED_TO_SHOW)
+                                    blockedFiles.Add($"🔒 Não foi possível ler: {Path.GetFileName(filePath)}");
+                            }
+                        }
+
+                        foreach (var subDirPath in Directory.EnumerateDirectories(dirPath, "*", SearchOption.TopDirectoryOnly))
                         {
                             var dirInfo = new DirectoryInfo(subDirPath);
-                            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                            {
-                                continue;
-                            }
-
-                            Traverse(subDirPath, depth + 1);
-                            Directory.Delete(subDirPath, recursive: false);
-                        }
-                        catch (UnauthorizedAccessException)
-                        {
-                            errorCount++;
-                            blockedCount++;
-                            if (blockedCount <= MAX_BLOCKED_TO_SHOW)
-                            {
-                                blockedFiles.Add($"🔒 Diretório sem permissão: {Path.GetFileName(subDirPath)}");
-                            }
-                        }
-                        catch (IOException)
-                        {
-                            errorCount++;
-                            blockedCount++;
-                            if (blockedCount <= MAX_BLOCKED_TO_SHOW)
-                            {
-                                blockedFiles.Add($"🔒 Diretório em uso: {Path.GetFileName(subDirPath)}");
-                            }
-                        }
-                        catch (Exception)
-                        {
-                            errorCount++;
-                            blockedCount++;
-                            if (blockedCount <= MAX_BLOCKED_TO_SHOW)
-                            {
-                                blockedFiles.Add($"⚠️ Erro diretório: {Path.GetFileName(subDirPath)}");
-                            }
+                            ProcessDirectory(subDirPath, dirInfo.Attributes, depth);
                         }
                     }
                 }

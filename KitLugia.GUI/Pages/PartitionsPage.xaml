@@ -311,83 +311,30 @@
 
                             <!-- ═══ DIAGNÓSTICO DE SHRINK (somente leitura) ═══ -->
                             <TextBlock Text="ANÁLISE DE SHRINK" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,8"/>
-                            <Button x:Name="BtnShrinkDiag" Content="🔍 DIAGNOSTICAR BLOQUEIO" Click="BtnShrinkDiag_Click"
+                            <Button x:Name="BtnShrinkDiag" Content="🔍 DIAGNOSTICAR VOLUME" Click="BtnShrinkDiag_Click"
                                     Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8" Height="36"
-                                    ToolTip="Descobre qual arquivo impede o shrink. Somente leitura — não altera nada."/>
+                                    ToolTip="Relatório somente leitura sobre limites e arquivos NTFS vistos pelo Windows. O Hop trabalha offline e não depende desse limite."/>
                             <Button x:Name="BtnSaveShrinkReport" Content="💾 SALVAR RELATÓRIO" Click="BtnSaveShrinkReport_Click"
                                     Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8" Height="36" IsEnabled="False"
                                     ToolTip="Grava o diagnóstico na Área de Trabalho para enviar no chat"/>
                             <Button x:Name="BtnCopyShrinkReport" Content="📋 COPIAR RELATÓRIO" Click="BtnCopyShrinkReport_Click"
                                     Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,12" Height="36" IsEnabled="False"/>
 
-                            <!-- DEEP SHRINK (metodo hop) -->
-                            <Expander Header="DEEP SHRINK — ferramentas avançadas" Foreground="{DynamicResource TextSecondary}" FontSize="12" Margin="0,0,0,10" IsExpanded="False">
-                                <StackPanel Margin="0,10,0,0">
-                            <TextBlock Text="DEEP SHRINK" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,8"/>
-                            <Button x:Name="BtnDeepShrink" Content="&#x26A0; DEEP SHRINK (1 REBOOT)" Click="BtnDeepShrink_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8" Height="36"
-                                    BorderBrush="#44FF8800" Foreground="#FFFFAA55"
-                                    ToolTip="Metodo do hop: desliga hibernacao, remove pagefile/journal/VSS, defrag + retry. ALTERA O SISTEMA - use em VM com snapshot."/>
-                            <Button x:Name="BtnDeepShrinkDefragOnly" Content="&#x1F527; SO DEFRAG + RETRY" Click="BtnDeepShrinkDefragOnly_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8" Height="36"
-                                    ToolTip="Nao apaga nada: roda defrag C: /X e reconsulta o limite. Seguro."/>
-                            <Button x:Name="BtnSaveDeepReport" Content="&#x1F4BE; SALVAR RESULTADO" Click="BtnSaveDeepReport_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,12" Height="36" IsEnabled="False"/>
-
-                            <Border Background="#0D0D0D" BorderBrush="#2A2A2A" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,12">
-                                <TextBox x:Name="TxtDeepLog" IsReadOnly="True" AcceptsReturn="True"
-                                         FontFamily="Consolas" FontSize="10" Background="Transparent"
-                                         Foreground="#9CD89C" BorderThickness="0" TextWrapping="Wrap"
-                                         MinHeight="70" MaxHeight="160" VerticalScrollBarVisibility="Auto"
-                                         Text="(Deep Shrink nao executado)"/>
-                            </Border>
-                                </StackPanel>
-                            </Expander>
-
-                            <!-- LAB HOP (teste em VM) -->
-                            <Expander Header="LAB HOP — somente VM" Foreground="{DynamicResource TextSecondary}" FontSize="12" Margin="0,0,0,10" IsExpanded="False">
-                                <StackPanel Margin="0,10,0,0">
-                            <TextBlock Text="LAB HOP (VM)" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,8"/>
-                            <Button x:Name="BtnHopDiag" Content="1 DIAGNOSTICAR" Click="BtnHopDiag_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="32"
-                                    ToolTip="Evento 259: qual arquivo bloqueia. S&#243; leitura."/>
-                            <Button x:Name="BtnHopDefrag" Content="2 DEFRAG + RETRY" Click="BtnHopDefrag_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="32"
-                                    ToolTip="defrag /X, 4 tentativas em 900s. N&#227;o apaga nada."/>
-                            <Button x:Name="BtnHopHiber" Content="3 HIBERNA&#199;&#195;O OFF" Click="BtnHopHiber_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="32"
-                                    ToolTip="powercfg /h off. Revers&#237;vel."/>
-                            <Button x:Name="BtnHopPagefile" Content="4 PAGEFILE OFF" Click="BtnHopPagefile_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="32"
-                                    ToolTip="Remove do registro PagingFiles. Revers&#237;vel."/>
-                            <Button x:Name="BtnHopVss" Content="5 VSS DELETE" Click="BtnHopVss_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="32"
-                                    BorderBrush="#44FF4444" Foreground="#FFFF6666"
-                                    ToolTip="APAGA pontos de restaura&#231;&#227;o. IRREVERS&#205;VEL."/>
-                            <Button x:Name="BtnHopUsn" Content="6 USN DELETE" Click="BtnHopUsn_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="32"
-                                    ToolTip="fsutil usn deletejournal. Windows recria."/>
-                            <Button x:Name="BtnHopNuclear" Content="&#9762; NUCLEAR $Mft" Click="BtnHopNuclear_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Height="40"
-                                    BorderBrush="#88FF2222" Foreground="#FFFF5555" FontWeight="Bold"
-                                    ToolTip="Move clusters de $Mft::$BITMAP com FSCTL_MOVE_FILE (porta do hop). Risco de volume inmont&#225;vel. S&#211; EM VM."/>
-                            <Button x:Name="BtnHopSave" Content="&#128190; SALVAR LOG HOP" Click="BtnHopSave_Click"
-                                    Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,8" Height="32"/>
-                            <Border Background="#0D0D0D" BorderBrush="#2A2A2A" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,12">
-                                <TextBox x:Name="TxtHopLog" IsReadOnly="True" AcceptsReturn="True"
-                                         FontFamily="Consolas" FontSize="10" Background="Transparent"
-                                         Foreground="#9CD89C" BorderThickness="0" TextWrapping="Wrap"
-                                         MinHeight="60" MaxHeight="140" VerticalScrollBarVisibility="Auto"
-                                         Text="(lab hop: nada executado)"/>
-                            </Border>
-                                </StackPanel>
-                            </Expander>
-
                             <!-- resultado compacto -->
                             <Border Background="#0D0D0D" BorderBrush="#2A2A2A" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12">
                                 <StackPanel>
                                     <TextBlock x:Name="TxtShrinkBlockerLabel" Text="Bloqueador: (não analisado)" FontSize="11" Foreground="#999" TextWrapping="Wrap"/>
                                     <TextBlock x:Name="TxtShrinkMaxLabel" Text="Máx. encolhível: --" FontSize="11" Foreground="#999" Margin="0,4,0,0"/>
+                                </StackPanel>
+                            </Border>
+
+                            <Border Background="#FF3A1010" BorderBrush="#FFFF3333" BorderThickness="2" CornerRadius="8" Padding="12" Margin="0,0,0,12">
+                                <StackPanel>
+                                    <TextBlock Text="⚠️ EXPERIMENTO NTFS — MOVIMENTAR $MFT::$BITMAP" Foreground="#FFFF7777" FontSize="12" FontWeight="Bold" TextWrapping="Wrap"/>
+                                    <TextBlock Text="RISCO REAL DE CORROMPER O NTFS E DEIXAR ESTA UNIDADE INACESSÍVEL. Uma falha ou interrupção pode causar perda de dados e tornar pontos de restauração inacessíveis. Não apaga VSS intencionalmente, mas não há rollback seguro. Use somente em VM descartável com snapshot e backup integral." Foreground="#FFFFDADA" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,7,0,10"/>
+                                    <Button x:Name="BtnExperimentalMft" Content="EXECUTAR MOVIMENTAÇÃO EXPERIMENTAL $MFT" Click="BtnExperimentalMft_Click"
+                                            Background="#FF8B1717" Foreground="White" BorderBrush="#FFFF7777" BorderThickness="1" Padding="8,9"
+                                            FontSize="10" FontWeight="Bold" IsEnabled="False" ToolTip="Somente para VM descartável com snapshot restaurável."/>
                                 </StackPanel>
                             </Border>
 
@@ -572,10 +519,22 @@
                     <Border Background="#11D4AF37" BorderThickness="0,0,0,1" BorderBrush="#33D4AF37" Padding="0,0,0,15" Margin="0,0,0,20">
                         <StackPanel>
                             <TextBlock Text="A partição será reduzida, liberando espaço não alocado no final." Foreground="{DynamicResource TextMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
-                            <TextBlock x:Name="TxtMaxShrinkInfo" Text="Máximo reduzível: 0 MB" Foreground="White" FontSize="13" FontWeight="SemiBold"/>
-                            <TextBlock x:Name="TxtShrinkWarning" Text="⚠️ Mesmo offline, DiskPart tem limitações (tamanho mínimo do volume). Use valores conservadores." Foreground="#FFA500" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed"/>
+                            <TextBlock x:Name="TxtMaxShrinkInfo" Text="Máximo estimado Hop: 0 MB" Foreground="White" FontSize="13" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="TxtShrinkWarning" Text="O Hop trabalha fora do Windows e preserva pagefile, hibernação e pontos de restauração." Foreground="#FFA500" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed"/>
                         </StackPanel>
                     </Border>
+
+                    <Border Background="#1427AE60" BorderBrush="#5576D39B" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="REDUÇÃO OFFLINE — HOP" Foreground="#FF9BE7B0" FontWeight="Bold" FontSize="12" Margin="0,0,0,6"/>
+                            <TextBlock Text="O KitLugia usa o Linux mínimo integrado e o ntfsresize para realocar arquivos NTFS fora do Windows. Não depende de WinPE/WinRE e não desativa hibernação, não altera pagefile e não remove pontos de restauração. Requer UEFI + GPT + NTFS totalmente descriptografado."
+                                       Foreground="{DynamicResource TextMuted}" FontSize="10" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Button Content="🛠️ ABRIR FERRAMENTAS WINPE" Click="BtnOpenWinpeTools_Click"
+                            Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,16" Height="36"
+                            ToolTip="Abre a página própria do WinPE. A preparação continua sendo manual pelo botão Preparar daquela página."/>
 
                     <TextBlock Text="QUANTIDADE A RETIRAR:" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" Margin="0,0,0,10"/>
                     <Grid Margin="0,0,0,20">
@@ -595,19 +554,9 @@
                         <Button Content="MÁX." Click="BtnShrinkMax_Click" Style="{StaticResource GoldButtonStyle}" Margin="5,0,0,0" Height="34" FontWeight="Bold"/>
                     </UniformGrid>
 
-                    <!-- Emergency Pre-Boot Option (WinRE) -->
-                    <Border Background="#11FF3D00" BorderBrush="#33FF3D00" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,10,0,15">
-                        <StackPanel>
-                            <CheckBox x:Name="ChkEmergencyPreBoot" Content="🚨 Emergency Pre-Boot (WinRE + DISM)"
-                                      Foreground="#FFFF5555" FontWeight="Bold" FontSize="13" Margin="0,0,0,8" Checked="ChkEmergencyPreBoot_Checked" Unchecked="ChkEmergencyPreBoot_Unchecked"/>
-                            <TextBlock x:Name="TxtEmergencyWarning" Text="Usa WinRE modificado via DISM para reduzir sem as limitações do Windows. ⚠️ O sistema será REINICIADO automaticamente."
-                                      Foreground="{DynamicResource TextMuted}" FontSize="11" TextWrapping="Wrap" Margin="20,0,0,0" Visibility="Collapsed"/>
-                        </StackPanel>
-                    </Border>
-
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button Content="CANCELAR" Click="BtnCancelShrink_Click" Style="{StaticResource SecondaryButtonStyle}" Width="110" Height="38" Margin="0,0,10,0"/>
-                        <Button Content="REDUZIR AGORA" Click="BtnConfirmShrink_Click" Style="{StaticResource GoldButtonStyle}" Width="160" Height="40" FontWeight="Bold"/>
+                        <Button Content="REDUZIR COM HOP" Click="BtnConfirmShrink_Click" Style="{StaticResource GoldButtonStyle}" Width="160" Height="40" FontWeight="Bold"/>
                     </StackPanel>
                 </StackPanel>
             </Border>

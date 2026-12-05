@@ -19,6 +19,117 @@
         <Setter Property="FontSize" Value="12"/>
     </Style>
 
+    <!-- Padrao reutilizavel para menus de contexto do KitLugia.
+         Dimensoes fixas impedem que o menu oscile quando o hover altera o item destacado;
+         MaxHeight + ScrollViewer mantem menus longos dentro da tela. -->
+    <Style x:Key="KitContextMenuStyle" TargetType="ContextMenu">
+        <Setter Property="Width" Value="292"/>
+        <Setter Property="MinWidth" Value="292"/>
+        <Setter Property="MaxWidth" Value="292"/>
+        <Setter Property="MaxHeight" Value="460"/>
+        <Setter Property="Background" Value="{DynamicResource Surface0}"/>
+        <Setter Property="Foreground" Value="#E8E8E8"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="3"/>
+        <Setter Property="FontFamily" Value="Segoe UI, Segoe UI Emoji, Segoe UI Symbol, Arial"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContextMenu">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="6" Padding="{TemplateBinding Padding}">
+                        <ScrollViewer MaxHeight="452" VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled" CanContentScroll="True">
+                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                        </ScrollViewer>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="KitContextMenuItemStyle" TargetType="MenuItem">
+        <Setter Property="Foreground" Value="#E8E8E8"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Height" Value="34"/>
+        <Setter Property="MinHeight" Value="34"/>
+        <Setter Property="MaxHeight" Value="34"/>
+        <Setter Property="Padding" Value="10,0"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="MenuItem">
+                    <Border x:Name="ItemBorder" Background="{TemplateBinding Background}"
+                            CornerRadius="4" Margin="1,1" SnapsToDevicePixels="True">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="24"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="18"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="CheckMark" Text="&#x2713;" Foreground="{DynamicResource AccentColor}"
+                                       FontSize="13" FontWeight="Bold" HorizontalAlignment="Center"
+                                       VerticalAlignment="Center" Visibility="Collapsed"/>
+                            <ContentPresenter Grid.Column="1" ContentSource="Header" Margin="5,0,4,0"
+                                              VerticalAlignment="Center" RecognizesAccessKey="True"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"
+                                              TextElement.FontWeight="{TemplateBinding FontWeight}"/>
+                            <TextBlock x:Name="SubmenuArrow" Grid.Column="2" Text="&#x25B6;" FontSize="9"
+                                       Foreground="#888" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                       Visibility="Collapsed"/>
+                            <Popup x:Name="SubmenuHost" Placement="Right" VerticalOffset="-3" HorizontalOffset="-3"
+                                   IsOpen="{TemplateBinding IsSubmenuOpen}" AllowsTransparency="True"
+                                   Focusable="False" PopupAnimation="Fade">
+                                <Border Background="{DynamicResource Surface0}"
+                                        BorderBrush="{DynamicResource AccentColor}" BorderThickness="1"
+                                        CornerRadius="5" Padding="3">
+                                    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="HasItems" Value="True">
+                            <Setter TargetName="SubmenuArrow" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="ItemBorder" Property="Background" Value="#33FFD700"/>
+                            <Setter Property="Foreground" Value="#FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsSubmenuOpen" Value="True">
+                            <Setter TargetName="ItemBorder" Property="Background" Value="#33FFD700"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="#666666"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="KitContextMenuSeparatorStyle" TargetType="Separator">
+        <Setter Property="Background" Value="#3A3A3A"/>
+        <Setter Property="Margin" Value="9,4"/>
+        <Setter Property="Height" Value="1"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Separator">
+                    <Rectangle Height="1" Fill="{TemplateBinding Background}"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style TargetType="MenuItem">
         <Setter Property="Foreground" Value="#E0E0E0"/>
         <Setter Property="Background" Value="#0F0F0F"/>

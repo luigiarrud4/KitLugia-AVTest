@@ -1,4 +1,6 @@
 ﻿using System;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,6 +17,23 @@ using Clipboard = System.Windows.Clipboard;
 
 namespace KitLugia.GUI.Controls
 {
+    public sealed class LogLineBrushConverter : IValueConverter
+    {
+        public object Convert(object value, Type targetType, object parameter, System.Globalization.CultureInfo culture)
+        {
+            string line = value as string ?? "";
+            if (GlobalConsole.IsErrorLine(line)) return System.Windows.Media.Brushes.IndianRed;
+            if (GlobalConsole.IsWarningLine(line)) return System.Windows.Media.Brushes.Orange;
+            if (GlobalConsole.IsSuccessLine(line)) return System.Windows.Media.Brushes.LightGreen;
+            if (line.Contains("[DISK]", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("[BACKGROUND TASK]", StringComparison.OrdinalIgnoreCase)) return System.Windows.Media.Brushes.LightSkyBlue;
+            return new SolidColorBrush(System.Windows.Media.Color.FromRgb(210, 210, 210));
+        }
+
+        public object ConvertBack(object value, Type targetType, object parameter, System.Globalization.CultureInfo culture)
+            => System.Windows.Data.Binding.DoNothing;
+    }
+
     public partial class GlobalConsole : UserControl
     {
         // Evento para avisar a MainWindow que o usuário quer fechar o console
@@ -23,6 +42,8 @@ namespace KitLugia.GUI.Controls
         // Auto-scroll inteligente: só acompanha se o usuário estiver no rodapé.
         private bool _stickToBottom = true;
         private bool _copyAllInFlight;
+        private bool _refreshScheduled;
+        private bool _refreshShouldScroll;
 
         public GlobalConsole()
         {
@@ -45,20 +66,23 @@ namespace KitLugia.GUI.Controls
 
         // Anexa ao dispatcher (barato) e bate o scroll no fim somente quando o usuário
         // estiver no rodapé — investigar logs antigos não é mais roubado pelo auto-scroll.
-        private void OnLogAdded()
+        private void OnLogAdded(bool shouldScroll)
         {
             if (Application.Current?.Dispatcher == null || Application.Current.Dispatcher.HasShutdownFinished) return;
+            _refreshShouldScroll |= shouldScroll;
+            if (_refreshScheduled) return;
+            _refreshScheduled = true;
 
             Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
+                _refreshScheduled = false;
+                bool shouldScrollNow = _refreshShouldScroll;
+                _refreshShouldScroll = false;
                 try
                 {
-                    var view = CollectionViewSource.GetDefaultView(LogList.ItemsSource);
-                    view?.Refresh();
-
                     TxtCount.Text = FormatCount();
 
-                    if (_stickToBottom && LogList.Items.Count > 0)
+                    if (shouldScrollNow && IsVisible && _stickToBottom && LogList.Items.Count > 0)
                         LogList.ScrollIntoView(LogList.Items[LogList.Items.Count - 1]);
                 }
                 catch (Exception ex)
@@ -72,7 +96,7 @@ namespace KitLugia.GUI.Controls
         {
             long total = LogStore.TotalLines;
             if (total == 0) return "0 linhas";
-            return $"{total:N0} linhas em disco | {ConsoleManager.Logs.Count:N0} na memoria";
+            return $"{LogList.Items.Count:N0} visíveis | {total:N0} na sessão";
         }
 
         // Scroll "inteligente": detecta quando o usuário sobe para investigar algo.
@@ -90,34 +114,118 @@ namespace KitLugia.GUI.Controls
 
         private void TxtSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
+            ApplyFilters();
+        }
+
+        private void CmbLevelFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (LogList != null) ApplyFilters();
+        }
+
+        private void ApplyFilters()
+        {
             var view = CollectionViewSource.GetDefaultView(LogList.ItemsSource);
             if (view == null) return;
 
-            var term = TxtSearch.Text.Trim();
-            if (string.IsNullOrEmpty(term))
-            {
-                view.Filter = null;
-                TxtTitleStatus.Text = " | Logs ILIMITADOS (virtualizado)";
-                TxtTitleStatus.Foreground = System.Windows.Media.Brushes.Gray;
-            }
-            else
-            {
-                view.Filter = (o) => o is string s &&
-                                     s.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0;
-                TxtTitleStatus.Text = $" | Buscando: \"{term}\"";
-                TxtTitleStatus.Foreground = System.Windows.Media.Brushes.Orange;
-            }
+            string term = TxtSearch.Text.Trim();
+            string level = (CmbLevelFilter.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "all";
+            view.Filter = item => item is string line
+                && (string.IsNullOrEmpty(term) || line.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0)
+                && MatchesLevel(line, level);
             view.Refresh();
+
+            TxtTitleStatus.Text = string.IsNullOrEmpty(term) && level == "all"
+                ? " | Logs da sessão"
+                : $" | Filtro: {(level == "all" ? "todos" : level)}{(string.IsNullOrEmpty(term) ? "" : $" + {term}")}";
+            TxtTitleStatus.Foreground = string.IsNullOrEmpty(term) && level == "all"
+                ? System.Windows.Media.Brushes.Gray : System.Windows.Media.Brushes.Orange;
+            TxtCount.Text = FormatCount();
         }
 
-        private void BtnCopySelection_Click(object sender, RoutedEventArgs e)
+        private static bool MatchesLevel(string line, string level) => level switch
+        {
+            "error" => IsErrorLine(line),
+            "warning" => IsWarningLine(line),
+            "success" => IsSuccessLine(line),
+            "action" => line.Contains("[STARTUP]", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("[BACKGROUND TASK]", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("[SERVIÇO]", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("[EXEC]", StringComparison.OrdinalIgnoreCase),
+            _ => true
+        };
+
+        internal static bool IsErrorLine(string line) =>
+            line.Contains("[ERRO]", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("[ERROR]", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("❌", StringComparison.Ordinal);
+
+        internal static bool IsWarningLine(string line) =>
+            line.Contains("[AVISO]", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("[WARN]", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("⚠️", StringComparison.Ordinal);
+
+        internal static bool IsSuccessLine(string line) =>
+            line.Contains("[OK]", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("SUCESSO", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("CONCLUÍD", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Habilitado", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Desabilitado", StringComparison.OrdinalIgnoreCase);
+
+        private static Task<bool> TrySetClipboardTextAsync(string text)
+        {
+            // Clipboard do Windows pode bloquear dentro de SetText (COM), não apenas
+            // retornar CLIPBRD_E_CANT_OPEN. Nunca execute essa chamada na thread do WPF.
+            var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
+                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    for (int attempt = 0; attempt < 6; attempt++)
+                    {
+                        try
+                        {
+                            Clipboard.SetText(text);
+                            completion.TrySetResult(true);
+                            return;
+                        }
+                        catch (COMException ex) when (unchecked((uint)ex.HResult) == 0x800401D0)
+                        {
+                            if (attempt == 5) break;
+                            System.Threading.Thread.Sleep(100 + attempt * 100);
+                        }
+                    }
+                    completion.TrySetResult(false);
+                }
+                catch (Exception ex)
+                {
+                    completion.TrySetException(ex);
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "KitLugia-Clipboard-STA"
+            };
+            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.Start();
+            return completion.Task;
+        }
+
+        private static string SaveClipboardFallback(string text)
+        {
+            string path = Path.Combine(Path.GetTempPath(), $"KitLugia-Log-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
+            File.WriteAllText(path, text, Encoding.UTF8);
+            return path;
+        }
+
+        private async void BtnCopySelection_Click(object sender, RoutedEventArgs e)
         {
             try
             {
                 int count = LogList.SelectedItems.Count;
                 if (count == 0)
                 {
-                    ConsoleManager.WriteLine("Nenhuma linha selecionada. Ctrl+clique ou arraste para selecionar.");
+                    ConsoleManager.WriteStatusLine("Nenhuma linha selecionada. Ctrl+clique ou arraste para selecionar.");
                     return;
                 }
 
@@ -131,12 +239,18 @@ namespace KitLugia.GUI.Controls
                     }
                 }
 
-                Clipboard.SetText(sb.ToString());
-                ConsoleManager.WriteLine($"Copiadas {count} linha(s) selecionada(s).");
+                string selectedText = sb.ToString();
+                if (await TrySetClipboardTextAsync(selectedText))
+                    ConsoleManager.WriteStatusLine($"Copiadas {count} linha(s) selecionada(s).");
+                else
+                {
+                    var fallbackPath = await System.Threading.Tasks.Task.Run(() => SaveClipboardFallback(selectedText));
+                    ConsoleManager.WriteStatusLine($"Clipboard ocupado. Seleção salva em: {fallbackPath}");
+                }
             }
             catch (Exception ex)
             {
-                ConsoleManager.WriteLine($"Erro ao copiar seleção: {ex.Message}");
+                ConsoleManager.WriteStatusLine($"Falha ao copiar seleção: {ex.Message}");
             }
         }
 
@@ -183,17 +297,22 @@ namespace KitLugia.GUI.Controls
 
                 if (string.IsNullOrEmpty(fullText))
                 {
-                    ConsoleManager.WriteLine("Nenhum log disponível para copiar.");
+                    ConsoleManager.WriteStatusLine("Nenhum log disponível para copiar.");
                     return;
                 }
 
                 int lines = CountLines(fullText);
-                Clipboard.SetText(fullText);
-                ConsoleManager.WriteLine($"Copiado log completo ({lines:N0} linhas) para a área de transferência.");
+                if (await TrySetClipboardTextAsync(fullText))
+                    ConsoleManager.WriteStatusLine($"Copiado log completo ({lines:N0} linhas) para a área de transferência.");
+                else
+                {
+                    var fallbackPath = await System.Threading.Tasks.Task.Run(() => SaveClipboardFallback(fullText));
+                    ConsoleManager.WriteStatusLine($"Clipboard ocupado após 6 tentativas. Log completo salvo em: {fallbackPath}");
+                }
             }
             catch (Exception ex)
             {
-                ConsoleManager.WriteLine($"Erro ao copiar log completo: {ex.Message}");
+                ConsoleManager.WriteStatusLine($"Erro ao copiar log completo: {ex.Message}");
             }
             finally
             {
@@ -252,7 +371,7 @@ namespace KitLugia.GUI.Controls
 
         private void UpdateStatusDisplay()
         {
-            TxtTitleStatus.Text = " | Logs ILIMITADOS (virtualizado)";
+            TxtTitleStatus.Text = " | Logs da sessão";
             TxtTitleStatus.Foreground = System.Windows.Media.Brushes.Gray;
             TxtCount.Text = FormatCount();
         }

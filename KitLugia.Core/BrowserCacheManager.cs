@@ -12,7 +12,7 @@ namespace KitLugia.Core
     [SupportedOSPlatform("windows")]
     public static class BrowserCacheManager
     {
-        public record BrowserCacheResult(string BrowserName, long BytesFreed, int FilesDeleted, bool Found, string Message);
+        public record BrowserCacheResult(string BrowserName, long BytesFreed, int FilesDeleted, bool Found, string Message, int FailedItems = 0);
 
         /// <summary>
         /// Retorna todos os navegadores detectados no sistema com seus tamanhos de cache.
@@ -71,6 +71,7 @@ namespace KitLugia.Core
 
             long totalBytes = 0;
             int totalFiles = 0;
+            int failedItems = 0;
             bool anyFound = false;
 
             foreach (var cachePath in def.CachePaths)
@@ -82,14 +83,27 @@ namespace KitLugia.Core
                 var result = Toolbox.CleanDirectory(cachePath, $"{def.Name} Cache", progress, minimumAge: TimeSpan.FromHours(1));
                 totalBytes += result.BytesFreed;
                 totalFiles += result.FilesDeleted;
+                failedItems += CountBlockedItems(result.BlockedFiles);
             }
 
             if (!anyFound)
                 return new BrowserCacheResult(browserName, 0, 0, false, $"{browserName} não está instalado ou cache não encontrado.");
 
             string sizeMb = (totalBytes / 1024.0 / 1024.0).ToString("N2");
-            return new BrowserCacheResult(browserName, totalBytes, totalFiles, true,
-                $"{browserName}: {totalFiles} arquivos removidos ({sizeMb} MB liberados).");
+            string message = $"{browserName}: {totalFiles} arquivos removidos ({sizeMb} MB liberados).";
+            if (failedItems > 0) message += $" {failedItems} arquivo(s)/pasta(s) não removido(s) — em uso ou sem permissão.";
+            return new BrowserCacheResult(browserName, totalBytes, totalFiles, true, message, failedItems);
+        }
+
+        private static int CountBlockedItems(List<string> blocked)
+        {
+            if (blocked.Count == 0) return 0;
+            string? summary = blocked.Find(line => line.StartsWith("... e mais ", StringComparison.Ordinal));
+            if (summary == null) return blocked.Count;
+
+            string[] parts = summary.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            int additional = parts.Length > 3 && int.TryParse(parts[3], out int parsed) ? parsed : 0;
+            return Math.Max(0, blocked.Count - 1) + additional;
         }
 
         /// <summary>
@@ -120,10 +134,64 @@ namespace KitLugia.Core
         {
             try
             {
-                long size = 0;
-                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                DirectoryInfo? ancestor = new DirectoryInfo(Path.GetFullPath(path));
+                while (ancestor != null)
                 {
-                    try { size += new FileInfo(file).Length; } catch { /* arquivo inacessível durante enumeração — ignora */ }
+                    if ((ancestor.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return 0;
+                    ancestor = ancestor.Parent;
+                }
+
+                long size = 0;
+                var pending = new Stack<(string Path, int Depth)>();
+                pending.Push((path, 0));
+                while (pending.Count > 0)
+                {
+                    var current = pending.Pop();
+                    if (current.Depth > 50) continue;
+
+                    // Reutiliza o lote Win32/Rust também no preview de tamanho:
+                    // os metadados já vêm da enumeração, evitando FileInfo por
+                    // arquivo. O fallback abaixo preserva o comportamento .NET.
+                    if (NativeCleanupEnumerator.TryEnumerate(current.Path, out var nativeEntries))
+                    {
+                        foreach (var entry in nativeEntries)
+                        {
+                            if (entry.IsDirectory || (entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                                continue;
+                            size += entry.Size;
+                        }
+
+                        foreach (var entry in nativeEntries)
+                        {
+                            if (!entry.IsDirectory || (entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                                continue;
+                            pending.Push((Path.Combine(current.Path, entry.Name), current.Depth + 1));
+                        }
+                        continue;
+                    }
+
+                    foreach (var file in Directory.EnumerateFiles(current.Path, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(file);
+                            if ((info.Attributes & FileAttributes.ReparsePoint) == 0)
+                                size += info.Length;
+                        }
+                        catch { /* arquivo inacessível durante enumeração — ignora */ }
+                    }
+
+                    foreach (var directory in Directory.EnumerateDirectories(current.Path, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        try
+                        {
+                            var info = new DirectoryInfo(directory);
+                            if ((info.Attributes & FileAttributes.ReparsePoint) == 0)
+                                pending.Push((directory, current.Depth + 1));
+                        }
+                        catch { /* junction, pasta inacessível ou removida durante a varredura */ }
+                    }
                 }
                 return size;
             }
@@ -184,11 +252,9 @@ namespace KitLugia.Core
                 if (!isUserProfile) continue;
 
                 paths.Add(Path.Combine(profilePath, "Cache"));
-                paths.Add(Path.Combine(profilePath, "Cache", "Cache_Data"));
                 paths.Add(Path.Combine(profilePath, "Code Cache"));
                 paths.Add(Path.Combine(profilePath, "GPUCache"));
                 paths.Add(Path.Combine(profilePath, "Media Cache"));
-                paths.Add(Path.Combine(profilePath, "Service Worker", "CacheStorage"));
             }
 
             return paths;
@@ -203,10 +269,8 @@ namespace KitLugia.Core
             foreach (var profilePath in Directory.EnumerateDirectories(operaRoot))
             {
                 paths.Add(Path.Combine(profilePath, "Cache"));
-                paths.Add(Path.Combine(profilePath, "Cache", "Cache_Data"));
                 paths.Add(Path.Combine(profilePath, "Code Cache"));
                 paths.Add(Path.Combine(profilePath, "GPUCache"));
-                paths.Add(Path.Combine(profilePath, "Service Worker", "CacheStorage"));
             }
 
             return paths;
@@ -237,6 +301,7 @@ namespace KitLugia.Core
         public long CacheSizeBytes { get; set; }
         public List<string> CachePaths { get; set; } = new();
         public bool IsInstalled { get; set; }
+        public string CachePathsFormatted => string.Join(Environment.NewLine, CachePaths);
         public string CacheSizeFormatted => CacheSizeBytes switch
         {
             >= 1_073_741_824 => $"{CacheSizeBytes / 1_073_741_824.0:N1} GB",

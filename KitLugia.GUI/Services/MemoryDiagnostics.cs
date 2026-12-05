@@ -117,19 +117,23 @@ namespace KitLugia.GUI.Services
             System.Diagnostics.Debug.WriteLine(msg);
             KitLugia.Core.Logger.Log(msg);
             
-            // Força GC para verificar memória liberada
-            Task.Run(() =>
+            // Não forçar GC durante navegação: isso altera o cenário medido e pode
+            // introduzir pausas. Crescimento de Working Set isolado não prova leak.
+            _ = Task.Run(async () =>
             {
-                Thread.Sleep(1000); // Espera 1 segundo
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
-                GC.WaitForPendingFinalizers();
-                
-                var memAfter = GetCurrentMemoryBytes();
-                var diffMB = (memAfter - memBefore) / (1024.0 * 1024.0);
-                
-                if (diffMB > 5) // Alerta se cresceu mais de 5MB
+                await Task.Delay(1000).ConfigureAwait(false);
+                using var process = Process.GetCurrentProcess();
+                process.Refresh();
+                var memAfter = process.WorkingSet64;
+                var privateAfter = process.PrivateMemorySize64;
+                var gc = GC.GetGCMemoryInfo();
+                var deltaMB = (memAfter - memBefore) / (1024.0 * 1024.0);
+
+                if (deltaMB > 5)
                 {
-                    var alert = $"[MEMORY LEAK ALERT] Pós-navegação: +{diffMB:F1}MB não liberados!";
+                    var alert = $"[MEMORY OBSERVATION] Pós-navegação: Working Set mudou {deltaMB:+0.0;-0.0} MB; " +
+                        $"Private Bytes {privateAfter / 1024.0 / 1024.0:F1} MB; " +
+                        $"GC heap {gc.HeapSizeBytes / 1024.0 / 1024.0:F1} MB. Crescimento isolado não confirma leak.";
                     System.Diagnostics.Debug.WriteLine(alert);
                     KitLugia.Core.Logger.Log(alert);
                 }
@@ -141,23 +145,25 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public static (long Before, long After, long Freed) ForceGarbageCollection()
         {
-            var before = GetCurrentMemoryBytes();
-            
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true);
+            // API explícita de diagnóstico: reporta heap gerenciado, não Working Set.
+            var before = GC.GetTotalMemory(false);
+
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: true);
             GC.WaitForPendingFinalizers();
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true);
-            
-            var after = GetCurrentMemoryBytes();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: true);
+
+            var after = GC.GetTotalMemory(false);
             var freed = before - after;
             
             return (before, after, freed);
         }
         
         /// <summary>
-        /// Verifica se há vazamento de memória comparando com baseline
+        /// Indicador de crescimento do Working Set comparado ao baseline; não confirma leak.
         /// </summary>
         public static bool DetectLeak(long baselineBytes, double thresholdPercent = 50)
         {
+            if (baselineBytes <= 0 || thresholdPercent < 0) return false;
             var current = GetCurrentMemoryBytes();
             var growthPercent = ((current - baselineBytes) / (double)baselineBytes) * 100;
             

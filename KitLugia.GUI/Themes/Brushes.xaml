@@ -43,6 +43,9 @@
     <SolidColorBrush x:Key="SuccessBrush" Color="#4CAF50"/>
     <SolidColorBrush x:Key="ErrorBrush" Color="#C42B1C"/>
     <SolidColorBrush x:Key="WarningBrush" Color="#FFC107"/>
+    <SolidColorBrush x:Key="InfoBrush" Color="#4FC3F7"/>
+    <SolidColorBrush x:Key="PackageBrush" Color="#BA68C8"/>
+    <SolidColorBrush x:Key="IdentityBrush" Color="#4DB6AC"/>
 
     <DropShadowEffect x:Key="DropShadowEffect" Color="#000000" BlurRadius="15" ShadowDepth="2" Opacity="0.5"/>
 

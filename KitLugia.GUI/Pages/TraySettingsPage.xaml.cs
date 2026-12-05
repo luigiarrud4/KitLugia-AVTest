@@ -743,28 +743,23 @@ namespace KitLugia.GUI.Pages
             });
             Grid.SetColumn(grid.Children[^1], 2);
 
-            // Modo: Governador (🧠, com verificações) ⇄ Direto (⚡, estilo Firemin: passou
-            // do valor, limpa). 1 clique alterna e salva.
+            // Ciclo de três motores: Direto (⚡), Cérebro (🧠), Adaptativo (azul).
+            var ramMode = GetRamMode(limit);
             var modeBtn = new Button
             {
-                Content = limit.DirectMode ? "⚡" : "🧠",
+                Content = GetRamModeIcon(ramMode),
                 FontFamily = _emojiFont,
                 Width = 24,
                 Height = 24,
                 Background = System.Windows.Media.Brushes.Transparent,
                 Foreground = new System.Windows.Media.SolidColorBrush(
-                    System.Windows.Media.Color.FromRgb(
-                        (byte)(limit.DirectMode ? 255 : 153),
-                        (byte)(limit.DirectMode ? 213 : 153),
-                        (byte)(limit.DirectMode ? 79 : 153))),
+                    GetRamModeColor(ramMode)),
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
                 Tag = limit.ProcessName,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 4, 0),
-                ToolTip = limit.DirectMode
-                    ? "Modo DIRETO (estilo Firemin): passou do limite, esvazia na hora. Clique para voltar ao Governador."
-                    : "Modo GOVERNADOR (com verificações anti-storm). Clique para modo DIRETO (limpa ao atingir, estilo Firemin).",
+                ToolTip = GetRamModeToolTip(ramMode),
                 Style = (Style)FindResource("FlatIconButton")
             };
             modeBtn.Click += BtnProcessMode_Click;
@@ -840,6 +835,10 @@ namespace KitLugia.GUI.Pages
             bool exceeded = limit.LastKnownMB > limit.LimitMB;
             string base_ = $"Atual: {limit.LastKnownMB} MB" +
                    $"{(exceeded ? " \u26A0\uFE0F excedido" : " \u2713")}";
+            if (limit.AdaptiveMode)
+                return base_ + $" · Pico: {Math.Max(limit.PeakRamMB, limit.LastKnownMB)} MB" +
+                    (limit.CommitSizeMB > 0 ? $" · Commit: {limit.CommitSizeMB} MB" : "") +
+                    (limit.IsForeground ? " 🎯 em foco (sem intervenção)" : "");
             if (limit.DirectMode)
                 return base_ + $"{(limit.IsForeground ? " \U0001F3AF em foco (pausado)" : "")}";
             return base_ +
@@ -856,6 +855,11 @@ namespace KitLugia.GUI.Pages
         private static string BuildGovText(TrayIconService.ProcessRamLimit limit)
         {
             string badges = BuildEngineBadges(limit);
+            if (limit.AdaptiveMode)
+                return badges + (badges.Length > 0 ? " · " : "") +
+                    "🔵 ADAPTATIVO" + (limit.AdaptivePressureActive ? " · prioridade reduzida" : " · aguardando pressão real") +
+                    (limit.LastFaultsPerSec > 0 ? $" · {limit.LastFaultsPerSec:F0} faults/s" : "") +
+                    (limit.CommitSizeMB > 0 ? $" · commit {limit.CommitSizeMB} MB" : "");
             if (limit.DirectMode)
                 return badges + (badges.Length > 0 ? " · " : "") + "⚡ DIRETO";
             string gov = "";
@@ -1032,23 +1036,50 @@ namespace KitLugia.GUI.Pages
             var tray = GetTrayService();
             if (tray == null) return;
 
-            bool direto = tray.ToggleProcessRamDirectMode(name);
+            var mode = tray.CycleProcessRamMode(name);
             // Atualiza o botão na hora (sem reconstruir a lista inteira).
-            btn.Content = direto ? "⚡" : "🧠";
-            btn.Foreground = new System.Windows.Media.SolidColorBrush(
-                System.Windows.Media.Color.FromRgb(
-                    (byte)(direto ? 255 : 153),
-                    (byte)(direto ? 213 : 153),
-                    (byte)(direto ? 79 : 153)));
-            btn.ToolTip = direto
-                ? "Modo DIRETO (estilo Firemin): passou do limite, esvazia na hora. Clique para voltar ao Governador."
-                : "Modo GOVERNADOR (com verificações anti-storm). Clique para modo DIRETO (limpa ao atingir, estilo Firemin).";
+            btn.Content = GetRamModeIcon(mode);
+            btn.Foreground = new System.Windows.Media.SolidColorBrush(GetRamModeColor(mode));
+            btn.ToolTip = GetRamModeToolTip(mode);
             // A linha gov (3ª linha) mostra o modo: reconstrói as linhas para refletir.
             LoadProcessLimits();
-            ShowNotification(direto ? "⚡ Modo Direto" : "🧠 Modo Governador",
-                direto ? $"'{name}': passou do valor, o kit limpa na hora."
-                       : $"'{name}': com verificações anti-storm.");
+            ShowNotification(mode switch
+            {
+                TrayIconService.ProcessRamMode.Direct => "⚡ Modo Direto",
+                TrayIconService.ProcessRamMode.Governor => "🧠 Modo Cérebro",
+                _ => "🔵 Modo Adaptativo"
+            }, mode switch
+            {
+                TrayIconService.ProcessRamMode.Direct => $"'{name}': intervenção imediata ao exceder o limite.",
+                TrayIconService.ProcessRamMode.Governor => $"'{name}': governador com verificações anti-storm.",
+                _ => $"'{name}': prioridade reduzida somente sob pressão real de memória do Windows."
+            });
         }
+
+        private static TrayIconService.ProcessRamMode GetRamMode(TrayIconService.ProcessRamLimit limit)
+            => limit.AdaptiveMode ? TrayIconService.ProcessRamMode.Adaptive :
+                limit.DirectMode ? TrayIconService.ProcessRamMode.Direct : TrayIconService.ProcessRamMode.Governor;
+
+        private static string GetRamModeIcon(TrayIconService.ProcessRamMode mode) => mode switch
+        {
+            TrayIconService.ProcessRamMode.Direct => "⚡",
+            TrayIconService.ProcessRamMode.Governor => "🧠",
+            _ => "●"
+        };
+
+        private static System.Windows.Media.Color GetRamModeColor(TrayIconService.ProcessRamMode mode) => mode switch
+        {
+            TrayIconService.ProcessRamMode.Direct => System.Windows.Media.Color.FromRgb(255, 213, 79),
+            TrayIconService.ProcessRamMode.Governor => System.Windows.Media.Color.FromRgb(153, 153, 153),
+            _ => System.Windows.Media.Color.FromRgb(55, 134, 255)
+        };
+
+        private static string GetRamModeToolTip(TrayIconService.ProcessRamMode mode) => mode switch
+        {
+            TrayIconService.ProcessRamMode.Direct => "Modo DIRETO: intervenção imediata ao exceder o limite. Clique para Cérebro.",
+            TrayIconService.ProcessRamMode.Governor => "Modo CÉREBRO: verificações de atividade, page faults, cooldown e backoff. Clique para Adaptativo.",
+            _ => "Modo ADAPTATIVO (azul): pressão real do Windows e prioridade reversível por PID; não força EmptyWorkingSet. Clique para Direto."
+        };
 
         private void BtnRemoveProcessLimit_Click(object sender, RoutedEventArgs e)
         {

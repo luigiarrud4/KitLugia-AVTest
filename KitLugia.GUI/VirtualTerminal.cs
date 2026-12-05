@@ -15,7 +15,7 @@ namespace KitLugia.GUI
     /// </summary>
     public static class VirtualTerminal
     {
-        private static TextBlock? _outputBlock;
+        private static TextBox? _outputBlock;
         private static ScrollViewer? _scroller;
         private static TextBox? _inputBox;
 
@@ -25,7 +25,7 @@ namespace KitLugia.GUI
         /// <summary>
         /// Conecta o código lógico aos controles visuais da tela.
         /// </summary>
-        public static void Initialize(TextBlock output, ScrollViewer scroller, TextBox input)
+        public static void Initialize(TextBox output, ScrollViewer scroller, TextBox input)
         {
             _outputBlock = output;
             _scroller = scroller;
@@ -47,11 +47,14 @@ namespace KitLugia.GUI
         {
             if (_outputBlock?.Dispatcher == null || _outputBlock.Dispatcher.HasShutdownFinished) return;
 
-            _outputBlock.Dispatcher.Invoke(() =>
+            _outputBlock.Dispatcher.BeginInvoke(new Action(() =>
             {
-                _outputBlock.Text += text;
+                _outputBlock.AppendText(text);
+                // Evita que uma sessão longa transforme o terminal em um buffer sem limite.
+                if (_outputBlock.Text.Length > 250_000)
+                    _outputBlock.Text = _outputBlock.Text[^200_000..];
                 _scroller?.ScrollToBottom();
-            });
+            }), DispatcherPriority.Background);
         }
 
         /// <summary>
@@ -60,7 +63,7 @@ namespace KitLugia.GUI
         public static void Clear()
         {
             if (_outputBlock?.Dispatcher == null || _outputBlock.Dispatcher.HasShutdownFinished) return;
-            _outputBlock.Dispatcher.Invoke(() => _outputBlock.Text = "");
+            _outputBlock.Dispatcher.BeginInvoke(new Action(() => _outputBlock.Clear()), DispatcherPriority.Background);
         }
 
         /// <summary>

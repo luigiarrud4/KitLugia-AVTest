@@ -3727,7 +3727,20 @@ namespace KitLugia.Core
 
         public static async Task<string> MountIso(string isoPath)
         {
-            string safePath = isoPath.Replace("'", "''");
+            if (string.IsNullOrWhiteSpace(isoPath))
+                return "";
+
+            string fullPath;
+            try { fullPath = Path.GetFullPath(isoPath); }
+            catch (Exception ex)
+            {
+                Log($"Caminho de ISO inválido: {ex.Message}");
+                return "";
+            }
+            if (!File.Exists(fullPath))
+                return "";
+
+            string safePath = fullPath.Replace("'", "''");
             string script = $"Mount-DiskImage -ImagePath '{safePath}' -PassThru | Get-Volume | Select-Object -ExpandProperty DriveLetter";
             string drv = await RunPowerShell(script);
             drv = drv.Trim();
@@ -3736,7 +3749,17 @@ namespace KitLugia.Core
 
         public static async Task DismountIso(string isoPath)
         {
-            string safePath = isoPath.Replace("'", "''");
+            if (string.IsNullOrWhiteSpace(isoPath))
+                return;
+
+            string fullPath;
+            try { fullPath = Path.GetFullPath(isoPath); }
+            catch (Exception ex)
+            {
+                Log($"Caminho de ISO inválido para desmontagem: {ex.Message}");
+                return;
+            }
+            string safePath = fullPath.Replace("'", "''");
             await RunPowerShell($"Dismount-DiskImage -ImagePath '{safePath}'");
         }
 

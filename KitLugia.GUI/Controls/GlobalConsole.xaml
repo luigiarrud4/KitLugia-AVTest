@@ -4,11 +4,13 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
+             xmlns:local="clr-namespace:KitLugia.GUI.Controls"
              mc:Ignorable="d" 
              d:DesignHeight="200" d:DesignWidth="800"
              Unloaded="UserControl_Unloaded">
 
     <UserControl.Resources>
+        <local:LogLineBrushConverter x:Key="LogLineBrushConverter"/>
         <!-- Estilo escuro para o ListBox virtualizado do terminal -->
         <Style x:Key="VLogItemStyle" TargetType="ListBoxItem">
             <Setter Property="Background" Value="Transparent"/>
@@ -71,6 +73,16 @@
 
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock x:Name="TxtCount" Text="" FontFamily="Consolas" Foreground="#666" FontSize="11" VerticalAlignment="Center" Margin="0,0,10,0"/>
+
+                        <ComboBox x:Name="CmbLevelFilter" Width="105" Height="21" Margin="0,0,10,0"
+                                  FontSize="10" SelectedIndex="0" SelectionChanged="CmbLevelFilter_SelectionChanged"
+                                  ToolTip="Filtrar por tipo de mensagem">
+                            <ComboBoxItem Content="Todos" Tag="all"/>
+                            <ComboBoxItem Content="Erros" Tag="error"/>
+                            <ComboBoxItem Content="Avisos" Tag="warning"/>
+                            <ComboBoxItem Content="Sucesso" Tag="success"/>
+                            <ComboBoxItem Content="Ações" Tag="action"/>
+                        </ComboBox>
 
                         <!-- Botão Copiar seleção -->
                         <Button x:Name="BtnCopySelection" Content="COPIAR SELEÇÃO" Click="BtnCopySelection_Click" 
@@ -161,7 +173,8 @@
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <TextBlock Text="{Binding}" TextWrapping="Wrap" Foreground="#DDDDDD"/>
+                            <TextBlock Text="{Binding}" TextWrapping="Wrap"
+                                       Foreground="{Binding Converter={StaticResource LogLineBrushConverter}}"/>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                     <ListBox.ContextMenu>
