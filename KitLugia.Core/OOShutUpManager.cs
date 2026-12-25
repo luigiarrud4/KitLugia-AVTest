@@ -11,6 +11,7 @@ namespace KitLugia.Core
     [SupportedOSPlatform("windows")]
     public static class OOShutUpManager
     {
+        private const string PrivacyServiceBackupPath = @"Software\KitLugia\PrivacyServiceBackup";
         #region Estruturas
 
         public enum PrivacyLevel
@@ -1463,9 +1464,27 @@ namespace KitLugia.Core
                 if (setting.IsService && !string.IsNullOrEmpty(setting.ServiceName))
                 {
                     int mode = Convert.ToInt32(setting.SafeValue);
-                    string modeStr = mode == 4 ? "disabled" : (mode == 2 ? "auto" : "demand");
-                    SystemUtils.RunExternalProcess("sc", $"config \"{setting.ServiceName}\" start= {modeStr}", true);
-                    if (mode == 4) SystemUtils.RunExternalProcess("sc", $"stop \"{setting.ServiceName}\"", true);
+                    if (!CapturePrivacyServiceState(setting.ServiceName)) return false;
+                    string modeStr = mode switch { 0 => "boot", 1 => "system", 2 => "auto", 3 => "demand", 4 => "disabled", _ => "demand" };
+                    var config = ProcessRunner.Run("sc.exe", $"config \"{setting.ServiceName}\" start= {modeStr}", 15000);
+                    if (config.ExitCode != 0)
+                    {
+                        Logger.LogError($"ApplyPrivacy[{setting.Name}]", config.Error);
+                        return false;
+                    }
+                    if (mode == 4)
+                    {
+                        try
+                        {
+                            using var service = new System.ServiceProcess.ServiceController(setting.ServiceName);
+                            if (service.Status == System.ServiceProcess.ServiceControllerStatus.Running)
+                            {
+                                service.Stop();
+                                service.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20));
+                            }
+                        }
+                        catch (Exception ex) { Logger.LogError($"ApplyPrivacy[{setting.Name}]", ex.Message); return false; }
+                    }
                     Logger.Log($"✅ Service[{setting.ServiceName}] → {modeStr}");
                     return true;
                 }
@@ -1481,22 +1500,14 @@ namespace KitLugia.Core
                     string subKey = key.Substring(key.IndexOf('\\') + 1);
 
                     // Determinar o tipo correto do valor
-                    RegistryValueKind kind;
-                    if (data is int)
-                        kind = RegistryValueKind.DWord;
-                    else if (data is long)
-                        kind = RegistryValueKind.QWord;
-                    else if (data is string s)
-                    {
-                        kind = s.Length > 1 && s.StartsWith("hex:") ? RegistryValueKind.Binary
-                             : s.Contains(";") ? RegistryValueKind.MultiString
-                             : RegistryValueKind.String;
-                    }
-                    else
-                        kind = RegistryValueKind.DWord;
+                    var normalized = NormalizeRegistryValue(data);
+                    data = normalized.Value;
+                    RegistryValueKind kind = normalized.Kind;
 
                     using var rk = hive.CreateSubKey(subKey, true);
+                    if (rk == null) return false;
                     rk.SetValue(val, data, kind);
+                    if (!RegistryValueMatches(rk.GetValue(val), data, kind)) return false;
                     Logger.Log($"✅ Reg[{key}\\{val}] = {data} ({kind})");
                     return true;
                 }
@@ -1514,12 +1525,39 @@ namespace KitLugia.Core
             {
                 if (setting.IsService && !string.IsNullOrEmpty(setting.ServiceName))
                 {
+                    if (TryRestorePrivacyServiceState(setting.ServiceName, setting.SafeValue, out bool hadSnapshot, out string restoreMessage))
+                    {
+                        Logger.Log($"[Privacy] {setting.ServiceName}: {restoreMessage}");
+                        return true;
+                    }
+                    if (hadSnapshot)
+                    {
+                        Logger.LogError($"RevertPrivacy[{setting.Name}]", restoreMessage);
+                        return false;
+                    }
                     int mode = Convert.ToInt32(setting.UnsafeValue);
-                    string modeStr = mode switch { 2 => "auto", 4 => "auto", _ => "demand" };
-                    SystemUtils.RunExternalProcess("sc", $"config \"{setting.ServiceName}\" start= {modeStr}", true);
-                    // Servico pode ter sido parado pelo SafeValue=4 - reativa (best-effort)
-                    if (mode != 4)
-                        SystemUtils.RunExternalProcess("sc", $"start \"{setting.ServiceName}\"", true);
+                    string modeStr = mode switch { 0 => "boot", 1 => "system", 2 => "auto", 3 => "demand", 4 => "disabled", _ => "demand" };
+                    var config = ProcessRunner.Run("sc.exe", $"config \"{setting.ServiceName}\" start= {modeStr}", 15000);
+                    if (config.ExitCode != 0)
+                    {
+                        Logger.LogError($"RevertPrivacy[{setting.Name}]", config.Error);
+                        return false;
+                    }
+                    try
+                    {
+                        using var service = new System.ServiceProcess.ServiceController(setting.ServiceName);
+                        if (mode == 4 && service.Status == System.ServiceProcess.ServiceControllerStatus.Running)
+                        {
+                            service.Stop();
+                            service.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20));
+                        }
+                        else if (mode != 4 && service.Status == System.ServiceProcess.ServiceControllerStatus.Stopped && mode == 2)
+                        {
+                            service.Start();
+                            service.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+                        }
+                    }
+                    catch (Exception ex) { Logger.LogError($"RevertPrivacy[{setting.Name}]", ex.Message); return false; }
                     return true;
                 }
                 else
@@ -1530,13 +1568,20 @@ namespace KitLugia.Core
                     RegistryKey hive = key.StartsWith("HKEY_LOCAL_MACHINE") ? Registry.LocalMachine : Registry.CurrentUser;
                     string subKey = key.Substring(key.IndexOf('\\') + 1);
 
-                    using var rk = hive.OpenSubKey(subKey, true);
-                    if (rk != null)
+                    if (setting.UnsafeValue != null)
                     {
-                        if (setting.UnsafeValue != null)
-                            rk.SetValue(val, setting.UnsafeValue);
-                        else
-                            rk.DeleteValue(val, false);
+                        var normalized = NormalizeRegistryValue(setting.UnsafeValue);
+                        using var rk = hive.CreateSubKey(subKey, true);
+                        if (rk == null) return false;
+                        rk.SetValue(val, normalized.Value, normalized.Kind);
+                        if (!RegistryValueMatches(rk.GetValue(val), normalized.Value, normalized.Kind)) return false;
+                    }
+                    else
+                    {
+                        using var rk = hive.OpenSubKey(subKey, true);
+                        if (rk == null) return true; // valor já ausente
+                        rk.DeleteValue(val, false);
+                        if (rk.GetValue(val) != null) return false;
                     }
                     return true;
                 }
@@ -1546,6 +1591,136 @@ namespace KitLugia.Core
                 Logger.LogError($"RevertPrivacy[{setting.Name}]", ex.Message);
                 return false;
             }
+        }
+
+        private static (object Value, RegistryValueKind Kind) NormalizeRegistryValue(object value)
+        {
+            if (value is int) return (value, RegistryValueKind.DWord);
+            if (value is long) return (value, RegistryValueKind.QWord);
+            if (value is string text)
+            {
+                if (text.StartsWith("hex:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string hex = text.Substring(4).Replace(",", string.Empty).Replace(" ", string.Empty);
+                    return (Convert.FromHexString(hex), RegistryValueKind.Binary);
+                }
+                if (text.Contains(';')) return (text.Split(';'), RegistryValueKind.MultiString);
+                return (text, RegistryValueKind.String);
+            }
+            return (value, RegistryValueKind.DWord);
+        }
+
+        private static bool RegistryValueMatches(object? actual, object? expected, RegistryValueKind kind)
+        {
+            if (actual == null || expected == null) return actual == expected;
+            try
+            {
+                return kind switch
+                {
+                    RegistryValueKind.DWord or RegistryValueKind.QWord => Convert.ToInt64(actual) == Convert.ToInt64(expected),
+                    RegistryValueKind.Binary => actual is byte[] actualBytes && expected is byte[] expectedBytes && actualBytes.SequenceEqual(expectedBytes),
+                    RegistryValueKind.MultiString => actual is string[] actualStrings && expected is string[] expectedStrings && actualStrings.SequenceEqual(expectedStrings, StringComparer.Ordinal),
+                    RegistryValueKind.String or RegistryValueKind.ExpandString => string.Equals(Convert.ToString(actual), Convert.ToString(expected), StringComparison.Ordinal),
+                    _ => Equals(actual, expected)
+                };
+            }
+            catch { return false; }
+        }
+
+        private static bool CapturePrivacyServiceState(string serviceName)
+        {
+            try
+            {
+                using var backupRoot = Registry.CurrentUser.CreateSubKey(PrivacyServiceBackupPath);
+                if (backupRoot == null) return false;
+                using (var existing = backupRoot.OpenSubKey(serviceName))
+                {
+                    if (existing?.GetValue("Complete") is int complete && complete == 1) return true;
+                }
+                backupRoot.DeleteSubKeyTree(serviceName, throwOnMissingSubKey: false);
+
+                using var serviceKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+                if (serviceKey?.GetValue("Start") is not int start) return false;
+                int delayed = Convert.ToInt32(serviceKey.GetValue("DelayedAutoStart", 0) ?? 0);
+                using var controller = new System.ServiceProcess.ServiceController(serviceName);
+                bool wasRunning = controller.Status == System.ServiceProcess.ServiceControllerStatus.Running;
+
+                using var snapshot = backupRoot.CreateSubKey(serviceName);
+                if (snapshot == null) return false;
+                snapshot.SetValue("Start", start, RegistryValueKind.DWord);
+                snapshot.SetValue("DelayedAutoStart", delayed, RegistryValueKind.DWord);
+                snapshot.SetValue("WasRunning", wasRunning ? 1 : 0, RegistryValueKind.DWord);
+                snapshot.SetValue("Complete", 1, RegistryValueKind.DWord);
+                return Convert.ToInt32(snapshot.GetValue("Complete", 0)) == 1;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("PrivacyServiceSnapshot", $"{serviceName}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool TryRestorePrivacyServiceState(string serviceName, object? appliedSafeValue,
+            out bool hadSnapshot, out string message)
+        {
+            hadSnapshot = false;
+            message = string.Empty;
+            try
+            {
+                using var backupRoot = Registry.CurrentUser.OpenSubKey(PrivacyServiceBackupPath, writable: true);
+                if (backupRoot == null) return false;
+                using var snapshot = backupRoot.OpenSubKey(serviceName, writable: true);
+                if (snapshot == null) return false;
+                hadSnapshot = true;
+                if (Convert.ToInt32(snapshot.GetValue("Complete", 0)) != 1)
+                { message = "Snapshot de serviço incompleto; estado atual preservado."; return false; }
+
+                int originalStart = Convert.ToInt32(snapshot.GetValue("Start", -1));
+                int originalDelayed = Convert.ToInt32(snapshot.GetValue("DelayedAutoStart", 0));
+                bool wasRunning = Convert.ToInt32(snapshot.GetValue("WasRunning", 0)) == 1;
+                using var serviceKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", writable: true);
+                if (serviceKey == null || originalStart < 0)
+                { message = "Baseline de serviço inválido."; return false; }
+
+                int currentStart = Convert.ToInt32(serviceKey.GetValue("Start", -1));
+                int appliedStart = Convert.ToInt32(appliedSafeValue ?? 4);
+                if (currentStart != appliedStart)
+                {
+                    snapshot.Dispose();
+                    backupRoot.DeleteSubKeyTree(serviceName, throwOnMissingSubKey: false);
+                    message = "O tipo de inicialização foi alterado externamente; a preferência atual foi preservada.";
+                    return true;
+                }
+
+                using var controller = new System.ServiceProcess.ServiceController(serviceName);
+                bool currentlyRunning = controller.Status == System.ServiceProcess.ServiceControllerStatus.Running;
+                string originalMode = originalStart switch { 0 => "boot", 1 => "system", 2 => originalDelayed == 1 ? "delayed-auto" : "auto", 3 => "demand", 4 => "disabled", _ => "demand" };
+                if (originalStart == 4 && wasRunning && !currentlyRunning)
+                {
+                    var temporaryStart = ProcessRunner.Run("sc.exe", $"config \"{serviceName}\" start= demand", 15000);
+                    if (temporaryStart.ExitCode != 0) { message = temporaryStart.Error; return false; }
+                    controller.Start();
+                    controller.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+                }
+
+                var config = ProcessRunner.Run("sc.exe", $"config \"{serviceName}\" start= {originalMode}", 15000);
+                if (config.ExitCode != 0) { message = config.Error; return false; }
+                if (originalStart != 4 && wasRunning && !currentlyRunning)
+                {
+                    controller.Start();
+                    controller.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+                }
+                serviceKey.SetValue("DelayedAutoStart", originalDelayed, RegistryValueKind.DWord);
+                bool verified = Convert.ToInt32(serviceKey.GetValue("Start", -1)) == originalStart &&
+                    Convert.ToInt32(serviceKey.GetValue("DelayedAutoStart", -1)) == originalDelayed;
+                if (!verified) { message = "O tipo de inicialização original não foi confirmado."; return false; }
+
+                snapshot.Dispose();
+                backupRoot.DeleteSubKeyTree(serviceName, throwOnMissingSubKey: false);
+                message = "Tipo de inicialização restaurado; estado de execução anterior respeitado.";
+                return true;
+            }
+            catch (Exception ex) { message = ex.Message; return false; }
         }
 
         /// <summary>Aplica a selecao do usuario (Presets Personalizados): itens
@@ -1579,7 +1754,10 @@ namespace KitLugia.Core
                             successCount++;
                     }
                 }
-                return (true, $"Preset aplicado com sucesso. {successCount} configurações ajustadas.");
+                int failedCount = PrivacySettings.Count(s => (int)s.Level <= (int)targetLevel) - successCount;
+                return failedCount == 0
+                    ? (true, $"Preset aplicado. {successCount} configurações ajustadas.")
+                    : (false, $"Preset parcial: {successCount} aplicadas, {failedCount} falharam. Consulte o log.");
             }
             catch (Exception ex) { return (false, $"Erro ao aplicar preset: {ex.Message}"); }
         }
@@ -1589,12 +1767,16 @@ namespace KitLugia.Core
             try
             {
                 int successCount = 0;
+                int failedCount = 0;
                 foreach (var s in PrivacySettings)
                 {
                     if (RevertPrivacySetting(s))
                         successCount++;
+                    else failedCount++;
                 }
-                return (true, $"Restaurados {successCount} de {PrivacySettings.Count} padrões.");
+                return failedCount == 0
+                    ? (true, $"Restaurados {successCount} de {PrivacySettings.Count} padrões.")
+                    : (false, $"Restauração parcial: {successCount} de {PrivacySettings.Count}; {failedCount} falhas. Consulte o log.");
             }
             catch (Exception ex)
             {
@@ -1665,6 +1847,7 @@ namespace KitLugia.Core
                 }
 
                 int successCount = 0;
+                int failedCount = 0;
                 foreach (var setting in PrivacySettings)
                 {
                     if (config.TryGetValue(setting.Name, out bool shouldBeEnabled))
@@ -1673,16 +1856,20 @@ namespace KitLugia.Core
                         {
                             if (ApplyPrivacySetting(setting))
                                 successCount++;
+                            else failedCount++;
                         }
                         else
                         {
                             if (RevertPrivacySetting(setting))
                                 successCount++;
+                            else failedCount++;
                         }
                     }
                 }
 
-                return (true, $"Restaurados {successCount} de {PrivacySettings.Count} configurações.");
+                return failedCount == 0
+                    ? (true, $"Restaurados {successCount} de {config.Count} configurações salvas.")
+                    : (false, $"Restauração parcial: {successCount} aplicadas, {failedCount} falhas. Consulte o log.");
             }
             catch (Exception ex)
             {

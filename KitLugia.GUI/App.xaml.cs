@@ -230,13 +230,6 @@ namespace KitLugia.GUI
                 }
             });
 
-            // Garante o auto-start em TODOS os métodos (Registry Run + pasta Startup + Task
-            // Scheduler) com o executável atual. Na PRIMEIRA execução (usuário novo, sem
-            // preferência e sem nenhuma entrada gravada) isso REGISTRA o auto-start — antes
-            // o Ensure retornava sem fazer nada e o Kit nunca nascia com o Windows, exigindo
-            // o usuário abrir o app de novo manualmente. Depois disso, reconfigura o que
-            // faltar (update de caminho, cleaner que apagou entrada, etc).
-            _ = Task.Run(() => KitLugia.GUI.Services.TrayIconService.EnsureAutoStartMethods());
             _ = Task.Run(() =>
             {
                 KitLugia.Core.SystemTweaks.RefreshContextMenuPathsIfNeeded();

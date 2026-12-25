@@ -41,7 +41,20 @@ namespace KitLugia.GUI.Services
                 Interval = TimeSpan.FromSeconds(1)
             };
             _durationUpdateTimer.Tick += DurationUpdateTimer_Tick;
-            _durationUpdateTimer.Start();
+        }
+
+        // A duração só precisa ser atualizada enquanto há tarefas ativas. O singleton
+        // permanece vivo, mas não mantém um DispatcherTimer acordando a UI em idle.
+        private void UpdateDurationTimerState()
+        {
+            if (_activeTasks.Count > 0)
+            {
+                if (!_durationUpdateTimer.IsEnabled) _durationUpdateTimer.Start();
+            }
+            else
+            {
+                _durationUpdateTimer.Stop();
+            }
         }
 
         private void DurationUpdateTimer_Tick(object? sender, EventArgs e)
@@ -94,6 +107,7 @@ namespace KitLugia.GUI.Services
 
                 // Adiciona de volta às tarefas ativas
                 _activeTasks[historyTask.TaskId] = historyTask;
+                UpdateDurationTimerState();
 
                 OnPropertyChanged(nameof(HasActiveTasks));
                 OnPropertyChanged(nameof(ActiveTaskCount));
@@ -115,6 +129,7 @@ namespace KitLugia.GUI.Services
             };
 
             _activeTasks[taskId] = taskInfo;
+            UpdateDurationTimerState();
             OnPropertyChanged(nameof(HasActiveTasks));
             OnPropertyChanged(nameof(ActiveTaskCount));
             TaskStatusChanged?.Invoke(this, new TaskStatusChangedEventArgs(taskInfo, TaskStatus.Running));
@@ -168,6 +183,7 @@ namespace KitLugia.GUI.Services
 
                 // Adiciona de volta às tarefas ativas
                 _activeTasks[historyTask.TaskId] = historyTask;
+                UpdateDurationTimerState();
 
                 OnPropertyChanged(nameof(HasActiveTasks));
                 OnPropertyChanged(nameof(ActiveTaskCount));
@@ -188,6 +204,7 @@ namespace KitLugia.GUI.Services
             };
 
             _activeTasks[taskId] = taskInfo;
+            UpdateDurationTimerState();
             OnPropertyChanged(nameof(HasActiveTasks));
             OnPropertyChanged(nameof(ActiveTaskCount));
             TaskStatusChanged?.Invoke(this, new TaskStatusChangedEventArgs(taskInfo, TaskStatus.Running));
@@ -259,6 +276,7 @@ namespace KitLugia.GUI.Services
 
                     // Remove das tarefas ativas
                     _activeTasks.Remove(taskId);
+                    UpdateDurationTimerState();
 
                     OnPropertyChanged(nameof(HasActiveTasks));
                     OnPropertyChanged(nameof(ActiveTaskCount));
@@ -282,6 +300,7 @@ namespace KitLugia.GUI.Services
         {
             if (_activeTasks.Remove(taskId))
             {
+                UpdateDurationTimerState();
                 OnPropertyChanged(nameof(HasActiveTasks));
                 OnPropertyChanged(nameof(ActiveTaskCount));
             }

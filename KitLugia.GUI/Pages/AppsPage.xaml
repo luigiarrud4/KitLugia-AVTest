@@ -348,6 +348,9 @@
                         <Border Grid.Row="1" Background="{DynamicResource Surface2}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10">
                             <Grid>
                             <ListView x:Name="ProgramsList" Background="Transparent" BorderThickness="0"
+                                      MouseDoubleClick="ProgramsList_MouseDoubleClick"
+                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                       VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling">
                                 <ListView.ItemContainerStyle>
                                     <Style TargetType="ListViewItem">
@@ -357,6 +360,7 @@
                                         <Setter Property="Margin" Value="0,2"/>
                                         <Setter Property="Padding" Value="0"/>
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
                                         <EventSetter Event="PreviewMouseRightButtonDown" Handler="ListViewItem_PreviewMouseRightButtonDown"/>
                                         <Setter Property="ContextMenu" Value="{StaticResource ProgramsContextMenu}"/>
                                         <Style.Triggers>

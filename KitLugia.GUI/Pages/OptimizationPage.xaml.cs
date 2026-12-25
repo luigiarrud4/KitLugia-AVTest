@@ -125,7 +125,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkAutoClean_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkAutoClean.IsChecked == true;
             var tray = GetTrayService();
             if (tray != null)
@@ -144,8 +148,9 @@ namespace KitLugia.GUI.Pages
             var tray = GetTrayService();
             if (tray != null)
             {
-                tray.AutoCleanThresholdPercent = value;
-                tray.SaveSettings();
+                // Mantém TraySettings\Threshold e AdvancedRamClean\AutoReductLimit
+                // sincronizados. LoadSettings lê a segunda chave por último.
+                tray.SetAutoCleanThresholdPercent(value);
             }
         }
 
@@ -240,7 +245,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkTurboBoot_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkTurboBoot.IsChecked == true;
             try
             {
@@ -254,7 +263,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkTurboShutdown_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool actual = await Task.Run(() =>
@@ -302,10 +315,12 @@ namespace KitLugia.GUI.Pages
             try
             {
                 ShowResult("Y' Otimizando RAM...");
-                await Task.Run(() => MemoryOptimizer.Optimize(MemoryOptimizer.CleaningMode.Normal));
+                var result = await Task.Run(() => MemoryOptimizer.Optimize(MemoryOptimizer.CleaningMode.Normal));
                 if (_cleanedUp || !IsLoaded) return;
                 var memInfo = MemoryOptimizer.GetMemoryStats();
-                ShowResult($"✅. RAM otimizada. Uso atual: {memInfo.Percent:F0}% ({memInfo.UsedGB:F1} GB).");
+                ShowResult(result.Success
+                    ? $"✅ {result.Message}. Uso atual: {memInfo.Percent:F0}% ({memInfo.UsedGB:F1} GB)."
+                    : $"⚠️ Limpeza parcial/falhou: {result.Message}. Uso atual: {memInfo.Percent:F0}% ({memInfo.UsedGB:F1} GB).");
                 TxtRamUsage.Text = $"{memInfo.Percent:F0}%";
             }
             catch (Exception ex)

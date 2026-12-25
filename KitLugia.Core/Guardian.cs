@@ -68,6 +68,7 @@ namespace KitLugia.Core
     // o antigo ThreadStatic forçava um bcdedit /enum por thread/scan.
     private static string? _bcdEnumOutput;
     private static string? _bcdEnumError;
+    private static int _bcdEnumExitCode;
     private static bool _bcdEnumAttempted;
     private static DateTime _bcdEnumTimeUtc;
     private const double BcdEnumCacheTtlSeconds = 15;
@@ -183,9 +184,9 @@ namespace KitLugia.Core
             Category = "Segurança Crítica", Type = TweakType.Bcd, ValueName = "testsigning", HarmfulValue = "Yes", DefaultValue = "No"
         },
         new() {
-            Name = "Exigência de Senha ao Acordar",
-            Description = "Sem exigência de senha ao acordar, qualquer pessoa com acesso físico pode usar o computador desbloqueado, expondo dados pessoais.",
-            Category = "Segurança Crítica", KeyPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", ValueName = "DisableLockScreen", HarmfulValue = 1, DefaultValue = 0
+            Name = "Política de Senha ao Acordar Desativada",
+            Description = "Verifica as políticas de energia para exigir autenticação ao sair da suspensão, tanto na tomada quanto na bateria. Valor 0 desativa essa exigência; política não configurada mantém o padrão do Windows.",
+            Category = "Segurança Crítica", KeyPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51", ValueName = "ACSettingIndex", HarmfulValue = 0, DefaultValue = 1
         },
         new() {
             Name = "Proteção WDigest (Credenciais em Texto Claro)",
@@ -1369,6 +1370,7 @@ namespace KitLugia.Core
                 {
                     _bcdEnumOutput = null;
                     _bcdEnumError = null;
+                    _bcdEnumExitCode = -1;
                     _bcdEnumAttempted = false;
                 }
                 try
@@ -1383,6 +1385,7 @@ namespace KitLugia.Core
                             // flag=true com output pela metade).
                             _bcdEnumOutput = bcd.Output;
                             _bcdEnumError = bcd.Error;
+                            _bcdEnumExitCode = bcd.ExitCode;
                             _bcdEnumTimeUtc = DateTime.UtcNow;
                             _bcdEnumAttempted = true;
                             if (bcd.ExitCode != 0)
@@ -1414,12 +1417,48 @@ namespace KitLugia.Core
 
         public static (bool Success, string Message) ToggleTweak(ScannableTweak tweak)
         {
+            lock (_scanGate)
+                return ToggleTweakCore(tweak, null);
+        }
+
+        public static (bool Success, string Message) ToggleTweak(ScannableTweak tweak, TweakStatus expectedStatus)
+        {
+            lock (_scanGate)
+            {
+                if (tweak.Status != expectedStatus)
+                    return (false, $"O estado de '{tweak.Name}' mudou durante a operação ({expectedStatus} → {tweak.Status}). Faça uma nova verificação.");
+                return ToggleTweakCore(tweak, null);
+            }
+        }
+
+        /// <summary>Restaura explicitamente o valor seguro, sem inferir intenção do status após espera.</summary>
+        public static (bool Success, string Message) RestoreTweak(ScannableTweak tweak)
+        {
+            lock (_scanGate)
+            {
+                if (tweak.Status == TweakStatus.OK)
+                    return (true, $"'{tweak.Name}' já está no estado seguro.");
+                if (tweak.Status != TweakStatus.MODIFIED)
+                    return (false, $"'{tweak.Name}' não pode ser restaurado porque seu estado é {tweak.Status}.");
+                return ToggleTweakCore(tweak, true);
+            }
+        }
+
+        private static (bool Success, string Message) ToggleTweakCore(ScannableTweak tweak, bool? forceSafeValue)
+        {
             try
             {
+                // Defesa em profundidade: só permitir alternância quando o
+                // check foi realmente classificado. ERROR/NOT_FOUND/PENDING
+                // não podem ser interpretados como pedido para aplicar valor
+                // personalizado (o comportamento antigo para qualquer != MODIFIED).
+                if (tweak.Status != TweakStatus.OK && tweak.Status != TweakStatus.MODIFIED && !IsSecureBootCheck(tweak))
+                    return (false, $"'{tweak.Name}' não pode ser alterado porque seu estado é {tweak.Status}. Refaça a verificação primeiro.");
+
                 Logger.Log($"[TOGGLE] Iniciando alteração: {tweak.Name}");
                 Logger.Log($"[TOGGLE] Status atual: {tweak.Status}, Tipo: {tweak.Type}");
 
-                bool applySafeValue = tweak.Status == TweakStatus.MODIFIED;
+                bool applySafeValue = forceSafeValue ?? (tweak.Status == TweakStatus.MODIFIED);
                 string action = applySafeValue ? "restaurado para o padrão seguro" : "alterado (personalizado)";
 
                 switch (tweak.Type)
@@ -1442,6 +1481,19 @@ namespace KitLugia.Core
                                 "Ative em Configuracoes > Recuperacao > Inicializacao Segura > " +
                                 "Solucao de problemas > Configuracoes de Inicializacao UEFI > " +
                                 "Seguranca de Inicializacao UEFI (o PC precisa reiniciar).");
+                        }
+
+                        // Política oficial RequirePasswordWhenComputerWakes:
+                        // ACSettingIndex (tomada) e DCSettingIndex (bateria).
+                        // Não usar DisableLockScreen: ele controla a UI da tela
+                        // de bloqueio e não a autenticação após suspensão.
+                        if (tweak.Name.Contains("Senha ao Acordar", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int required = applySafeValue ? 1 : 0;
+                            const string powerPolicy = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51";
+                            Registry.SetValue(powerPolicy, "ACSettingIndex", required, RegistryValueKind.DWord);
+                            Registry.SetValue(powerPolicy, "DCSettingIndex", required, RegistryValueKind.DWord);
+                            break;
                         }
 
                         if (string.IsNullOrEmpty(tweak.KeyPath))
@@ -1718,6 +1770,7 @@ namespace KitLugia.Core
                         _bcdEnumAttempted = false;
                         _bcdEnumOutput = null;
                         _bcdEnumError = null;
+                        _bcdEnumExitCode = -1;
                         break;
 
                     case TweakType.PageFile:
@@ -2050,9 +2103,11 @@ namespace KitLugia.Core
         /// E o que o botao unico "CORRIGIR PATH" do IntegrityPage executa (nao
         /// precisa mais abrir o menu ➕ para adicionar cada caminho ausente).
         /// </summary>
-        public static (bool Changed, string Summary) RepairAllPathsOnce()
+        public static (bool Changed, bool Failed, string Summary) RepairAllPathsOnce()
         {
             var steps = new List<string>();
+            bool changed = false;
+            bool failed = false;
 
             // Acoes "Mantido (WrongLocation)" e "Ignorado" sao informativas (nada mudou)
             // - nao entram no resumo para o dialogo nao virar um muro de texto.
@@ -2062,7 +2117,9 @@ namespace KitLugia.Core
 
             // ---- System PATH ----
             string sys = PathRepair.GetSystemPathValue();
-            if (!string.IsNullOrEmpty(sys))
+            // PATH vazio também precisa ser reconstruído; não pular a garantia
+            // dos diretórios essenciais só porque o valor atual está vazio.
+            if (sys != null)
             {
                 var sysEntries = PathRepair.DiagnosePath(sys, "System");
                 var (sysRepaired, sysActions) = PathRepair.RepairPathEntries(sysEntries, "System");
@@ -2072,6 +2129,7 @@ namespace KitLugia.Core
                 {
                     if (PathRepair.SetSystemPathValue(sysRepaired))
                     {
+                        changed = true;
                         string m = Meaningful(sysActions);
                         if (string.IsNullOrEmpty(m)) m = "essenciais do sistema ajustados";
                         steps.Add("[SISTEMA] " + m);
@@ -2080,6 +2138,7 @@ namespace KitLugia.Core
                     }
                     else
                     {
+                        failed = true;
                         steps.Add("[SISTEMA] FALHA ao gravar (requer admin).");
                     }
                 }
@@ -2087,7 +2146,7 @@ namespace KitLugia.Core
 
             // ---- User PATH ----
             string usr = PathRepair.GetUserPathValue();
-            if (!string.IsNullOrEmpty(usr))
+            if (usr != null)
             {
                 var usrEntries = PathRepair.DiagnosePath(usr, "User");
                 var (usrRepaired, usrActions) = PathRepair.RepairPathEntries(usrEntries, "User");
@@ -2101,6 +2160,7 @@ namespace KitLugia.Core
                     var allUser = usrActions.Concat(usrAdded).ToList();
                     if (PathRepair.SetUserPathValue(usrFinal))
                     {
+                        changed = true;
                         string m = Meaningful(allUser);
                         if (string.IsNullOrEmpty(m)) m = "programas instalados adicionados ao PATH";
                         steps.Add("[USUARIO] " + m);
@@ -2109,15 +2169,16 @@ namespace KitLugia.Core
                     }
                     else
                     {
+                        failed = true;
                         steps.Add("[USUARIO] FALHA ao gravar (requer admin).");
                     }
                 }
             }
 
-            bool changed = steps.Count > 0;
-            return (changed, changed
+            string summary = steps.Count > 0
                 ? string.Join(Environment.NewLine, steps)
-                : "PATH do sistema e do usuario ja estao corretos (sem duplicatas, sem pastas mortas e todos os programas instalados no PATH).");
+                : "PATH do sistema e do usuario ja estao corretos (sem duplicatas, sem pastas mortas e todos os programas instalados no PATH).";
+            return (changed, failed, summary);
         }
 
         #region Detecção de Problemas do Windows Explorer
@@ -2199,8 +2260,9 @@ namespace KitLugia.Core
                     // 87 = ERROR_INVALID_PARAMETER, 122 = ERROR_INSUFFICIENT_BUFFER
                     if ((err == 87 || err == 122) && tamanho < 64) continue;
 
-                    // 1 = variavel inexistente (Secure Boot desligado de fato)
-                    if (err == 1)
+                    // 203 = ERROR_ENVVAR_NOT_FOUND: a variável UEFI SecureBoot
+                    // não existe (Secure Boot desligado/não exposto pelo firmware).
+                    if (err == 203)
                     {
                         enabled = false;
                         motivo = "a variavel UEFI SecureBoot nao existe (Secure Boot desligado ou firmware sem suporte)";
@@ -2210,6 +2272,10 @@ namespace KitLugia.Core
                     enabled = false;
                     motivo = err switch
                     {
+                        // 1 = ERROR_INVALID_FUNCTION: sistema iniciado em BIOS/Legacy
+                        // ou firmware sem suporte a variáveis UEFI de runtime. Não
+                        // significa Secure Boot desligado; o recurso não é verificável.
+                        1 => "firmware/boot legado não oferece leitura de variáveis UEFI (Secure Boot não verificável)",
                         5 => "acesso negado (requer Administrador)",
                         // Confirmado em maquina real (probe): sem elevacao a API
                         // devolve 1314 (ERROR_PRIVILEGE_NOT_HELD), nao 5.
@@ -2311,6 +2377,17 @@ namespace KitLugia.Core
                         }
                         tweak.Status = TweakStatus.NOT_FOUND;
                     }
+                    return;
+                }
+
+                if (tweak.Name.Contains("Senha ao Acordar", StringComparison.OrdinalIgnoreCase))
+                {
+                    const string powerPolicy = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51";
+                    // Sem policy configurada, o Windows mantém o comportamento
+                    // padrão de exigir autenticação. Só DWORD 0 é vulnerável.
+                    int ac = Convert.ToInt32(Registry.GetValue(powerPolicy, "ACSettingIndex", 1) ?? 1);
+                    int dc = Convert.ToInt32(Registry.GetValue(powerPolicy, "DCSettingIndex", 1) ?? 1);
+                    tweak.Status = (ac == 0 || dc == 0) ? TweakStatus.MODIFIED : TweakStatus.OK;
                     return;
                 }
 
@@ -2428,7 +2505,11 @@ namespace KitLugia.Core
                         }
                         else
                         {
-                            isHarmful = false;
+                            // PATH do sistema é obrigatório para o Windows. Um
+                            // valor ausente/vazio não pode ser tratado como íntegro.
+                            // O PATH do usuário continua opcional (sem penalizar score).
+                            isHarmful = tweak.KeyPath?.Contains("HKEY_LOCAL_MACHINE", StringComparison.OrdinalIgnoreCase) == true ||
+                                        tweak.KeyPath?.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase) == true;
                         }
                     }
                     else if (tweak.Name.Contains("Aliases do PowerShell"))
@@ -2557,9 +2638,17 @@ namespace KitLugia.Core
                     int speed = 1, threshold1 = 6, threshold2 = 10;
                     try
                     {
-                        speed = Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseSpeed", 1) as int? ?? 1;
-                        threshold1 = Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold1", 6) as int? ?? 6;
-                        threshold2 = Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold2", 10) as int? ?? 10;
+                        // ToggleTweak grava estes valores como REG_SZ; o cast `as
+                        // int?` falhava silenciosamente e usava os defaults, fazendo
+                        // a aceleração continuar aparecendo como protegida.
+                        static int ReadMouseValue(string name, int fallback)
+                        {
+                            object? raw = Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", name, fallback);
+                            return int.TryParse(raw?.ToString(), out int parsed) ? parsed : fallback;
+                        }
+                        speed = ReadMouseValue("MouseSpeed", 1);
+                        threshold1 = ReadMouseValue("MouseThreshold1", 6);
+                        threshold2 = ReadMouseValue("MouseThreshold2", 10);
                     }
                     catch (System.Security.SecurityException)
                     {
@@ -2588,9 +2677,9 @@ namespace KitLugia.Core
                     string output;
                     if (_bcdEnumAttempted && (DateTime.UtcNow - _bcdEnumTimeUtc).TotalSeconds < BcdEnumCacheTtlSeconds)
                     {
-                        if (!string.IsNullOrEmpty(_bcdEnumError))
+                        if (_bcdEnumExitCode != 0 || !string.IsNullOrEmpty(_bcdEnumError))
                         {
-                            Logger.Log($"[CHECK] Erro ao obter BCD (cache): {_bcdEnumError}");
+                            Logger.Log($"[CHECK] Erro ao obter BCD (cache), exit={_bcdEnumExitCode}: {_bcdEnumError}");
                             tweak.Status = TweakStatus.ERROR;
                             return;
                         }
@@ -2608,6 +2697,7 @@ namespace KitLugia.Core
                         // Alimenta o cache compartilhado (dados antes do flag).
                         _bcdEnumOutput = outp;
                         _bcdEnumError = error;
+                        _bcdEnumExitCode = exitCode;
                         _bcdEnumTimeUtc = DateTime.UtcNow;
                         _bcdEnumAttempted = true;
                         output = outp;

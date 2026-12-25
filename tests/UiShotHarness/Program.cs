@@ -29,6 +29,7 @@ internal static class Program
     private static int _h = 900;
     private static int _dpi = 96;
     private static int _pumpMs = 900;
+    private static int _scrollY = -1;
     private static string _outDir = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "out");
     private static string _only = "";
 
@@ -45,6 +46,9 @@ internal static class Program
 
         int iPump = Array.IndexOf(args, "--pump");
         if (iPump >= 0 && iPump + 1 < args.Length && int.TryParse(args[iPump + 1], out int p)) _pumpMs = p;
+
+        int iScroll = Array.IndexOf(args, "--scroll-y");
+        if (iScroll >= 0 && iScroll + 1 < args.Length && int.TryParse(args[iScroll + 1], out int scrollY)) _scrollY = Math.Max(0, scrollY);
 
         int iSize = Array.IndexOf(args, "--size");
         if (iSize >= 0 && iSize + 1 < args.Length)
@@ -187,6 +191,20 @@ internal static class Program
                     }
                 }
 
+                // --scroll-y N : captura uma região inferior de páginas longas sem
+                // alterar controles, preferências ou executar ações da página.
+                if (_scrollY >= 0)
+                {
+                    var scrollViewer = FindVisualChildren<ScrollViewer>(pagina)
+                        .OrderByDescending(sv => sv.ScrollableHeight).FirstOrDefault();
+                    if (scrollViewer != null)
+                    {
+                        scrollViewer.ScrollToVerticalOffset(_scrollY);
+                        Pump(250);
+                        Console.WriteLine($"SCROLL {nome} -> {scrollViewer.VerticalOffset:F0}/{scrollViewer.ScrollableHeight:F0}");
+                    }
+                }
+
                 var bmp = Render(pagina);
                 SalvarPng(bmp, png);
                 ok++;
@@ -223,6 +241,17 @@ internal static class Program
             .Where(t => Filtro(t.Name))
             .OrderBy(t => t.FullName, StringComparer.Ordinal)
             .ToList();
+    }
+
+    private static IEnumerable<T> FindVisualChildren<T>(DependencyObject parent) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(parent);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T typed) yield return typed;
+            foreach (var descendant in FindVisualChildren<T>(child)) yield return descendant;
+        }
     }
 
     private static bool Filtro(string nome)

@@ -16,7 +16,8 @@ namespace KitLugia.Core.TaskManager
     /// FONTES (cascata, tudo medido nesta máquina):
     ///   • Adaptadores + LUID + VRAM  → DXGI (dxgi.dll) — GpuInfo
     ///   • Driver + data + VRAM real  → registro (classe display + Enum\PCI)
-    ///   • Temperatura + reserva      → nvidia-smi (NVIDIA; AMD/Intel não expõem)
+    ///   • Temperatura                → D3DKMT (WDDM 2.4+); nvidia-smi como fallback
+    ///   • Reserva / nome oficial    → nvidia-smi (NVIDIA)
     ///   • Utilização + VRAM em uso   → PDH (GpuMonitor), por LUID
     ///   • DirectX / Feature Level    → dxdiag (1x, em background) com fallback D3D11
     /// </summary>
@@ -169,9 +170,16 @@ namespace KitLugia.Core.TaskManager
                         DeviceId = d.DeviceId,
                         Index = idx++,
                         LuidKey = d.LuidKey,
+                        LuidHigh = d.LuidHigh,
+                        LuidLow = d.LuidLow,
                         DedicatedTotalBytes = d.DedicatedVideoMemory,
                         SharedTotalBytes = d.SharedSystemMemory,
                     };
+
+                    // Fonte primária: a mesma consulta D3DKMT usada pelo Task Manager do Windows.
+                    // A temperatura vem em décimos de °C e o reader já converte para °C.
+                    if (GpuTemperatureReader.TryRead(d, out double nativeTemperature))
+                        info.TemperatureC = nativeTemperature;
 
                     // Registro: driver (versão COMPLETA do Windows, ex. "32.0.16.1656"),
                     // data e VRAM (qwMemorySize). É a MESMA fonte do Gerenciador de Tarefas.
@@ -180,7 +188,7 @@ namespace KitLugia.Core.TaskManager
                     if (!string.IsNullOrEmpty(reg.DriverDate)) info.DriverDate = reg.DriverDate;
                     if (reg.MemorySize > 0) info.VramTotalBytes = reg.MemorySize;
 
-                    // nvidia-smi: nome comercial oficial + driver + VRAM real + temperatura
+                    // nvidia-smi: nome comercial oficial + driver + VRAM real + fallback térmico
                     var sm = smi.FirstOrDefault(s => NamesMatch(s.Name, d.Name));
                     if (sm != null)
                     {
@@ -190,7 +198,9 @@ namespace KitLugia.Core.TaskManager
                         if (info.DriverVersion == "—" && !string.IsNullOrWhiteSpace(sm.DriverVersion)) info.DriverVersion = sm.DriverVersion;
                         if (info.VramTotalBytes == 0 && sm.TotalBytes > 0) info.VramTotalBytes = sm.TotalBytes;
                         info.ReservedBytes = sm.ReservedBytes;
-                        info.TemperatureC = sm.TemperatureC;
+                        // nvidia-smi cobre drivers que não implementam KMTQAITYPE_ADAPTERPERFDATA.
+                        if (info.TemperatureC < 0 && sm.TemperatureC >= 0)
+                            info.TemperatureC = sm.TemperatureC;
                         info.NvidiaUtilization = sm.Utilization;
                     }
                     if (info.VramTotalBytes == 0 && d.DedicatedVideoMemory > 0) info.VramTotalBytes = d.DedicatedVideoMemory;
@@ -519,8 +529,12 @@ namespace KitLugia.Core.TaskManager
         public string PciLocation { get; set; } = "—";
         /// <summary>"12 (FL 12.2)".</summary>
         public string DirectXVersion { get; set; } = "—";
-        /// <summary>Temperatura da GPU em °C (NVIDIA via nvidia-smi; -1 = indisponível).</summary>
+        /// <summary>Temperatura da GPU em °C (D3DKMT; nvidia-smi como fallback; -1 = indisponível).</summary>
         public double TemperatureC { get; set; } = -1;
+        /// <summary>Parte alta do LUID DXGI (para consultas D3DKMT).</summary>
+        public uint LuidHigh { get; set; }
+        /// <summary>Parte baixa do LUID DXGI (para consultas D3DKMT).</summary>
+        public uint LuidLow { get; set; }
         /// <summary>Utilização lida do nvidia-smi (-1 = indisponível).</summary>
         public double NvidiaUtilization { get; set; } = -1;
     }

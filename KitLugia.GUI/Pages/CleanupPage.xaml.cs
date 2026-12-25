@@ -258,9 +258,14 @@ namespace KitLugia.GUI.Pages
 
                 long totalBytes = result.TotalBytesFreed;
                 AddLog("==================================");
-                bool success = !HasCleanupWarnings(result.Log);
-                AddLog($"{(success ? "✅" : "⚠")} TOTAL LIBERADO: {totalBytes / 1024 / 1024:N1} MB{(success ? "" : " (com avisos; consulte o log)")}");
-                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, success, $"{totalBytes / 1024 / 1024:N1} MB liberados{(success ? "" : " com avisos")}");
+                bool hasWarnings = HasCleanupWarnings(result.Log);
+                AddLog($"{(hasWarnings ? "⚠" : "✅")} TOTAL LIBERADO: {totalBytes / 1024 / 1024:N1} MB{(hasWarnings ? " (com avisos; consulte o log)" : "")}");
+
+                // Arquivos temporários em uso/sem permissão são ignorados por segurança.
+                // Isso pode gerar avisos, mas não significa que a operação inteira falhou:
+                // o CleanupManager terminou normalmente e removeu os demais arquivos.
+                string completionMessage = $"{totalBytes / 1024 / 1024:N1} MB liberados{(hasWarnings ? " com avisos" : "")}";
+                Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, completionMessage);
             }
             catch (Exception ex)
             {

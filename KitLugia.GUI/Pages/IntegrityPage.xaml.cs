@@ -51,6 +51,10 @@ namespace KitLugia.GUI.Pages
             _isCleanedUp = true;
             _scanCts?.Cancel();
             _scanCts = null;
+            // O DispatcherTimer mantém a página viva enquanto estiver ativo.
+            // A navegação descarta esta instância; pare o debounce ao sair.
+            _searchDebounce?.Stop();
+            _searchDebounce = null;
             _isBusy = false;
             _isLoaded = false;
             this.Loaded -= IntegrityPage_Loaded;
@@ -293,8 +297,9 @@ namespace KitLugia.GUI.Pages
 
             var pendentes = tweaks.Where(t => t.Status == TweakStatus.PENDING).ToList();
             var naoConfirmados = tweaks.Where(t => !string.IsNullOrEmpty(t.UnconfirmedReason)).ToList();
+            var naoVerificaveis = tweaks.Where(t => t.Status == TweakStatus.NOT_FOUND || t.Status == TweakStatus.ERROR).ToList();
 
-            if (pendentes.Count == 0 && naoConfirmados.Count == 0)
+            if (pendentes.Count == 0 && naoConfirmados.Count == 0 && naoVerificaveis.Count == 0)
             {
                 PendingBanner.Visibility = Visibility.Collapsed;
                 return;
@@ -313,6 +318,11 @@ namespace KitLugia.GUI.Pages
                 var nomes = string.Join(", ", naoConfirmados.Take(2).Select(t => PendingShortName(t.Name)));
                 partes.Add($"❔ {naoConfirmados.Count} check(s) não puderam ser confirmados após o reinício (não é falha nem proteção): {nomes}{(naoConfirmados.Count > 2 ? "…" : "")}.");
             }
+            if (naoVerificaveis.Count > 0)
+            {
+                var nomes = string.Join(", ", naoVerificaveis.Take(3).Select(t => PendingShortName(t.Name)));
+                partes.Add($"⚠️ {naoVerificaveis.Count} check(s) não puderam ser verificados (não contam como proteção): {nomes}{(naoVerificaveis.Count > 3 ? "…" : "")}.");
+            }
 
             TxtPendingBanner.Text = string.Join("  ", partes);
             PendingBanner.Visibility = Visibility.Visible;
@@ -323,7 +333,13 @@ namespace KitLugia.GUI.Pages
         {
             if (BorderScore != null && TxtScore != null)
             {
-                if (score == 100)
+                if (score < 0)
+                {
+                    var neutral = new SolidColorBrush(Color.FromRgb(140, 140, 140));
+                    BorderScore.BorderBrush = neutral;
+                    TxtScore.Foreground = neutral;
+                }
+                else if (score == 100)
                 {
                     var green = new SolidColorBrush(Color.FromRgb(76, 175, 80));
                     BorderScore.BorderBrush = green;
@@ -387,10 +403,23 @@ namespace KitLugia.GUI.Pages
 
             if (sender is Button btn && btn.Tag is ScannableTweak tweak)
             {
+                // Captura o estado exatamente no clique, antes do diálogo modal.
+                // Se outro scan/toggle alterar o item enquanto a confirmação está
+                // aberta, o Core rejeita a operação em vez de inverter a intenção.
+                var requestedStatus = tweak.Status;
+                // Só estados verificados podem executar uma escrita. ERROR,
+                // NOT_FOUND e PENDING nunca devem cair no ramo personalizado.
+                if (requestedStatus != TweakStatus.OK && requestedStatus != TweakStatus.MODIFIED)
+                {
+                    if (Application.Current.MainWindow is MainWindow blockedWindow)
+                        blockedWindow.ShowInfo("AÇÃO INDISPONÍVEL", "Este check não está em um estado verificável. Refaça a verificação antes de alterar qualquer configuração.");
+                    return;
+                }
+
                 var mainWindow = Application.Current.MainWindow as MainWindow;
                 if (mainWindow == null) return;
 
-                if (tweak.Status == TweakStatus.OK)
+                if (requestedStatus == TweakStatus.OK)
                 {
                     // Texto do aviso depende do tipo: em item OPCIONAL o botão
                     // "APLICAR" vai ativar a otimização (ex.: desativar o Spooler),
@@ -409,8 +438,7 @@ namespace KitLugia.GUI.Pages
 
                 try
                 {
-                    var originalStatus = tweak.Status;
-                    var result = await Task.Run(() => Guardian.ToggleTweak(tweak));
+                    var result = await Task.Run(() => Guardian.ToggleTweak(tweak, requestedStatus));
 
                     // ToggleTweak já re-verifica o item via CheckTweak - SEM re-scan completo
                     // de 2s+ (a otimização do scan removeu os 28 processos bcdedit e os
@@ -419,11 +447,11 @@ namespace KitLugia.GUI.Pages
 
                     if (result.Success)
                     {
-                        if (currentTweak.Status != originalStatus)
+                        if (currentTweak.Status != requestedStatus)
                         {
-                            if (currentTweak.Status == TweakStatus.OK && originalStatus == TweakStatus.MODIFIED)
+                            if (currentTweak.Status == TweakStatus.OK && requestedStatus == TweakStatus.MODIFIED)
                                 mainWindow.ShowSuccess("SUCESSO", "Item restaurado com sucesso.");
-                            else if (currentTweak.Status == TweakStatus.MODIFIED && originalStatus == TweakStatus.OK)
+                            else if (currentTweak.Status == TweakStatus.MODIFIED && requestedStatus == TweakStatus.OK)
                                 mainWindow.ShowInfo("ATENÇÃO", "Item modificado (Personalizado).");
                             else if (currentTweak.Status == TweakStatus.NOT_FOUND)
                                 mainWindow.ShowError("FALHA", "Item não encontrado no sistema.");
@@ -492,7 +520,7 @@ namespace KitLugia.GUI.Pages
                         {
                             try
                             {
-                                var res = Guardian.ToggleTweak(t);
+                                var res = Guardian.RestoreTweak(t);
                                 if (res.Success) 
                                     fixedCount++;
                                 else 
@@ -620,6 +648,8 @@ namespace KitLugia.GUI.Pages
                 Add("PROTEGIDO", $"✅ Protegido ({visiveis.Count(t => t.Status == TweakStatus.OK && !t.IsOptional)})");
                 Add("MODIFICADO", $"⚠️ Modificado ({visiveis.Count(t => t.Status == TweakStatus.MODIFIED && !t.IsOptional)})");
                 Add("OPCIONAL", $"⚙️ Opcional ({visiveis.Count(t => t.IsOptional)})");
+                Add("PENDING", $"⏳ Aguardando reinício ({visiveis.Count(t => t.Status == TweakStatus.PENDING)})");
+                Add("NAO_VERIFICAVEL", $"⚠️ Não verificável ({visiveis.Count(t => t.Status == TweakStatus.NOT_FOUND || t.Status == TweakStatus.ERROR)})");
                 Add("DESEMPENHO", $"⚡ Desempenho ({visiveis.Count(t => t.Category != null &&
                     (t.Category.Equals("Desempenho", StringComparison.OrdinalIgnoreCase) ||
                      t.Category.Contains("Performance", StringComparison.OrdinalIgnoreCase) ||
@@ -680,7 +710,16 @@ namespace KitLugia.GUI.Pages
         {
             if (_allTweaks == null) return;
 
-            var nonOptionalTweaks = _allTweaks.Where(t => !t.IsOptional).ToList();
+            // O catálogo preserva entradas com descrições diferentes, mas DPS e
+            // WbioSrvc aparecem duas vezes apontando ao MESMO serviço/mesma regra.
+            // Não dar peso dobrado ao mesmo alvo no score de integridade.
+            var nonOptionalTweaks = _allTweaks
+                .Where(t => !t.IsOptional)
+                .GroupBy(t => t.Type == TweakType.Service && !string.IsNullOrEmpty(t.ServiceName)
+                    ? $"service|{t.ServiceName}|{t.DefaultStartMode}|{t.HarmfulStartMode}"
+                    : $"check|{t.Id}|{t.Name}", StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .ToList();
 
             // PENDING (corrigido, aguardando reinício) sai do
             // DENOMINADOR: o score mede o que está comprovadamente vulnerável
@@ -688,19 +727,32 @@ namespace KitLugia.GUI.Pages
             // algo que ele acabou de corrigir; contá-lo como "ok" seria dizer
             // que já está protegido, o que ainda não se sabe.
             var countableTweaks = nonOptionalTweaks
-                .Where(t => t.Status != TweakStatus.PENDING)
+                .Where(t => t.Status == TweakStatus.OK || t.Status == TweakStatus.MODIFIED)
                 .ToList();
             var badCountable = countableTweaks.Where(t => t.Status == TweakStatus.MODIFIED).ToList();
             int total = countableTweaks.Count;
-            int score = total > 0 ? 100 - (int)Math.Ceiling(100.0 * badCountable.Count / total) : 100;
+            int unverified = nonOptionalTweaks.Count(t => t.Status == TweakStatus.NOT_FOUND || t.Status == TweakStatus.ERROR);
+            // ERROR/NOT_FOUND não podem zerar o score inteiro: eles não foram
+            // verificados e, portanto, não entram nem como protegidos nem como
+            // vulneráveis. O banner informa a cobertura incompleta separadamente.
+            // PENDING também fica fora até o próximo scan confirmar o resultado.
+            int score = total > 0
+                ? 100 - (int)Math.Ceiling(100.0 * badCountable.Count / total)
+                : -1;
 
-            if (TxtScore != null) TxtScore.Text = score + "%";
+            if (TxtScore != null) TxtScore.Text = score < 0 ? "—" : score + "%";
             UpdateScoreColor(score);
+            if (BorderScore != null)
+            {
+                BorderScore.ToolTip = unverified > 0
+                    ? $"Score calculado com {total} checks verificáveis. {unverified} check(s) não verificável(is) foram excluídos; veja o aviso amarelo."
+                    : $"Score calculado com {total} checks verificáveis.";
+            }
             UpdatePendingBanner(_allTweaks);
 
             if (BtnFixAll != null && BtnRescan != null)
             {
-                if (score == 100)
+                if (badCountable.Count == 0)
                 {
                     BtnFixAll.Visibility = Visibility.Collapsed;
                     BtnRescan.Margin = new Thickness(0, 0, 0, 0);
@@ -818,7 +870,16 @@ namespace KitLugia.GUI.Pages
                 _allTweaks = await Task.Run(() => Guardian.GetHarmfulTweaksWithStatus());
                 RefreshFromAllTweaks();
 
-                if (result.Changed)
+                if (result.Failed)
+                {
+                    string summary = result.Summary;
+                    if (summary.Length > 600) summary = summary.Substring(0, 600) + "...";
+                    if (result.Changed)
+                        mw.ShowInfo("PATH PARCIAL", "Algumas alterações foram aplicadas, mas houve falhas:\n" + summary);
+                    else
+                        mw.ShowError("FALHA AO CORRIGIR PATH", summary);
+                }
+                else if (result.Changed)
                 {
                     string summary = result.Summary;
                     if (summary.Length > 600) summary = summary.Substring(0, 600) + "...";

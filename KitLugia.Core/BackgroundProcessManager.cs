@@ -1,4 +1,5 @@
 ﻿using Microsoft.Win32;
+using System.ServiceProcess;
 using Microsoft.Win32.TaskScheduler; // Requer NuGet: TaskScheduler
 using System;
 using System.Collections.Generic;
@@ -11,6 +12,8 @@ namespace KitLugia.Core
     [SupportedOSPlatform("windows")]
     public static class BackgroundProcessManager
     {
+        private const string ServiceStartBackupPath = @"Software\KitLugia\ServiceStartBackup";
+        private static readonly object ServiceStartBackupLock = new();
         // =========================================================
         // 1. GERENCIAMENTO DE SERVIÇOS (MANTIDO DA GOLD)
         // =========================================================
@@ -579,7 +582,7 @@ namespace KitLugia.Core
                     case "Safe": targets = new List<string> { "Fax", "RetailDemo", "Spooler", "PrintWorkflow" }; break;
                     case "Gamer": targets = _safeToDisable.ToList(); break;
                     case "GamerPlus": targets = _safeToDisable.Concat(_thirdPartySafeToDisable).ToList(); break;
-                    case "Restore": targets = _safeToDisable.ToList(); break;
+                    case "Restore": targets = _safeToDisable.Concat(_thirdPartySafeToDisable).ToList(); break;
                     default: return result;
                 }
 
@@ -628,13 +631,175 @@ namespace KitLugia.Core
             int total = items?.Count ?? 0;
             foreach (var item in items ?? new List<ServicePresetItem>())
             {
-                // Marcado = aplica a ação do perfil; desmarcado = volta ao padrão
-                string mode = item.IsDisabled ? (restore ? "auto" : "disabled") : GetWindowsDefaultStartMode(item.ServiceName);
-                var r = ToggleServiceState(item.ServiceName, mode);
-                if (r.Success) success++;
-                else failures.Add($"{item.ServiceName}: {r.Message}");
+                // Desmarcado significa preservar o estado atual. Nunca inferir um
+                // "padrão de fábrica" para serviços que podem ter sido customizados pelo OEM.
+                if (!item.IsDisabled)
+                {
+                    success++;
+                    continue;
+                }
+
+                if (!restore)
+                {
+                    if (!TryCaptureServiceStartMode(item.ServiceName, out string captureError))
+                    {
+                        failures.Add($"{item.ServiceName}: não foi possível preservar o estado original ({captureError}).");
+                        continue;
+                    }
+
+                    var disableResult = ToggleServiceState(item.ServiceName, "disabled");
+                    if (disableResult.Success) success++;
+                    else failures.Add($"{item.ServiceName}: {disableResult.Message}");
+                    continue;
+                }
+
+                string restoreMode;
+                bool hadSnapshot = TryReadServiceStartMode(item.ServiceName, out restoreMode, out bool wasRunning);
+                if (!hadSnapshot)
+                {
+                    // Compatibilidade com perfis aplicados por versões antigas, que
+                    // não guardavam baseline. É uma aproximação e fica explícita no log.
+                    restoreMode = GetWindowsDefaultStartMode(item.ServiceName);
+                    Logger.LogWarning("Services", $"Sem snapshot original para {item.ServiceName}; usando fallback legado aproximado ({restoreMode}).");
+                }
+                else if (TryGetCurrentServiceStartValue(item.ServiceName, out int currentStart) && currentStart != 4)
+                {
+                    // O usuário ou outro programa já alterou o serviço depois do perfil.
+                    // Não sobrescrever uma mudança posterior com o baseline antigo.
+                    DeleteServiceStartModeSnapshot(item.ServiceName);
+                    success++;
+                    continue;
+                }
+
+                (bool Success, string Message) restoreResult;
+                if (hadSnapshot)
+                {
+                    var config = ProcessRunner.Run("sc.exe", $"config \"{item.ServiceName}\" start= {restoreMode}", 15000);
+                    if (config.ExitCode != 0)
+                        restoreResult = (false, config.Error);
+                    else
+                    {
+                        try
+                        {
+                            using var service = new ServiceController(item.ServiceName);
+                            if (wasRunning && restoreMode == "disabled" && service.Status != ServiceControllerStatus.Running)
+                            {
+                                var temporaryStart = ProcessRunner.Run("sc.exe", $"config \"{item.ServiceName}\" start= demand", 15000);
+                                if (temporaryStart.ExitCode != 0) throw new InvalidOperationException(temporaryStart.Error);
+                                service.Start();
+                                service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+                                var restoreDisabled = ProcessRunner.Run("sc.exe", $"config \"{item.ServiceName}\" start= disabled", 15000);
+                                if (restoreDisabled.ExitCode != 0) throw new InvalidOperationException(restoreDisabled.Error);
+                            }
+                            else if (wasRunning && service.Status != ServiceControllerStatus.Running)
+                            {
+                                service.Start();
+                                service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+                            }
+                            restoreResult = (true, "Estado original restaurado.");
+                        }
+                        catch (Exception ex) { restoreResult = (false, ex.Message); }
+                    }
+                }
+                else
+                {
+                    restoreResult = ToggleServiceState(item.ServiceName, restoreMode);
+                }
+                if (restoreResult.Success)
+                {
+                    success++;
+                    if (hadSnapshot) DeleteServiceStartModeSnapshot(item.ServiceName);
+                }
+                else failures.Add($"{item.ServiceName}: {restoreResult.Message}");
             }
             return (success, total, failures);
+        }
+
+        private static bool TryCaptureServiceStartMode(string serviceName, out string error)
+        {
+            error = string.Empty;
+            if (!IsSafeServiceName(serviceName)) { error = "nome inválido"; return false; }
+            lock (ServiceStartBackupLock)
+            {
+                try
+                {
+                    using var backupRoot = Registry.CurrentUser.CreateSubKey(ServiceStartBackupPath);
+                    bool snapshotComplete;
+                    using (var existing = backupRoot?.OpenSubKey(serviceName))
+                    {
+                        snapshotComplete = existing?.GetValue("Start") is int &&
+                            existing.GetValue("DelayedAutoStart") is int &&
+                            existing.GetValue("WasRunning") is int &&
+                            existing.GetValue("CapturedUtc") is string;
+                    }
+                    if (snapshotComplete) return true;
+                    bool hasPartial;
+                    using (var partial = backupRoot?.OpenSubKey(serviceName)) hasPartial = partial != null;
+                    if (hasPartial) backupRoot?.DeleteSubKeyTree(serviceName, throwOnMissingSubKey: false);
+
+                    using var service = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+                    if (service?.GetValue("Start") is not int start)
+                    { error = "valor Start indisponível"; return false; }
+                    int delayed = Convert.ToInt32(service.GetValue("DelayedAutoStart", 0) ?? 0);
+                    using var controller = new ServiceController(serviceName);
+                    bool wasRunning = controller.Status == ServiceControllerStatus.Running;
+
+                    using var snapshot = backupRoot?.CreateSubKey(serviceName);
+                    if (snapshot == null) { error = "não foi possível criar backup no HKCU"; return false; }
+                    snapshot.SetValue("Start", start, RegistryValueKind.DWord);
+                    snapshot.SetValue("DelayedAutoStart", delayed, RegistryValueKind.DWord);
+                    snapshot.SetValue("WasRunning", wasRunning ? 1 : 0, RegistryValueKind.DWord);
+                    snapshot.SetValue("CapturedUtc", DateTime.UtcNow.ToString("O"), RegistryValueKind.String);
+                    return snapshot.GetValue("Start") is int saved && saved == start;
+                }
+                catch (Exception ex) { error = ex.Message; return false; }
+            }
+        }
+
+        private static bool TryReadServiceStartMode(string serviceName, out string mode, out bool wasRunning)
+        {
+            mode = string.Empty;
+            wasRunning = false;
+            try
+            {
+                using var snapshot = Registry.CurrentUser.OpenSubKey($@"{ServiceStartBackupPath}\{serviceName}");
+                if (snapshot?.GetValue("Start") is not int start) return false;
+                int delayed = Convert.ToInt32(snapshot.GetValue("DelayedAutoStart", 0) ?? 0);
+                wasRunning = Convert.ToInt32(snapshot.GetValue("WasRunning", 0) ?? 0) == 1;
+                mode = start switch
+                {
+                    2 when delayed == 1 => "delayed-auto",
+                    2 => "auto",
+                    3 => "demand",
+                    4 => "disabled",
+                    _ => string.Empty
+                };
+                return !string.IsNullOrEmpty(mode);
+            }
+            catch { return false; }
+        }
+
+        private static bool TryGetCurrentServiceStartValue(string serviceName, out int start)
+        {
+            start = -1;
+            try
+            {
+                using var service = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+                if (service?.GetValue("Start") is not int value) return false;
+                start = value;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void DeleteServiceStartModeSnapshot(string serviceName)
+        {
+            try
+            {
+                using var root = Registry.CurrentUser.OpenSubKey(ServiceStartBackupPath, writable: true);
+                root?.DeleteSubKeyTree(serviceName, throwOnMissingSubKey: false);
+            }
+            catch (Exception ex) { Logger.LogWarning("Services", $"Não foi possível remover backup de {serviceName}: {ex.Message}"); }
         }
 
         /// <summary>Modo de início padrão de fábrica do Windows (aproximação BlackViper).</summary>

@@ -48,6 +48,8 @@ namespace KitLugia.GUI.Pages
             _isLoading = true;
             TxtSecurityScore.Text = "Calculando...";
 
+            try
+            {
             await Task.Run(() =>
             {
                 bool defenderDisabled = SystemTweaks.IsMSDefenderDisabled();
@@ -116,30 +118,54 @@ namespace KitLugia.GUI.Pages
                             ? new SolidColorBrush(Color.FromRgb(255, 165, 0))
                             : new SolidColorBrush(Color.FromRgb(255, 80, 80));
 
-                    _isLoading = false;
                 });
             });
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("SecurityPage.LoadStateAsync", ex.Message);
+                if (IsLoaded) TxtSecurityScore.Text = "Erro ao ler o estado";
+            }
+            finally
+            {
+                // Sempre libera os toggles: sem o finally, uma excecao (WMI/Registro)
+                // deixaria _isLoading=true para sempre e todos os switches mortos.
+                _isLoading = false;
+            }
         }
 
         // ─── Toggle Handlers ────────────────────────────────────────────────────
 
         private async void ChkDefender_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkDefender.IsChecked == true;
             ChkDefender.IsEnabled = false;
             try
             {
 
-                await Task.Run(() =>
+                var defenderResult = await Task.Run(() =>
                 {
-                    if (enable) SystemTweaks.EnableMSDefender();
-                    else SystemTweaks.DisableMSDefender();
+                    if (enable) return SystemTweaks.EnableMSDefender();
+                    SystemTweaks.DisableMSDefender();
+                    return (true, "Defender desativado por política.");
                 });
 
+                if (!defenderResult.Item1)
+                {
+                    ChkDefender.IsChecked = false;
+                    ChkDefender.IsEnabled = true;
+                    ShowNotification("❌ Defender", defenderResult.Item2);
+                    return;
+                }
+
                 ChkDefender.IsEnabled = true;
-                ShowNotification(enable ? "✅ Defender Ativado" : "⚠️ Defender Desativado",
-                    enable ? "Windows Defender foi reativado." : "Windows Defender foi desativado. Seu PC está vulnerável.");
+                ShowNotification(enable ? "✅ Políticas do Defender" : "⚠️ Defender Desativado",
+                    enable ? defenderResult.Item2 : "Windows Defender foi desativado. Seu PC está vulnerável.");
                 _ = LoadStateAsync();
             }
             catch (Exception ex)
@@ -152,7 +178,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkRealtimeProtection_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkRealtimeProtection.IsChecked == true;
             ChkRealtimeProtection.IsEnabled = false;
             try
@@ -177,24 +207,29 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkVBS_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkVBS.IsChecked == true;
             ChkVBS.IsEnabled = false;
 
             try
             {
-                await Task.Run(() =>
+                var result = await Task.Run(() => SystemTweaks.SetVbsEnabled(enable));
+                if (!result.Success)
                 {
-                    var result = SystemTweaks.ToggleVbs();
-                    Logger.Log($"VBS toggle: {result.Message}");
-                });
-
-                ShowNotification("🔄 VBS Alterado", "Reinicie o computador para aplicar a mudança.");
+                    ChkVBS.IsChecked = !enable;
+                    ShowNotification("❌ VBS", result.Message);
+                    return;
+                }
+                ShowNotification("🔄 VBS Alterado", result.Message);
             }
             catch (Exception ex)
             {
                 // Reverte o checkbox para o estado real se o toggle falhar
-                ChkVBS.IsChecked = enable;
+                ChkVBS.IsChecked = !enable;
                 Logger.Log($"VBS toggle FALHOU: {ex.Message}");
                 ShowNotification("❌ VBS", $"Falha ao alterar VBS: {ex.Message}");
             }
@@ -206,10 +241,15 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkSmartScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkSmartScreen.IsChecked == true;
             ChkSmartScreen.IsEnabled = false;
-
+            try
+            {
             await Task.Run(() =>
             {
                 // SmartScreen para apps e arquivos
@@ -234,11 +274,26 @@ namespace KitLugia.GUI.Pages
 
             ChkSmartScreen.IsEnabled = true;
             ShowNotification(enable ? "✅ SmartScreen Ativado" : "⚠️ SmartScreen Desativado", "");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[SECURITY] Erro em ChkSmartScreen_Click: {ex.Message}");
+                ChkSmartScreen.IsChecked = !enable;
+                ShowNotification("❌ Erro", ex.Message);
+            }
+            finally
+            {
+                ChkSmartScreen.IsEnabled = true;
+            }
         }
 
         private async void ChkFirewall_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool enable = ChkFirewall.IsChecked == true;
             ChkFirewall.IsEnabled = false;
             try
@@ -264,7 +319,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkRemoteRegistry_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkRemoteRegistry.IsChecked == true; // checked = desativado (mais seguro)
             ChkRemoteRegistry.IsEnabled = false;
             try
@@ -291,7 +350,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkRDP_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkRDP.IsChecked == true; // checked = desativado (mais seguro)
             ChkRDP.IsEnabled = false;
             try
@@ -316,7 +379,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkTelemetry_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkTelemetry.IsChecked == true;
             ChkTelemetry.IsEnabled = false;
             try
@@ -343,7 +410,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkActivityHistory_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkActivityHistory.IsChecked == true;
             ChkActivityHistory.IsEnabled = false;
             try
@@ -370,7 +441,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkAdID_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkAdID.IsChecked == true;
             ChkAdID.IsEnabled = false;
             try
@@ -395,7 +470,11 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkLocation_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkLocation.IsChecked == true;
             ChkLocation.IsEnabled = false;
             try
@@ -424,8 +503,14 @@ namespace KitLugia.GUI.Pages
             if (CmbUACLevel.SelectedItem is not ComboBoxItem item) return;
             if (!int.TryParse(item.Tag?.ToString(), out int level)) return;
 
-            await Task.Run(() => SetUACLevel(level));
-            ShowNotification("🔑 UAC Atualizado", $"Nível: {item.Content}. Reinicie para aplicar.");
+            bool uacApplied = await Task.Run(() => SetUACLevel(level));
+            if (uacApplied)
+                ShowNotification("🔑 UAC Atualizado", $"Nível: {item.Content}. Reinicie para aplicar.");
+            else
+            {
+                SetUACComboSelection(GetUACLevel());
+                ShowNotification("❌ UAC", "Não foi possível confirmar a alteração no Registro.");
+            }
         }
 
         // ─── Ações Rápidas ───────────────────────────────────────────────────────
@@ -442,23 +527,47 @@ namespace KitLugia.GUI.Pages
             string taskId = Guid.NewGuid().ToString();
             BackgroundTaskTracker.Instance.RegisterTask(taskId, "Máxima Segurança", "Security");
             _isLoading = true;
-            await Task.Run(() =>
+            try
             {
-                SystemTweaks.EnableMSDefender();
-                SystemUtils.RunExternalProcess("netsh", "advfirewall set allprofiles state on", hidden: true);
+            var securityResult = await Task.Run(() =>
+            {
+                var defender = SystemTweaks.EnableMSDefender();
+                var firewall = SystemUtils.RunExternalProcessWithCode("netsh", "advfirewall set allprofiles state on", hidden: true);
+                var vbs = SystemTweaks.SetVbsEnabled(true);
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", 1, RegistryValueKind.DWord);
                 using (var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer"))
                     try { expKey?.DeleteValue("SmartScreenEnabled"); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 0, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1, RegistryValueKind.DWord);
-                SystemUtils.RunExternalProcess("sc", "config RemoteRegistry start= disabled", hidden: true);
-                SystemUtils.RunExternalProcess("sc", "stop RemoteRegistry", hidden: true);
-                SetUACLevel(2);
+                bool smartScreen = IsSmartScreenEnabled();
+                bool telemetry = SetRegistryDwordVerified(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 0);
+                bool rdp = SetRegistryDwordVerified(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1);
+                bool remoteRegistry = DisableRemoteRegistryService();
+                bool uac = SetUACLevel(2);
+                return (Defender: defender, FirewallSuccess: firewall.ExitCode == 0, Vbs: vbs,
+                    SmartScreen: smartScreen, Telemetry: telemetry, Rdp: rdp,
+                    RemoteRegistry: remoteRegistry, Uac: uac);
             });
 
-            BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
-            mw.ShowSuccess("🛡️ Máxima Segurança Aplicada", "Todas as proteções foram ativadas. Reinicie o PC para aplicar VBS.");
+            bool securitySuccess = securityResult.Defender.Success && securityResult.FirewallSuccess && securityResult.Vbs.Success &&
+                securityResult.SmartScreen && securityResult.Telemetry && securityResult.Rdp && securityResult.RemoteRegistry && securityResult.Uac;
+            BackgroundTaskTracker.Instance.CompleteTask(taskId, securitySuccess,
+                securitySuccess ? "Políticas de segurança confirmadas" :
+                    $"Defender: {securityResult.Defender.Message}; Firewall: {(securityResult.FirewallSuccess ? "OK" : "falhou")}; VBS: {securityResult.Vbs.Message}; " +
+                    $"SmartScreen={securityResult.SmartScreen}; Telemetria={securityResult.Telemetry}; RDP={securityResult.Rdp}; RemoteRegistry={securityResult.RemoteRegistry}; UAC={securityResult.Uac}");
+            if (securitySuccess)
+                mw.ShowSuccess("🛡️ Políticas de Segurança Confirmadas", "Defender, Firewall, SmartScreen, VBS, UAC e controles de rede confirmados. O Defender pode permanecer passivo se outro antivírus estiver registrado; reinicie para aplicar VBS.");
+            else
+                mw.ShowError("Segurança incompleta", $"Defender: {securityResult.Defender.Message}. Firewall: {(securityResult.FirewallSuccess ? "OK" : "falhou")}. VBS: {securityResult.Vbs.Message}. " +
+                    $"SmartScreen={securityResult.SmartScreen}; Telemetria={securityResult.Telemetry}; RDP={securityResult.Rdp}; RemoteRegistry={securityResult.RemoteRegistry}; UAC={securityResult.Uac}.");
             await LoadStateAsync();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("BtnMaxSecurity_Click", ex.Message);
+            }
+            finally
+            {
+                _isLoading = false;
+            }
         }
 
         private async void BtnGamingMode_Click(object sender, RoutedEventArgs e)
@@ -467,28 +576,42 @@ namespace KitLugia.GUI.Pages
             if (mw == null) return;
 
             if (!await mw.ShowConfirmationDialog(
-                "Modo Gaming desativa VBS e Telemetria para melhor performance.\n⚠️ Isso reduz a segurança do sistema.\n\nContinuar?"))
+                "Modo Gaming desativa VBS, Telemetria e Advertising ID para priorizar performance.\n⚠️ Isso reduz a segurança/privacidade do sistema e exige reinicialização para aplicar VBS.\n\nContinuar?"))
                 return;
 
             string taskId = Guid.NewGuid().ToString();
             BackgroundTaskTracker.Instance.RegisterTask(taskId, "Modo Gaming", "Security");
             _isLoading = true;
-            await Task.Run(() =>
+            try
+            {
+            var vbsResult = await Task.Run(() =>
             {
                 // Desativa VBS para ganho de FPS
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard",
-                    "EnableVirtualizationBasedSecurity", 0, RegistryValueKind.DWord);
+                var vbs = SystemTweaks.SetVbsEnabled(false);
                 // Desativa telemetria
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
-                    "AllowTelemetry", 0, RegistryValueKind.DWord);
+                bool telemetry = SetRegistryDwordVerified(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 0);
                 // Desativa ID de publicidade
-                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
-                    "Enabled", 0, RegistryValueKind.DWord);
+                bool advertising = SetRegistryDwordVerified(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", 0);
+                return (Vbs: vbs, Telemetry: telemetry, Advertising: advertising);
             });
 
-            BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
-            mw.ShowSuccess("🎮 Modo Gaming Aplicado", "VBS e Telemetria desativados. Reinicie para aplicar VBS.");
+            bool gamingSuccess = vbsResult.Vbs.Success && vbsResult.Telemetry && vbsResult.Advertising;
+            BackgroundTaskTracker.Instance.CompleteTask(taskId, gamingSuccess,
+                $"VBS: {vbsResult.Vbs.Message}; Telemetria={vbsResult.Telemetry}; Advertising ID={vbsResult.Advertising}");
+            if (gamingSuccess)
+                mw.ShowSuccess("🎮 Modo Gaming Aplicado", "VBS, Telemetria e Advertising ID confirmados. Reinicie para aplicar VBS.");
+            else
+                mw.ShowError("Modo Gaming parcial", $"VBS: {vbsResult.Vbs.Message}; Telemetria={vbsResult.Telemetry}; Advertising ID={vbsResult.Advertising}");
             await LoadStateAsync();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("BtnGamingMode_Click", ex.Message);
+            }
+            finally
+            {
+                _isLoading = false;
+            }
         }
 
         private async void BtnRestoreDefaults_Click(object sender, RoutedEventArgs e)
@@ -496,25 +619,47 @@ namespace KitLugia.GUI.Pages
             var mw = Application.Current.MainWindow as MainWindow;
             if (mw == null) return;
 
-            if (!await mw.ShowConfirmationDialog("Isso restaurará todas as configurações de segurança para o padrão do Windows. Continuar?"))
+            if (!await mw.ShowConfirmationDialog(
+                "Esta ação ajusta as políticas do Defender (incluindo proteção em tempo real), Firewall, telemetria, RDP, Advertising ID e UAC para os valores definidos pelo Kit. Não altera VBS, SmartScreen, RemoteRegistry, localização ou histórico de segurança. Continuar?"))
                 return;
 
             string taskId = Guid.NewGuid().ToString();
             BackgroundTaskTracker.Instance.RegisterTask(taskId, "Restaurar Padrões", "Security");
             _isLoading = true;
-            await Task.Run(() =>
+            try
             {
-                SystemTweaks.EnableMSDefender();
-                SystemUtils.RunExternalProcess("netsh", "advfirewall set allprofiles state on", hidden: true);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 3, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", 1, RegistryValueKind.DWord);
-                SetUACLevel(1);
+            var restoreResult = await Task.Run(() =>
+            {
+                var defender = SystemTweaks.EnableMSDefender();
+                var firewall = SystemUtils.RunExternalProcessWithCode("netsh", "advfirewall set allprofiles state on", hidden: true);
+                bool telemetry = SetRegistryDwordVerified(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 3);
+                bool rdp = SetRegistryDwordVerified(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1);
+                bool advertising = SetRegistryDwordVerified(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", 1);
+                bool uac = SetUACLevel(1);
+                return (Defender: defender, Firewall: firewall.ExitCode == 0, Telemetry: telemetry,
+                    Rdp: rdp, Advertising: advertising, Uac: uac);
             });
 
-            BackgroundTaskTracker.Instance.CompleteTask(taskId, true);
-            mw.ShowSuccess("↩️ Padrões Restaurados", "Configurações de segurança restauradas para o padrão do Windows.");
+            bool restoreSuccess = restoreResult.Defender.Success && restoreResult.Firewall && restoreResult.Telemetry &&
+                restoreResult.Rdp && restoreResult.Advertising && restoreResult.Uac;
+            BackgroundTaskTracker.Instance.CompleteTask(taskId, restoreSuccess,
+                $"Defender: {restoreResult.Defender.Message}; Firewall={restoreResult.Firewall}; Telemetria={restoreResult.Telemetry}; " +
+                $"RDP={restoreResult.Rdp}; Advertising ID={restoreResult.Advertising}; UAC={restoreResult.Uac}");
+            if (restoreSuccess)
+                mw.ShowSuccess("↩️ Padrões Restaurados", "Defender, Firewall, telemetria, RDP, Advertising ID e UAC ajustados. VBS e SmartScreen foram preservados. O Defender pode permanecer passivo com antivírus de terceiros.");
+            else
+                mw.ShowError("Restauração parcial", $"Defender: {restoreResult.Defender.Message}; Firewall={restoreResult.Firewall}; Telemetria={restoreResult.Telemetry}; " +
+                    $"RDP={restoreResult.Rdp}; Advertising ID={restoreResult.Advertising}; UAC={restoreResult.Uac}");
             await LoadStateAsync();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("BtnRestoreDefaults_Click", ex.Message);
+            }
+            finally
+            {
+                _isLoading = false;
+            }
         }
 
         // ─── Leitura de Estado ───────────────────────────────────────────────────
@@ -633,7 +778,7 @@ namespace KitLugia.GUI.Pages
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return 1; }
         }
 
-        private static void SetUACLevel(int level)
+        private static bool SetUACLevel(int level)
         {
             try
             {
@@ -647,8 +792,36 @@ namespace KitLugia.GUI.Pages
                 };
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
                     "ConsentPromptBehaviorAdmin", consentValue, RegistryValueKind.DWord);
+                return Convert.ToInt32(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin", -1)) == consentValue;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
+        }
+
+        private static bool SetRegistryDwordVerified(string path, string name, int value)
+        {
+            try
+            {
+                Registry.SetValue(path, name, value, RegistryValueKind.DWord);
+                return Convert.ToInt32(Registry.GetValue(path, name, -1)) == value;
+            }
+            catch (Exception ex) { Logger.LogWarning("Security", $"Falha ao confirmar {name}: {ex.Message}"); return false; }
+        }
+
+        private static bool DisableRemoteRegistryService()
+        {
+            try
+            {
+                var config = SystemUtils.RunExternalProcessWithCode("sc", "config RemoteRegistry start= disabled", hidden: true);
+                if (config.ExitCode != 0) return false;
+                using var service = new System.ServiceProcess.ServiceController("RemoteRegistry");
+                if (service.Status == System.ServiceProcess.ServiceControllerStatus.Running)
+                {
+                    service.Stop();
+                    service.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20));
+                }
+                return service.Status == System.ServiceProcess.ServiceControllerStatus.Stopped;
+            }
+            catch (Exception ex) { Logger.LogWarning("Security", $"RemoteRegistry: {ex.Message}"); return false; }
         }
 
         private static string GetUACLevelName(int level) => level switch

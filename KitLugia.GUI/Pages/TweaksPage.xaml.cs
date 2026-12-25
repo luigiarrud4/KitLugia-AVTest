@@ -14,9 +14,10 @@ namespace KitLugia.GUI.Pages
 {
     public partial class TweaksPage : Page
     {
-        private bool _isLoading = true;
-        private int _selectedGpuIndex = -1;
-        private string? _selectedGpuRegPath;
+        // true somente depois que a 1a leitura da pagina terminou: os handlers usam este
+        // flag para ignorar cliques durante a carga (operacoes em andamento NAO bloqueiam
+        // outros toggles, cada handler desabilita apenas o proprio controle).
+        private bool _loadCompleted;
         private readonly SolidColorBrush _colorActive = new SolidColorBrush(Color.FromRgb(108, 203, 95));
         private readonly SolidColorBrush _colorDefault = new SolidColorBrush(Color.FromRgb(150, 150, 150));
         private readonly SolidColorBrush _colorSlideActive = new SolidColorBrush(Color.FromRgb(255, 170, 0)); // Amarelo Escuro para SLIDE
@@ -30,6 +31,10 @@ namespace KitLugia.GUI.Pages
         }
 
         private bool _isPageLoaded;
+        private List<SystemTweaks.GpuInfo> _vramGpus = new();
+        private double _vramTotalRamGb;
+        private int _vramRecommendedMb;
+        private bool _buildingVramSelector;
 
         // Nomeado (e nao lambda): a convencao exige poder remover o handler no Cleanup.
         private void TweaksPage_Loaded(object sender, RoutedEventArgs e)
@@ -41,14 +46,9 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
-            this.Loaded -= TweaksPage_Loaded;
-            this.Unloaded -= TweaksPage_Unloaded;
-
-
+            // A página pode ser reutilizada pelo Frame ao navegar e voltar.
+            // Manter os handlers permite uma nova leitura dos estados no Loaded.
             this.DataContext = null;
-
-
-
         }
 
         private void TweaksPage_Unloaded(object sender, RoutedEventArgs e)
@@ -59,6 +59,9 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadCurrentStatus()
         {
+            _loadCompleted = false;
+            try
+            {
             await Task.Run(() =>
             {
                 // ========== LER TODOS OS REGISTROS NA THREAD DE BACKGROUND ==========
@@ -76,6 +79,11 @@ namespace KitLugia.GUI.Pages
 
                 bool smartScreenSystemDisabled = IsSmartScreenSystemDisabled();
                 bool smartScreenExplorerDisabled = IsSmartScreenExplorerDisabled();
+                bool diagTrackOff = SystemTweaks.IsServiceDisabled("DiagTrack");
+                bool wapPushOff = SystemTweaks.IsServiceDisabled("dmwappushservice");
+                bool werOff = SystemTweaks.IsServiceDisabled("WerSvc");
+                bool pcaOffService = SystemTweaks.IsServiceDisabled("PcaSvc");
+                bool telTasksOff = SystemTweaks.AreTelemetryTasksDisabled();
 
                 bool backgroundApps = SystemTweaks.IsBackgroundAppsDisabled();
                 bool ndu = SystemTweaks.IsNDUDisabled();
@@ -92,9 +100,11 @@ namespace KitLugia.GUI.Pages
                 var cpuInfo = SystemTweaks.GetCpuInfo();
                 var cacheVal = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache", 0);
                 int cacheKb = cacheVal != null ? Convert.ToInt32(cacheVal) : 0;
-
                 var gpuNames = SystemTweaks.GetAllGpuNames();
-                string? firstGpuRegPath = gpuNames.Count > 0 ? SystemTweaks.FindGpuRegistryPathByDescription(gpuNames[0]) : null;
+                var gpuInfos = SystemTweaks.GetAllGpuInfo();
+                double totalRamGb = SystemUtils.GetTotalSystemRamGB();
+                int recommendedVramMb = SystemTweaks.GetRecommendedVramMb(totalRamGb);
+                var nvmeDrives = SystemTweaks.DetectNvMeDrives();
 
                 bool frameQueue = SystemTweaks.IsFrameQueueModeSet();
                 bool preemption = SystemTweaks.IsPreemptionEnabled();
@@ -105,6 +115,10 @@ namespace KitLugia.GUI.Pages
                 bool tdr = SystemTweaks.IsTdrDelayIncreased();
                 bool ioLock = SystemTweaks.IsIoPageLockLimitSet();
                 bool inputQueue = SystemTweaks.IsInputQueueSizeIncreased();
+                bool powerMizer = SystemTweaks.IsNvidiaPowerMizerMaxPerformance();
+                bool nvmeLatency = SystemTweaks.IsNvMeLatencyOptimized();
+                bool dpcLatency = SystemTweaks.IsGpuDpcLatencyLow();
+                bool memPriority = SystemTweaks.IsMemoryPrioritizationDse();
 
                 bool startupDelay = SystemTweaks.IsStartupDelayOptimized();
                 bool fastStartup = SystemTweaks.IsFastStartupDisabled();
@@ -121,6 +135,16 @@ namespace KitLugia.GUI.Pages
                 int explorerLaunchTo = SystemTweaks.GetExplorerLaunchToIndex();
                 bool iconCache = SystemTweaks.IsIconCacheIncreased();
                 bool pca = SystemTweaks.IsPCADisabled();
+                bool explorerThumbnailsDisabled = SystemTweaks.IsExplorerThumbnailsDisabled();
+                bool thumbnailCacheDisabled = SystemTweaks.IsThumbnailCacheDisabled();
+                bool explorerFolderDiscoveryDisabled = SystemTweaks.IsExplorerFolderDiscoveryDisabled();
+                bool explorerHealthDirty = explorerThumbnailsDisabled || thumbnailCacheDisabled || explorerFolderDiscoveryDisabled;
+                string explorerHealthCauses = string.Join("; ", new[]
+                {
+                    explorerThumbnailsDisabled ? "miniaturas desligadas" : null,
+                    thumbnailCacheDisabled ? "cache de miniaturas desligado" : null,
+                    explorerFolderDiscoveryDisabled ? "agrupamento por data desligado" : null
+                }.Where(value => value != null));
 
                 // Top Achados 2025
                 bool sleepStudy = SystemTweaks.IsSleepStudyDisabled();
@@ -144,12 +168,11 @@ namespace KitLugia.GUI.Pages
                 Dispatcher.Invoke(() =>
                 {
                     if (!_isPageLoaded) return;
-                    _isLoading = true;
 
                     ChkMaintainTweaks.IsChecked = TweakRegistry.IsMaintained();
 
                     ChkGameMode.IsChecked = gamesOptimized;
-                    UpdateLabel(StatusGame, gamesOptimized, "Prioridade Alta", "Padrão");
+                    UpdateLabel(StatusGame, gamesOptimized, "Game Mode ON", "Padrão");
 
                     ChkMPO.IsChecked = mpoDisabled;
                     UpdateLabel(StatusMPO, mpoDisabled, "Corrigido (OFF)", "Padrão (ON)");
@@ -165,7 +188,7 @@ namespace KitLugia.GUI.Pages
                     UpdateLabel(StatusMemoryUsage, memoryUsageEnabled, "Otimizado", "Padrão");
 
                     ChkTimer.IsChecked = timerOptimized;
-                    UpdateLabel(StatusTimer, timerOptimized, "Latência Mínima", "Padrão");
+                UpdateLabel(StatusTimer, timerOptimized, "Solicitado (1 ms)", "Padrão");
 
                     // SmartScreen
                     UpdateLabel(StatusSmartScreenSystem, smartScreenSystemDisabled, "Desativado", "Ativo");
@@ -175,23 +198,18 @@ namespace KitLugia.GUI.Pages
                     ChkSmartScreenExplorer.IsChecked = smartScreenExplorerDisabled;
 
                     // Telemetria e relatórios
-                    bool diagTrackOff = SystemTweaks.IsServiceDisabled("DiagTrack");
                     UpdateLabel(StatusDiagTrackSvc, diagTrackOff, "Desativado", "Ativo");
                     ChkDiagTrackSvc.IsChecked = diagTrackOff;
 
-                    bool wapPushOff = SystemTweaks.IsServiceDisabled("dmwappushservice");
                     UpdateLabel(StatusDmwappushSvc, wapPushOff, "Desativado", "Ativo");
                     ChkDmwappushSvc.IsChecked = wapPushOff;
 
-                    bool werOff = SystemTweaks.IsServiceDisabled("WerSvc");
                     UpdateLabel(StatusWerSvc, werOff, "Desativado", "Ativo");
                     ChkWerSvc.IsChecked = werOff;
 
-                    bool pcaOff = SystemTweaks.IsServiceDisabled("PcaSvc");
-                    UpdateLabel(StatusPcaSvc, pcaOff, "Desativado", "Ativo");
-                    ChkPcaSvc.IsChecked = pcaOff;
+                    UpdateLabel(StatusPcaSvc, pcaOffService, "Desativado", "Ativo");
+                    ChkPcaSvc.IsChecked = pcaOffService;
 
-                    bool telTasksOff = SystemTweaks.AreTelemetryTasksDisabled();
                     UpdateLabel(StatusTelemetryTasks, telTasksOff, "Desativadas", "Ativas");
                     ChkTelemetryTasks.IsChecked = telTasksOff;
 
@@ -251,17 +269,7 @@ namespace KitLugia.GUI.Pages
                     UpdateLabel(StatusCoreParking, coreParkingDisabled, "Aplicado", "Padrão");
 
                     // GPU & Scheduling
-                    ChkGpuSelector.Items.Clear();
-                    foreach (var gn in gpuNames)
-                        ChkGpuSelector.Items.Add(gn);
-                    if (ChkGpuSelector.Items.Count > 0)
-                    {
-                        ChkGpuSelector.SelectedIndex = 0;
-                        _selectedGpuIndex = 0;
-                        _selectedGpuRegPath = firstGpuRegPath;
-                    }
-
-                    BuildVramRows();
+                    BuildVramRowsFromData(gpuInfos, totalRamGb, recommendedVramMb);
 
                     ChkFrameQueue.IsChecked = frameQueue;
                     UpdateLabel(StatusFrameQueue, frameQueue, "Low Latency (0)", "Padrão (1)");
@@ -281,7 +289,7 @@ namespace KitLugia.GUI.Pages
                     UpdateLabel(StatusHags, hags, "Ativado (2)", "Padrão");
 
                     ChkTdr.IsChecked = tdr;
-                    UpdateLabel(StatusTdr, tdr, "10s", "Padrão (2s)");
+                    UpdateLabel(StatusTdr, tdr, "10s (diagnóstico)", "Padrão (2s)");
 
                     ChkIoLock.IsChecked = ioLock;
                     UpdateLabel(StatusIoLock, ioLock, "8192 KB", "Padrão");
@@ -290,25 +298,20 @@ namespace KitLugia.GUI.Pages
                     UpdateLabel(StatusInputQueue, inputQueue, "200", "Padrão (100)");
 
                     // Novos hardware-aware tweaks
-                    bool powerMizer = SystemTweaks.IsNvidiaPowerMizerMaxPerformance();
                     ChkPowerMizer.IsChecked = powerMizer;
                     UpdateLabel(StatusPowerMizer, powerMizer, "Max Perf", "Padrão");
 
-                    bool nvmeLatency = SystemTweaks.IsNvMeLatencyOptimized();
                     ChkNvMe.IsChecked = nvmeLatency;
                     UpdateLabel(StatusNvMe, nvmeLatency, "Otimizado", "Padrão");
-                    var nvmeDrives = SystemTweaks.DetectNvMeDrives();
                     InfoNvMe.Text = nvmeDrives.Count > 0
                         ? $"NVMe: {string.Join(", ", nvmeDrives.Take(2))} ({nvmeDrives.Count} detectado(s))"
                         : "Nenhum drive NVMe detectado";
                     ChkNvMe.IsEnabled = nvmeDrives.Count > 0;
                     StatusNvMe.Text = nvmeDrives.Count > 0 ? (nvmeLatency ? "Otimizado" : "Padrão") : "Sem NVMe";
 
-                    bool dpcLatency = SystemTweaks.IsGpuDpcLatencyLow();
                     ChkDpcLatency.IsChecked = dpcLatency;
                     UpdateLabel(StatusDpcLatency, dpcLatency, "IRQ8=1", "Padrão");
 
-                    bool memPriority = SystemTweaks.IsMemoryPrioritizationDse();
                     ChkMemPriority.IsChecked = memPriority;
                     UpdateLabel(StatusMemPriority, memPriority, "Em RAM", "Padrão");
 
@@ -338,15 +341,7 @@ namespace KitLugia.GUI.Pages
                     ChkVerboseStatus.IsChecked = verboseStatus;
                     UpdateLabel(StatusVerboseStatus, verboseStatus, "Detalhado", "Oculto");
 
-                    // Interface & Explorer
-                    bool menuDelay = SystemTweaks.IsMenuShowDelayOptimized();
-                    bool visualFX = SystemTweaks.IsVisualFXOptimized();
-                    int explorerLaunchTo = SystemTweaks.GetExplorerLaunchToIndex();
-                    bool iconCache = SystemTweaks.IsIconCacheIncreased();
-                    bool pca = SystemTweaks.IsPCADisabled();
-                    bool explorerVisualDirty = SystemTweaks.IsExplorerFolderDiscoveryDisabled() || SystemTweaks.IsExplorerThumbnailsDisabled() || SystemTweaks.IsThumbnailCacheDisabled();
-                    bool explorerHealthDirty = explorerVisualDirty; // capturado na thread bg, aplicado na UI abaixo
-
+                    // Interface & Explorer (valores ja lidos no worker; nao reler no UI thread)
                     ChkMenuDelay.IsChecked = menuDelay;
                     UpdateLabel(StatusMenuDelay, menuDelay, "0ms", "Padrão (400ms)");
 
@@ -405,493 +400,461 @@ namespace KitLugia.GUI.Pages
                     ChkReserveStorage.IsChecked = reservedStorage;
                     UpdateLabel(StatusReserveStorage, reservedStorage, "Liberado", "Reservado");
 
-                    UpdateExplorerHealth(explorerHealthDirty);
-
-                    _isLoading = false;
+                    UpdateExplorerHealth(explorerHealthDirty, explorerHealthCauses);
                 });
             });
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError("TweaksPage.LoadCurrentStatus", $"Falha ao carregar os estados dos tweaks: {ex}");
+            if (_isPageLoaded && Application.Current.MainWindow is MainWindow mw)
+                mw.ShowInfo("TWEAKS", "Não foi possível consultar todos os estados. Nenhum ajuste foi alterado; volte à página para tentar outra leitura.");
+        }
+        finally
+        {
+            // Sempre libera os toggles: sem o finally, uma excecao ou um retorno antecipado
+            // deixaria os switches mortos para sempre.
+            _loadCompleted = true;
+        }
         }
 
         private void UpdateLabel(TextBlock label, bool isActive, string textActive, string textInactive)
         {
             label.Text = isActive ? textActive : textInactive;
-            label.Foreground = isActive ? _colorActive : _colorDefault;
+            label.SetResourceReference(TextBlock.ForegroundProperty, isActive ? "SuccessBrush" : "TextMuted");
         }
 
         private void UpdateSlideLabel(TextBlock label, bool isActive, string textActive, string textInactive)
         {
             label.Text = isActive ? textActive : textInactive;
-            label.Foreground = isActive ? _colorSlideActive : _colorDefault;
+            label.SetResourceReference(TextBlock.ForegroundProperty, isActive ? "WarningBrush" : "TextMuted");
         }
+
+        private async Task ApplyVerifiedSlideAsync(
+            string name,
+            System.Windows.Controls.CheckBox checkBox,
+            TextBlock status,
+            Func<(bool Success, string Message)> apply,
+            Func<(bool Success, string Message)> revert,
+            Func<bool> verify,
+            string activeText,
+            string inactiveText,
+            string successMessage)
+        {
+            if (!_loadCompleted)
+            {
+                checkBox.IsChecked = !(checkBox.IsChecked == true);
+                return;
+            }
+            bool requested = checkBox.IsChecked == true;
+            UpdateSlideLabel(status, requested, "Aplicando...", "Revertendo...");
+            try
+            {
+                var result = await Task.Run(() => requested ? apply() : revert());
+                bool actual = await Task.Run(verify);
+                checkBox.IsChecked = actual;
+                UpdateSlideLabel(status, actual, activeText, inactiveText);
+                if (!result.Success || actual != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(name, string.IsNullOrWhiteSpace(result.Message)
+                            ? "O Windows não confirmou o estado solicitado. O controle foi sincronizado com o estado real."
+                            : result.Message);
+                    return;
+                }
+
+                RecordTweak(name, actual);
+                if (Application.Current.MainWindow is MainWindow mw)
+                    mw.ShowInfo(name, successMessage);
+            }
+            catch (Exception ex)
+            {
+                bool actual = !requested;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx)
+                {
+                    Logger.LogWarning(name, $"Falha ao reler estado após erro: {verifyEx.Message}");
+                }
+                checkBox.IsChecked = actual;
+                UpdateSlideLabel(status, actual, activeText, inactiveText);
+                Logger.LogError(name, ex.Message);
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError(name, ex.Message);
+            }
+        }
+
+        // Executa a escrita fora da thread de UI, rele o estado real do Registro e so
+        // persiste/anuncia sucesso quando o Windows confirma. Sem isto a pagina congelava
+        // durante gravacoes lentas (sc.exe/bcdedit/fsutil) e o toggle ficava mudo ou mentia.
+        private async Task ToggleVerifiedAsync(
+            string tweakName,
+            System.Windows.Controls.CheckBox checkBox,
+            TextBlock status,
+            Action<bool> applyOrRevert,
+            Func<bool> verify,
+            string activeText,
+            string inactiveText,
+            string messageActive,
+            string messageInactive)
+        {
+            bool requested = checkBox.IsChecked == true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento (ou carga inicial): nao deixa o switch mentir.
+                checkBox.IsChecked = !requested;
+                return;
+            }
+            checkBox.IsEnabled = false;
+            UpdateLabel(status, requested, "Aplicando...", "Revertendo...");
+            try
+            {
+                await Task.Run(() => applyOrRevert(requested));
+                bool actual = await Task.Run(verify);
+                checkBox.IsChecked = actual;
+                UpdateLabel(status, actual, activeText, inactiveText);
+                if (actual != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(tweakName, "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+                RecordTweak(tweakName, actual);
+                if (Application.Current.MainWindow is MainWindow mw)
+                    mw.ShowInfo(tweakName, actual ? messageActive : messageInactive);
+            }
+            catch (Exception ex)
+            {
+                bool actual = !requested;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx) { Logger.LogWarning(tweakName, $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                checkBox.IsChecked = actual;
+                UpdateLabel(status, actual, activeText, inactiveText);
+                Logger.LogError(tweakName, ex.Message);
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError(tweakName, ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
+            }
+        }
+
+
 
         // --- CLIQUES ---
 
         private async void ChkSlideInput_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkSlideInput.IsChecked == true;
-                UpdateSlideLabel(StatusSlideInput, targetActive, "Aplicando...", "Revertendo...");
-
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.OptimizeInputLatency();
-                    else SystemTweaks.RevertInputLatency();
-                });
-
-                UpdateSlideLabel(StatusSlideInput, targetActive, "Nível Máximo", "Padrão");
-
-                RecordTweak("SlideInput", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("REINÍCIO NECESSÁRIO", "As mudanças na latência de input exigem reiniciar o computador.");
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"ChkSlideInput_Click: {ex.Message}");
-            }
-            finally
-            {
-                _isLoading = false;
-            }
+            await ApplyVerifiedSlideAsync("INPUT LATENCY", ChkSlideInput, StatusSlideInput,
+                SystemTweaks.OptimizeInputLatency, SystemTweaks.RevertInputLatency,
+                SystemTweaks.IsInputLatencyOptimized, "Nível Máximo", "Padrão",
+                "Latência de entrada aplicada/revertida e confirmada. Reinicie o computador para concluir a aplicação.");
         }
 
         private async void ChkSlideUsb_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkSlideUsb.IsChecked == true;
-                UpdateSlideLabel(StatusSlideUsb, targetActive, "Aplicando...", "Revertendo...");
-
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.DisableUsbPowerSaving();
-                    else SystemTweaks.RevertUsbPowerSaving();
-                });
-
-                UpdateSlideLabel(StatusSlideUsb, targetActive, "Desativado", "Padrão");
-
-                RecordTweak("SlideUsb", targetActive);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"ChkSlideUsb_Click: {ex.Message}");
-            }
-            finally
-            {
-                _isLoading = false;
-            }
+            await ApplyVerifiedSlideAsync("USB POWER SAVING", ChkSlideUsb, StatusSlideUsb,
+                SystemTweaks.DisableUsbPowerSaving, SystemTweaks.RevertUsbPowerSaving,
+                SystemTweaks.IsUsbPowerSavingDisabled, "Desativado", "Padrão",
+                "O estado de economia de energia USB foi verificado nos dispositivos enumerados.");
         }
 
         private async void ChkSlideGaming_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkSlideGaming.IsChecked == true;
-                UpdateSlideLabel(StatusSlideGaming, targetActive, "Aplicando...", "Revertendo...");
-
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.OptimizeGamingLatency();
-                    else SystemTweaks.RevertGamingLatency();
-                });
-
-                UpdateSlideLabel(StatusSlideGaming, targetActive, "Extremo (DWM/GameDVR OFF)", "Padrão");
-
-                RecordTweak("SlideGaming", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("REINÍCIO NECESSÁRIO", "As alterações estruturais do Thread e GameDVR exigem reiniciar o computador.");
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"ChkSlideGaming_Click: {ex.Message}");
-            }
-            finally
-            {
-                _isLoading = false;
-            }
+            bool requested = ChkSlideGaming.IsChecked == true;
+            await ApplyVerifiedSlideAsync("GAMING LATENCY", ChkSlideGaming, StatusSlideGaming,
+                SystemTweaks.OptimizeGamingLatency, SystemTweaks.RevertGamingLatency,
+                SystemTweaks.IsGamingLatencyOptimized, "Extremo (DWM/GameDVR OFF)", "Padrão",
+                requested
+                    ? "Gaming Latency foi aplicado e confirmado. As alterações estruturais de Thread e GameDVR exigem reinicialização."
+                    : "Gaming Latency foi revertido e os valores foram confirmados.");
         }
 
         private async void ChkPciePower_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkPciePower.IsChecked == true;
-                UpdateSlideLabel(StatusPciePower, targetActive, "Aplicando...", "Revertendo...");
-
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.DisablePcieLinkStatePowerManagement();
-                    else SystemTweaks.EnablePcieLinkStatePowerManagement();
-                });
-
-                UpdateSlideLabel(StatusPciePower, targetActive, "Desativado (Off)", "Padrão");
-
-                RecordTweak("PciePower", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("PCIe POWER", "Link State Power Management alterado. Ganho de FPS varia entre sistemas.");
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"ChkPciePower_Click: {ex.Message}");
-            }
-            finally
-            {
-                _isLoading = false;
-            }
+            await ApplyVerifiedSlideAsync("PCIe POWER", ChkPciePower, StatusPciePower,
+                SystemTweaks.DisablePcieLinkStatePowerManagement, SystemTweaks.EnablePcieLinkStatePowerManagement,
+                SystemTweaks.IsPcieLinkStatePowerManagementDisabled, "Desativado (Off)", "Padrão",
+                "Link State Power Management foi alterado e confirmado. O ganho de FPS varia entre sistemas.");
         }
 
         private async void ChkTimeout_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            await ApplyVerifiedSlideAsync("TIMEOUT", ChkTimeout, StatusTimeout,
+                SystemTweaks.DisableHardDiskDisplayTimeout, SystemTweaks.EnableHardDiskDisplayTimeout,
+                SystemTweaks.IsHardDiskDisplayTimeoutDisabled, "Desativado (0)", "Padrão",
+                "Os timeouts de disco e tela foram alterados e confirmados.");
+        }
+
+        private async void ChkGameMode_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
+            bool targetActive = ChkGameMode.IsChecked == true;
+            StatusGame.Text = "Aplicando...";
             try
             {
-                bool targetActive = ChkTimeout.IsChecked == true;
-                UpdateSlideLabel(StatusTimeout, targetActive, "Aplicando...", "Revertendo...");
-
                 await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.DisableHardDiskDisplayTimeout();
-                    else SystemTweaks.EnableHardDiskDisplayTimeout();
+                    if (targetActive) SystemTweaks.ApplyGamingOptimizations();
+                    else SystemTweaks.RevertGamingOptimizations();
                 });
-
-                UpdateSlideLabel(StatusTimeout, targetActive, "Desativado (0)", "Padrão");
-
-                RecordTweak("Timeout", targetActive);
+                bool isActive = await Task.Run(SystemTweaks.IsGamingOptimized);
+                ChkGameMode.IsChecked = isActive;
+                UpdateLabel(StatusGame, isActive, "Game Mode ON", "Padrão");
+                RecordTweak("GameMode", isActive);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("TIMEOUT", "Timeout de disco e tela alterado. Não desligarão durante uso.");
+                {
+                    if (isActive)
+                        mw.ShowSuccess("MODO JOGO", "Game Mode automático do Windows ativado para o usuário atual. Reinicie o jogo para confirmar.");
+                    else
+                        mw.ShowInfo("MODO JOGO", "Game Mode automático do Windows desativado para o usuário atual.");
+                }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"ChkTimeout_Click: {ex.Message}");
-            }
-            finally
-            {
-                _isLoading = false;
+                Logger.Log($"[TWEAK] Erro em ChkGameMode_Click: {ex.Message}");
+                ChkGameMode.IsChecked = !targetActive;
+                UpdateLabel(StatusGame, !targetActive, "Game Mode ON", "Padrão");
             }
         }
 
-        private void ChkGameMode_Click(object sender, RoutedEventArgs e)
+        private async void ChkMPO_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-
-            if (ChkGameMode.IsChecked == true)
+            if (!_loadCompleted)
             {
-                SystemTweaks.ApplyGamingOptimizations();
-                UpdateLabel(StatusGame, true, "Prioridade Alta", "Padrão");
-
-                RecordTweak("GameMode", true);
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
+            bool targetActive = ChkMPO.IsChecked == true;
+            StatusMPO.Text = "Aplicando...";
+            try
+            {
+                var state = await Task.Run(() =>
+                {
+                    var result = SystemTweaks.ToggleMpo();
+                    return (Result: result, IsDisabled: SystemTweaks.IsMpoDisabled());
+                });
+                ChkMPO.IsChecked = state.IsDisabled;
+                UpdateLabel(StatusMPO, state.IsDisabled, "Corrigido (OFF)", "Padrão (ON)");
+                RecordTweak("MPO", state.IsDisabled);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowSuccess("MODO JOGO", "Prioridade de jogo definida para Alta.");
+                    mw.ShowInfo("REINÍCIO NECESSÁRIO", $"{state.Result.Message}\nO Windows precisa ser reiniciado para aplicar.");
             }
-            else
+            catch (Exception ex)
             {
-                SystemTweaks.RevertGamingOptimizations();
-                UpdateLabel(StatusGame, false, "Prioridade Alta", "Padrão");
+                Logger.Log($"[TWEAK] Erro em ChkMPO_Click: {ex.Message}");
+                ChkMPO.IsChecked = !targetActive;
+                UpdateLabel(StatusMPO, !targetActive, "Corrigido (OFF)", "Padrão (ON)");
+            }
+        }
 
-                RecordTweak("GameMode", false);
+        private async void ChkVBS_Click(object sender, RoutedEventArgs e)
+        {
+            bool requestedOptimization = ChkVBS.IsChecked == true;
+            if (!_loadCompleted)
+            {
+                ChkVBS.IsChecked = !requestedOptimization;
+                return;
+            }
+            ChkVBS.IsEnabled = false;
+            StatusVBS.Text = "Aplicando...";
+            try
+            {
+                var result = await Task.Run(() => SystemTweaks.ToggleVbs());
+                bool isOptimizationActive = !(await Task.Run(SystemTweaks.IsVbsEnabled));
+                ChkVBS.IsChecked = isOptimizationActive;
+                StatusVBS.Text = isOptimizationActive ? "⚡ Max FPS" : "Padrão (Seguro)";
+                StatusVBS.Foreground = isOptimizationActive ? _colorActive : _colorDefault;
+                if (!result.Success || isOptimizationActive != requestedOptimization)
+                {
+                    if (Application.Current.MainWindow is MainWindow failed)
+                        failed.ShowError("VBS", result.Message + " O estado real foi relido do Registro e o controle foi sincronizado.");
+                    return;
+                }
+                if (isOptimizationActive) StatusVBS.Text = "⚡ Max FPS (Ao Reiniciar)";
+                RecordTweak("VBS", isOptimizationActive);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("MODO JOGO", "Prioridade de jogo restaurada para padrão.");
+                    mw.ShowInfo("REINÍCIO NECESSÁRIO", result.Message + "\nO Windows requer REINICIALIZAÇÃO para mudar este recurso de segurança.");
             }
+            catch (Exception ex)
+            {
+                Logger.LogError("VBS", ex.Message);
+                bool current = !requestedOptimization;
+                try { current = !(await Task.Run(SystemTweaks.IsVbsEnabled)); } catch { }
+                ChkVBS.IsChecked = current;
+                StatusVBS.Text = current ? "⚡ Max FPS" : "Padrão (Seguro)";
+                StatusVBS.Foreground = current ? _colorActive : _colorDefault;
+                if (Application.Current.MainWindow is MainWindow failed) failed.ShowError("VBS", ex.Message);
+            }
+            finally { ChkVBS.IsEnabled = true; }
         }
 
-        private void ChkMPO_Click(object sender, RoutedEventArgs e)
+        private async void ChkBing_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            var result = SystemTweaks.ToggleMpo();
-
-            bool nowActive = ChkMPO.IsChecked == true;
-            UpdateLabel(StatusMPO, nowActive, "Corrigido (OFF)", "Padrão (ON)");
-
-                RecordTweak("MPO", nowActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowInfo("REINÍCIO NECESSÁRIO", $"{result.Message}\nO Windows precisa ser reiniciado para aplicar.");
+            await ToggleVerifiedAsync("Bing", ChkBing, StatusBing,
+                target => { if (target) SystemTweaks.ApplyBingTweak(); else SystemTweaks.EnableWebSearch(); },
+                SystemTweaks.IsBingDisabled,
+                "Limpo", "Padrão",
+                "Sugestões do Bing na busca foram desativadas.",
+                "Sugestões do Bing na busca foram reativadas.");
         }
 
-        private void ChkVBS_Click(object sender, RoutedEventArgs e)
+        private async void ChkMemoryUsage_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            var result = SystemTweaks.ToggleVbs();
-
-            bool isOptimizationActive = ChkVBS.IsChecked == true;
-            if (isOptimizationActive)
+            bool requested = ChkMemoryUsage.IsChecked == true;
+            if (!_loadCompleted)
             {
-                StatusVBS.Text = "⚡ Max FPS (Ao Reiniciar)";
-                StatusVBS.Foreground = _colorActive;
+                ChkMemoryUsage.IsChecked = !requested;
+                return;
             }
-            else
+            ChkMemoryUsage.IsEnabled = false;
+            UpdateLabel(StatusMemoryUsage, requested, "Aplicando...", "Revertendo...");
+            try
             {
-                StatusVBS.Text = "Padrão (Seguro)";
-                StatusVBS.Foreground = _colorDefault;
-
-
-            RecordTweak("VBS", isOptimizationActive);
-            }
-
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowInfo("REINÍCIO NECESSÁRIO", result.Message + "\nO Windows requer REINICIALIZAÇÃO para mudar este recurso de segurança.");
-        }
-
-        private void ChkBing_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-            if (ChkBing.IsChecked == true)
-            {
-                SystemTweaks.ApplyBingTweak();
-                UpdateLabel(StatusBing, true, "Limpo", "Padrão");
-                RecordTweak("Bing", true);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowSuccess("PESQUISA OTIMIZADA", "Sugestões do Bing na busca foram desativadas.");
-            }
-            else
-            {
-                SystemTweaks.RevertRegistryValue(@"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions");
-                UpdateLabel(StatusBing, false, "Padrão", "Limpo");
-                RecordTweak("Bing", false);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("PESQUISA RESTAURADA", "Sugestões do Bing na busca foram reativadas.");
-            }
-        }
-
-        private void ChkMemoryUsage_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-            var result = SystemTweaks.ToggleMemoryUsage();
-
-            bool nowActive = ChkMemoryUsage.IsChecked == true;
-            UpdateLabel(StatusMemoryUsage, nowActive, "Otimizado", "Padrão");
-
+                var result = await Task.Run(() => SystemTweaks.ToggleMemoryUsage());
+                bool nowActive = await Task.Run(SystemTweaks.IsMemoryUsageEnabled);
+                ChkMemoryUsage.IsChecked = nowActive;
+                UpdateLabel(StatusMemoryUsage, nowActive, "Otimizado", "Padrão");
+                if (!result.Success || nowActive != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow failed)
+                        failed.ShowError("Memory Usage", result.Message + " O estado real foi restaurado no controle.");
+                    return;
+                }
                 RecordTweak("MemoryUsage", nowActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowInfo("REINÍCIO NECESSÁRIO", $"{result.Message}\nO Windows precisa ser reiniciado para aplicar.");
-        }
-
-        private void ChkTimer_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-            var result = SystemTweaks.ToggleTimerResolution();
-
-            bool nowActive = ChkTimer.IsChecked == true;
-            UpdateLabel(StatusTimer, nowActive, "Latência Mínima", "Padrão");
-
-                RecordTweak("TimerResolution", nowActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowInfo("REINÍCIO NECESSÁRIO", $"{result.Message}\nO Windows precisa ser reiniciado para aplicar as mudanças de Timer.");
-        }
-
-
-        private void ChkBackgroundApps_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-
-            bool targetActive = ChkBackgroundApps.IsChecked == true;
-            if (targetActive)
-            {
-                SystemTweaks.DisableBackgroundApps();
-            }
-            else
-            {
-                SystemTweaks.EnableBackgroundApps();
-            }
-
-            UpdateLabel(StatusBackgroundApps, targetActive, "Desativado", "Padrão");
-
-            RecordTweak("BackgroundApps", targetActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowSuccess("APPS EM SEGUNDO PLANO", targetActive ? "Apps em segundo plano desabilitados via GPEDIT." : "Apps em segundo plano habilitados.");
-        }
-
-        private void ChkNDU_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-
-            bool targetActive = ChkNDU.IsChecked == true;
-            if (targetActive)
-            {
-                SystemTweaks.DisableNDU();
-            }
-            else
-            {
-                SystemTweaks.EnableNDU();
-            }
-
-            UpdateLabel(StatusNDU, targetActive, "Desativado", "Padrão");
-
-            RecordTweak("NDU", targetActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowSuccess("SERVIÇO NDU", targetActive ? "Serviço NDU desabilitado (fix memory leak)." : "Serviço NDU habilitado.");
-        }
-
-        private void ChkServiceStartup_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-
-            bool targetActive = ChkServiceStartup.IsChecked == true;
-            if (targetActive)
-            {
-                SystemTweaks.OptimizeServiceStartup();
-            }
-            else
-            {
-                SystemTweaks.RevertServiceStartup();
-            }
-
-            UpdateLabel(StatusServiceStartup, targetActive, "Otimizado", "Padrão");
-
-            RecordTweak("ServiceStartup", targetActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowSuccess("STARTUP DE SERVIÇOS", targetActive ? "Serviços não essenciais definidos para Manual (reduz processos de inicialização)." : "Serviços revertidos para Automatic.");
-        }
-
-        private void ChkNoAutoReboot_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-
-            bool targetActive = ChkNoAutoReboot.IsChecked == true;
-            if (targetActive)
-            {
-                SystemTweaks.EnableNoAutoReboot();
-            }
-            else
-            {
-                SystemTweaks.DisableNoAutoReboot();
-            }
-
-            UpdateLabel(StatusNoAutoReboot, targetActive, "Ativado", "Padrão");
-
-            RecordTweak("NoAutoReboot", targetActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowSuccess("REINÍCIO AUTOMÁTICO", targetActive ? "Reinício automático impedido quando usuário está logado." : "Reinício automático habilitado.");
-        }
-
-        private void ChkDiagnosticServices_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isLoading) return;
-
-            bool targetActive = ChkDiagnosticServices.IsChecked == true;
-            bool success;
-            if (targetActive)
-            {
-                success = SystemTweaks.DisableDiagnosticServices();
-            }
-            else
-            {
-                success = SystemTweaks.EnableDiagnosticServices();
-            }
-
-            if (success)
-            {
-                UpdateLabel(StatusDiagnosticServices, targetActive, "Desativado", "Padrão");
-
-                RecordTweak("DiagnosticServices", targetActive);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowSuccess("SERVIÇOS DE DIAGNÓSTICO", targetActive
-                        ? "Diagnósticos desabilitados (DPS, WdiServiceHost, WdiSystemHost)."
-                        : "Diagnósticos habilitados (DPS=Auto, WdiHost=Demand, WdiSysHost=Demand).");
+                    mw.ShowInfo("REINÍCIO NECESSÁRIO", $"{result.Message}\nO Windows precisa ser reiniciado para aplicar.");
             }
-            else
+            catch (Exception ex)
             {
-                ChkDiagnosticServices.IsChecked = !targetActive;
+                Logger.LogError("MemoryUsage", ex.Message);
+                bool actual = !requested;
+                try { actual = await Task.Run(SystemTweaks.IsMemoryUsageEnabled); } catch { }
+                ChkMemoryUsage.IsChecked = actual;
+                UpdateLabel(StatusMemoryUsage, actual, "Otimizado", "Padrão");
+                if (Application.Current.MainWindow is MainWindow failed) failed.ShowError("Memory Usage", ex.Message);
+            }
+            finally { ChkMemoryUsage.IsEnabled = true; }
+        }
+
+        private async void ChkTimer_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
+            bool targetActive = ChkTimer.IsChecked == true;
+            StatusTimer.Text = "Aplicando...";
+            try
+            {
+                var state = await Task.Run(() =>
+                {
+                    var result = SystemTweaks.ToggleTimerResolution();
+                    return (Result: result, IsActive: SystemTweaks.IsTimerResolutionOptimized());
+                });
+                ChkTimer.IsChecked = state.IsActive;
+                UpdateLabel(StatusTimer, state.IsActive, "Solicitado (1 ms)", "Padrão");
+                if (!state.Result.Success)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("TIMER", state.Result.Message);
+                    return;
+                }
+                if (!TweakRegistry.SaveTweakState("TimerResolution", state.IsActive) && TweakRegistry.IsMaintained())
+                {
+                    if (Application.Current.MainWindow is MainWindow saveError)
+                        saveError.ShowError("TIMER", "O timer foi alterado nesta sessão, mas não foi possível persistir a preferência para a próxima inicialização.");
+                    return;
+                }
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowError("SERVIÇOS DE DIAGNÓSTICO",
-                        "Falha ao alterar serviços de diagnóstico. Execute como administrador.");
+                    mw.ShowInfo("TIMER", state.Result.Message);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[TWEAK] Erro em ChkTimer_Click: {ex.Message}");
+                bool current = await Task.Run(SystemTweaks.IsTimerResolutionOptimized);
+                ChkTimer.IsChecked = current;
+                UpdateLabel(StatusTimer, current, "Solicitado (1 ms)", "Padrão");
             }
         }
 
-        private void ChkPowerThrottling_Click(object sender, RoutedEventArgs e)
+
+        private async void ChkBackgroundApps_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-
-            bool targetActive = ChkPowerThrottling.IsChecked == true;
-            SystemTweaks.DisablePowerThrottling();
-
-            if (targetActive)
-            {
-                var result = SystemTweaks.DisablePowerThrottling();
-                if (result.Success)
-                {
-                    UpdateLabel(StatusPowerThrottling, true, "Desativado", "Padrão");
-
-                    RecordTweak("PowerThrottling", true);
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowSuccess("POWER THROTTLING", "Power Throttling desativado. CPU rodará em performance máxima.");
-                }
-                else
-                {
-                    ChkPowerThrottling.IsChecked = false;
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowError("POWER THROTTLING", result.Message);
-                }
-            }
-            else
-            {
-                var result = SystemTweaks.EnablePowerThrottling();
-                if (result.Success)
-                {
-                    UpdateLabel(StatusPowerThrottling, false, "Desativado", "Padrão");
-
-                    RecordTweak("PowerThrottling", false);
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowInfo("POWER THROTTLING", "Power Throttling restaurado para padrão Windows.");
-                }
-                else
-                {
-                    ChkPowerThrottling.IsChecked = true;
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowError("POWER THROTTLING", result.Message);
-                }
-            }
+            await ToggleVerifiedAsync("BackgroundApps", ChkBackgroundApps, StatusBackgroundApps,
+                target => { if (target) SystemTweaks.DisableBackgroundApps(); else SystemTweaks.EnableBackgroundApps(); },
+                SystemTweaks.IsBackgroundAppsDisabled,
+                "Desativado", "Padrão",
+                "Apps em segundo plano desabilitados via GPEDIT.",
+                "Apps em segundo plano habilitados.");
         }
 
-        private void ChkGdiScaling_Click(object sender, RoutedEventArgs e)
+        private async void ChkNDU_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            await ToggleVerifiedAsync("NDU", ChkNDU, StatusNDU,
+                target => { if (target) SystemTweaks.DisableNDU(); else SystemTweaks.EnableNDU(); },
+                SystemTweaks.IsNDUDisabled,
+                "Desativado", "Padrão",
+                "Serviço NDU desabilitado (fix memory leak).",
+                "Serviço NDU habilitado.");
+        }
 
-            bool targetActive = ChkGdiScaling.IsChecked == true;
-            if (targetActive)
-            {
-                var result = SystemTweaks.DisableGdiScaling();
-                if (result.Success)
-                {
-                    UpdateLabel(StatusGdiScaling, true, "Desativado", "Padrão");
+        private async void ChkServiceStartup_Click(object sender, RoutedEventArgs e)
+        {
+            await ToggleVerifiedAsync("ServiceStartup", ChkServiceStartup, StatusServiceStartup,
+                target => { if (target) SystemTweaks.OptimizeServiceStartup(); else SystemTweaks.RevertServiceStartup(); },
+                SystemTweaks.IsServiceStartupOptimized,
+                "Manual (original salvo)", "Padrão",
+                "Serviços originalmente Automáticos foram alterados para Manual; o valor Start original foi salvo para restauração exata.",
+                "Os serviços com backup foram restaurados ao tipo de inicialização original. Serviços sem backup não foram forçados para Automático.");
+        }
 
-                    RecordTweak("GdiScaling", true);
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowSuccess("GDI SCALING", "GDI Scaling desativado. Aplicativos legados sem scaling automático.");
-                }
-                else
-                {
-                    ChkGdiScaling.IsChecked = false;
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowError("GDI SCALING", result.Message);
-                }
-            }
-            else
-            {
-                var result = SystemTweaks.EnableGdiScaling();
-                if (result.Success)
-                {
-                    UpdateLabel(StatusGdiScaling, false, "Desativado", "Padrão");
+        private async void ChkNoAutoReboot_Click(object sender, RoutedEventArgs e)
+        {
+            await ToggleVerifiedAsync("NoAutoReboot", ChkNoAutoReboot, StatusNoAutoReboot,
+                target => { if (target) SystemTweaks.EnableNoAutoReboot(); else SystemTweaks.DisableNoAutoReboot(); },
+                SystemTweaks.IsNoAutoRebootEnabled,
+                "Ativado", "Padrão",
+                "Reinício automático impedido quando usuário está logado.",
+                "Reinício automático habilitado.");
+        }
 
-                    RecordTweak("GdiScaling", false);
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowInfo("GDI SCALING", "GDI Scaling restaurado para o padrão Windows.");
-                }
-                else
-                {
-                    ChkGdiScaling.IsChecked = true;
-                    if (Application.Current.MainWindow is MainWindow mw)
-                        mw.ShowError("GDI SCALING", result.Message);
-                }
-            }
+        private async void ChkDiagnosticServices_Click(object sender, RoutedEventArgs e)
+        {
+            await ToggleVerifiedAsync("DiagnosticServices", ChkDiagnosticServices, StatusDiagnosticServices,
+                target => { if (target) SystemTweaks.DisableDiagnosticServices(); else SystemTweaks.EnableDiagnosticServices(); },
+                SystemTweaks.IsDiagnosticServicesDisabled,
+                "Desativado", "Padrão",
+                "Diagnósticos desabilitados (DPS, WdiServiceHost, WdiSystemHost).",
+                "Diagnósticos habilitados (DPS=Auto, WdiHost=Demand, WdiSysHost=Demand).");
+        }
+
+        private async void ChkPowerThrottling_Click(object sender, RoutedEventArgs e)
+        {
+            await ToggleVerifiedAsync("PowerThrottling", ChkPowerThrottling, StatusPowerThrottling,
+                target => { if (target) SystemTweaks.DisablePowerThrottling(); else SystemTweaks.EnablePowerThrottling(); },
+                SystemTweaks.IsPowerThrottlingDisabled,
+                "Desativado", "Padrão",
+                "Power Throttling desativado. CPU rodará em performance máxima.",
+                "Power Throttling restaurado para padrão Windows.");
+        }
+
+        private async void ChkGdiScaling_Click(object sender, RoutedEventArgs e)
+        {
+            await ToggleVerifiedAsync("GdiScaling", ChkGdiScaling, StatusGdiScaling,
+                target => { if (target) SystemTweaks.DisableGdiScaling(); else SystemTweaks.EnableGdiScaling(); },
+                SystemTweaks.IsGdiScalingDisabled,
+                "Desativado", "Padrão",
+                "GDI Scaling desativado. Aplicativos legados sem scaling automático.",
+                "GDI Scaling restaurado para o padrão Windows.");
         }
 
         // --- SMARTCREEN — SCANNING MULTI-SOURCE ---
@@ -955,90 +918,57 @@ namespace KitLugia.GUI.Pages
             if (ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", 1) == 0)
                 votes++;
 
-            // 2. HKLM Explorer SmartScreenEnabled (String) — Win11 + Explorer
-            total++;
-            if (ReadRegString(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "SmartScreenEnabled") == "Off")
-                votes++;
-
-            // 3. HKCU AppHost EnableWebContentEvaluation (DWORD) — Store Apps
+            // 2. HKCU AppHost EnableWebContentEvaluation (DWORD) — Store Apps
             total++;
             if (ReadRegDwordHive(RegistryHive.CurrentUser,
                     @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost",
                     "EnableWebContentEvaluation", 1) == 0)
                 votes++;
 
-            // 4. HKLM Edge PhishingFilter EnabledV9 (DWORD) — Microsoft Edge
+            // 3. HKLM Edge PhishingFilter EnabledV9 (DWORD) — Microsoft Edge
             total++;
             if (ReadRegDword(@"SOFTWARE\Policies\Microsoft\MicrosoftEdge\PhishingFilter", "EnabledV9", 1) == 0)
                 votes++;
 
-            // 5. HKCU Attachments SaveZoneInformation (DWORD) — >= 2 evita bloqueio por zona
-            total++;
-            int zoneInfo = ReadRegDwordHive(RegistryHive.CurrentUser,
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments",
-                "SaveZoneInformation", 2);
-            if (zoneInfo >= 2)
-                votes++;
-
-            // 6. HKLM Defender SpynetReporting (DWORD) — 0 = desliga nuvem (reduz SmartScreen)
+            // 4. HKLM Defender SpynetReporting (DWORD) — 0 = desliga nuvem (reduz SmartScreen)
             total++;
             if (ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet", "SpynetReporting", 1) == 0)
                 votes++;
 
-            return votes > total / 2;
+            return votes == total;
         }
 
         internal static bool IsSmartScreenExplorerDisabled()
         {
-            int votes = 0, total = 0;
-
-            // 1. HKLM Explorer SmartScreenEnabled (String) — controle direto
-            total++;
-            if (ReadRegString(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "SmartScreenEnabled") == "Off")
-                votes++;
-
-            // 2. HKLM System EnableSmartScreen (DWORD) — se sistema desligado, Explorer também
-            total++;
-            if (ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", 1) == 0)
-                votes++;
-
-            // 3. HKCU Attachments SaveZoneInformation (DWORD) — >= 2 = não salva zona = sem bloqueio
-            total++;
-            int zoneInfo = ReadRegDwordHive(RegistryHive.CurrentUser,
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments",
-                "SaveZoneInformation", 2);
-            if (zoneInfo >= 2)
-                votes++;
-
-            // 4. HKLM Attachments ScanWithAntiVirus (DWORD) — 3 = desliga verificação
-            total++;
-            if (ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Policies\Attachments",
-                    "ScanWithAntiVirus", 1) == 3)
-                votes++;
-
-            return votes > total / 2;
+            // A opção Explorer representa somente seu override próprio. Não pode ser
+            // considerada aplicada apenas porque o SmartScreen global foi desativado.
+            return ReadRegString(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "SmartScreenEnabled") == "Off";
         }
 
         private async void ChkSmartScreenSystem_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkSmartScreenSystem.IsChecked == true;
             ChkSmartScreenSystem.IsEnabled = false;
+            try
+            {
             await Task.Run(() =>
             {
                 if (disable)
                 {
-                    // Desabilitar em todas as camadas
+                    // SmartScreen System não altera o override separado do Explorer
+                    // nem políticas do Attachment Manager.
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System",
                         "EnableSmartScreen", 0, RegistryValueKind.DWord);
-                    using (var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer"))
-                        expKey?.SetValue("SmartScreenEnabled", "Off", RegistryValueKind.String);
                     using (var appKey = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost"))
                         appKey?.SetValue("EnableWebContentEvaluation", 0, RegistryValueKind.DWord);
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\MicrosoftEdge\PhishingFilter",
                         "EnabledV9", 0, RegistryValueKind.DWord);
-                    using (var attKey = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments"))
-                        attKey?.SetValue("SaveZoneInformation", 2, RegistryValueKind.DWord);
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet",
                         "SpynetReporting", 0, RegistryValueKind.DWord);
                 }
@@ -1047,68 +977,87 @@ namespace KitLugia.GUI.Pages
                     // Reativar (remover restrições ou restaurar padrão)
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System",
                         "EnableSmartScreen", 1, RegistryValueKind.DWord);
-                    using (var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer"))
-                        try { expKey?.DeleteValue("SmartScreenEnabled", false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                     using (var appKey = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost"))
                         appKey?.SetValue("EnableWebContentEvaluation", 1, RegistryValueKind.DWord);
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\MicrosoftEdge\PhishingFilter",
                         "EnabledV9", 1, RegistryValueKind.DWord);
-                    using (var attKey = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments"))
-                        try { attKey?.DeleteValue("SaveZoneInformation", false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                     using (var defKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet"))
                         try { defKey?.DeleteValue("SpynetReporting", false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 }
             });
-            ChkSmartScreenSystem.IsEnabled = true;
-            UpdateLabel(StatusSmartScreenSystem, disable, "Desativado", "Ativo");
+            bool actual = await Task.Run(IsSmartScreenSystemDisabled);
+            ChkSmartScreenSystem.IsChecked = actual;
+            UpdateLabel(StatusSmartScreenSystem, actual, "Desativado", "Ativo");
+            if (actual != disable)
+            {
+                if (Application.Current.MainWindow is MainWindow error) error.ShowError("SmartScreen", "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                return;
+            }
 
             RecordTweak("SmartScreenSystem", disable);
             if (Application.Current.MainWindow is MainWindow mw)
                 mw.ShowInfo("SmartScreen", disable
                     ? "Filtro SmartScreen desativado em todas as camadas. Recomenda-se manter um antivírus ativo."
                     : "SmartScreen reativado em todas as camadas.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("SmartScreenSystem", ex.Message);
+                ChkSmartScreenSystem.IsChecked = await Task.Run(IsSmartScreenSystemDisabled);
+                UpdateLabel(StatusSmartScreenSystem, ChkSmartScreenSystem.IsChecked == true, "Desativado", "Ativo");
+                if (Application.Current.MainWindow is MainWindow error) error.ShowError("SmartScreen", ex.Message);
+            }
+            finally { ChkSmartScreenSystem.IsEnabled = true; }
         }
 
         private async void ChkSmartScreenExplorer_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkSmartScreenExplorer.IsChecked == true;
             ChkSmartScreenExplorer.IsEnabled = false;
+            try
+            {
             await Task.Run(() =>
             {
                 if (disable)
                 {
                     using var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
                     expKey?.SetValue("SmartScreenEnabled", "Off", RegistryValueKind.String);
-                    using (var attKey = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments"))
-                    {
-                        attKey?.SetValue("SaveZoneInformation", 2, RegistryValueKind.DWord);
-                        attKey?.SetValue("ScanWithAntiVirus", 3, RegistryValueKind.DWord);
-                    }
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Policies\Attachments",
-                        "ScanWithAntiVirus", 3, RegistryValueKind.DWord);
                 }
                 else
                 {
                     using var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
                     expKey?.DeleteValue("SmartScreenEnabled", false);
-                    using (var attKey = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments"))
-                    {
-                        try { attKey?.DeleteValue("SaveZoneInformation", false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                        try { attKey?.DeleteValue("ScanWithAntiVirus", false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                    }
-                    using (var attKey2 = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Policies\Attachments"))
-                        try { attKey2?.DeleteValue("ScanWithAntiVirus", false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 }
             });
-            ChkSmartScreenExplorer.IsEnabled = true;
-            UpdateLabel(StatusSmartScreenExplorer, disable, "Desativado", "Ativo");
+            bool actual = await Task.Run(IsSmartScreenExplorerDisabled);
+            ChkSmartScreenExplorer.IsChecked = actual;
+            UpdateLabel(StatusSmartScreenExplorer, actual, "Desativado", "Ativo");
+            if (actual != disable)
+            {
+                if (Application.Current.MainWindow is MainWindow error) error.ShowError("SmartScreen Explorer", "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                return;
+            }
 
             RecordTweak("SmartScreenExplorer", disable);
             if (Application.Current.MainWindow is MainWindow mw)
                 mw.ShowInfo("SmartScreen Explorer", disable
-                    ? "Bloqueio de arquivos do Explorer desativado em múltiplas camadas. Você poderá abrir qualquer arquivo sem restrições."
+                    ? "SmartScreen do Explorer desativado. A marcação de arquivos baixados e a verificação antivírus de anexos permanecem no padrão do Windows."
                     : "Proteção do Explorer reativada.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("SmartScreenExplorer", ex.Message);
+                ChkSmartScreenExplorer.IsChecked = await Task.Run(IsSmartScreenExplorerDisabled);
+                UpdateLabel(StatusSmartScreenExplorer, ChkSmartScreenExplorer.IsChecked == true, "Desativado", "Ativo");
+                if (Application.Current.MainWindow is MainWindow error) error.ShowError("SmartScreen Explorer", ex.Message);
+            }
+            finally { ChkSmartScreenExplorer.IsEnabled = true; }
         }
 
         // --- TELEMETRIA E RELATÓRIOS ---
@@ -1134,134 +1083,110 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkDiagTrackSvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            bool disable = ChkDiagTrackSvc.IsChecked == true;
-            ChkDiagTrackSvc.IsEnabled = false;
-            try
-            {
-                await Task.Run(() => SystemTweaks.SetServiceStartup("DiagTrack", disable));
-                ChkDiagTrackSvc.IsEnabled = true;
-                UpdateLabel(StatusDiagTrackSvc, disable, "Desativado", "Ativo");
-
-                RecordTweak("DiagTrack", disable);
-                SaveTelemetryPreference("DiagTrack", disable);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("Telemetria (DiagTrack)", disable
-                        ? "Serviço DiagTrack desativado. A preferência será reaplicada a cada inicialização."
-                        : "Serviço DiagTrack restaurado.");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[TWEAK] Erro em ChkDiagTrackSvc_Click: {ex.Message}");
-                System.Windows.MessageBox.Show($"Erro ao aplicar tweak: {ex.Message}", "Erro", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
-            }
+            await ApplyVerifiedTelemetryServiceAsync("DiagTrack", ChkDiagTrackSvc, StatusDiagTrackSvc);
         }
 
         private async void ChkDmwappushSvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            bool disable = ChkDmwappushSvc.IsChecked == true;
-            ChkDmwappushSvc.IsEnabled = false;
-            try
-            {
-                await Task.Run(() => SystemTweaks.SetServiceStartup("dmwappushservice", disable));
-                ChkDmwappushSvc.IsEnabled = true;
-                UpdateLabel(StatusDmwappushSvc, disable, "Desativado", "Ativo");
-
-                RecordTweak("Dmwappush", disable);
-                SaveTelemetryPreference("Dmwappush", disable);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("WAP Push (dmwappushservice)", disable
-                        ? "Serviço WAP Push desativado. A preferência será reaplicada a cada inicialização."
-                        : "Serviço WAP Push restaurado.");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[TWEAK] Erro em ChkDmwappushSvc_Click: {ex.Message}");
-                System.Windows.MessageBox.Show($"Erro ao aplicar tweak: {ex.Message}", "Erro", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
-            }
+            await ApplyVerifiedTelemetryServiceAsync("dmwappushservice", ChkDmwappushSvc, StatusDmwappushSvc);
         }
 
         private async void ChkWerSvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            bool disable = ChkWerSvc.IsChecked == true;
-            ChkWerSvc.IsEnabled = false;
-            try
-            {
-                await Task.Run(() => SystemTweaks.SetServiceStartup("WerSvc", disable));
-                ChkWerSvc.IsEnabled = true;
-                UpdateLabel(StatusWerSvc, disable, "Desativado", "Ativo");
-
-                RecordTweak("WerSvc", disable);
-                SaveTelemetryPreference("WerSvc", disable);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("Relatório de Erros (WerSvc)", disable
-                        ? "Serviço WerSvc desativado. A preferência será reaplicada a cada inicialização."
-                        : "Serviço WerSvc restaurado.");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[TWEAK] Erro em ChkWerSvc_Click: {ex.Message}");
-                System.Windows.MessageBox.Show($"Erro ao aplicar tweak: {ex.Message}", "Erro", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
-            }
+            await ApplyVerifiedTelemetryServiceAsync("WerSvc", ChkWerSvc, StatusWerSvc);
         }
 
         private async void ChkPcaSvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            bool disable = ChkPcaSvc.IsChecked == true;
-            ChkPcaSvc.IsEnabled = false;
+            await ApplyVerifiedTelemetryServiceAsync("PcaSvc", ChkPcaSvc, StatusPcaSvc);
+        }
+
+        private async Task ApplyVerifiedTelemetryServiceAsync(string service, System.Windows.Controls.CheckBox checkBox, TextBlock status)
+        {
+            if (!_loadCompleted)
+            {
+                checkBox.IsChecked = !(checkBox.IsChecked == true);
+                return;
+            }
+            bool requestedDisabled = checkBox.IsChecked == true;
+            checkBox.IsEnabled = false;
             try
             {
-                await Task.Run(() => SystemTweaks.SetServiceStartup("PcaSvc", disable));
-                ChkPcaSvc.IsEnabled = true;
-                UpdateLabel(StatusPcaSvc, disable, "Desativado", "Ativo");
+                await Task.Run(() => SystemTweaks.SetServiceStartup(service, requestedDisabled));
+                bool actualDisabled = await Task.Run(() => SystemTweaks.IsServiceDisabled(service));
+                checkBox.IsChecked = actualDisabled;
+                UpdateLabel(status, actualDisabled, "Desativado", "Ativo");
+                if (actualDisabled != requestedDisabled)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(service, "O Windows não confirmou o tipo de inicialização solicitado. A preferência anterior foi preservada.");
+                    return;
+                }
 
-                RecordTweak("PcaSvc", disable);
-                SaveTelemetryPreference("PcaSvc", disable);
+                RecordTweak(service.Equals("dmwappushservice", StringComparison.OrdinalIgnoreCase) ? "Dmwappush" : service,
+                    actualDisabled);
+                string preferenceName = service.Equals("dmwappushservice", StringComparison.OrdinalIgnoreCase) ? "Dmwappush" : service;
+                SaveTelemetryPreference(preferenceName, actualDisabled);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("Compatibilidade (PcaSvc)", disable
-                        ? "Serviço PcaSvc desativado. A preferência será reaplicada a cada inicialização."
-                        : "Serviço PcaSvc restaurado.");
+                    mw.ShowInfo(service, actualDisabled
+                        ? "Serviço desativado. A preferência será reaplicada a cada inicialização."
+                        : "Serviço restaurado.");
             }
             catch (Exception ex)
             {
-                Logger.Log($"[TWEAK] Erro em ChkPcaSvc_Click: {ex.Message}");
-                System.Windows.MessageBox.Show($"Erro ao aplicar tweak: {ex.Message}", "Erro", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                bool actualDisabled = false;
+                try { actualDisabled = await Task.Run(() => SystemTweaks.IsServiceDisabled(service)); }
+                catch { }
+                checkBox.IsChecked = actualDisabled;
+                UpdateLabel(status, actualDisabled, "Desativado", "Ativo");
+                Logger.LogError("TweaksPage", $"{service}: {ex.Message}");
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError(service, ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
             }
         }
 
         private async void ChkTelemetryTasks_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool disable = ChkTelemetryTasks.IsChecked == true;
             ChkTelemetryTasks.IsEnabled = false;
             try
             {
                 await Task.Run(() => SystemTweaks.ApplyTelemetryScheduledTasks(disable));
-                ChkTelemetryTasks.IsEnabled = true;
                 bool nowOff = SystemTweaks.AreTelemetryTasksDisabled();
+                ChkTelemetryTasks.IsChecked = nowOff;
                 UpdateLabel(StatusTelemetryTasks, nowOff, "Desativadas", "Ativas");
-
-                RecordTweak("TelemetryTasks", nowOff);
-                SaveTelemetryPreference("TelemetryTasks", nowOff);
                 if (nowOff != disable)
                 {
-                    ChkTelemetryTasks.IsChecked = nowOff;
                     if (Application.Current.MainWindow is MainWindow mw)
                         mw.ShowInfo("Tarefas de Telemetria", "Algumas tarefas nao puderam ser alteradas (provavelmente protegidas).");
                 }
-                else if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("Tarefas de Telemetria", disable
-                        ? "Tarefas de telemetria desativadas (Application Experience + CEIP). A preferência será reaplicada a cada inicialização."
-                        : "Tarefas de telemetria reativadas.");
+                else
+                {
+                    RecordTweak("TelemetryTasks", nowOff);
+                    SaveTelemetryPreference("TelemetryTasks", nowOff);
+                    if (Application.Current.MainWindow is MainWindow mw)
+                        mw.ShowInfo("Tarefas de Telemetria", disable
+                            ? "Tarefas de telemetria desativadas (Application Experience + CEIP). A preferência será reaplicada a cada inicialização."
+                            : "Tarefas de telemetria reativadas.");
+                }
             }
             catch (Exception ex)
             {
                 Logger.Log($"[TWEAK] Erro em ChkTelemetryTasks_Click: {ex.Message}");
-                System.Windows.MessageBox.Show($"Erro ao aplicar tweak: {ex.Message}", "Erro", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("Tarefas de Telemetria", ex.Message);
             }
+            finally { ChkTelemetryTasks.IsEnabled = true; }
         }
 
         // --- HARDWARE & REDE ---
@@ -1279,6 +1204,7 @@ namespace KitLugia.GUI.Pages
                 Gpus = SystemTweaks.GetAllGpuInfo(),
                 TotalRam = SystemUtils.GetTotalSystemRamGB()
             });
+            if (!_isPageLoaded) return;
             int recommended = SystemTweaks.GetRecommendedVramMb(state.TotalRam);
 
             ChkFrameQueue.IsChecked = state.FrameQueue;
@@ -1294,19 +1220,31 @@ namespace KitLugia.GUI.Pages
             ChkPowerLatency.IsChecked = state.PowerLatency;
             UpdateLabel(StatusPowerLatency, state.PowerLatency, "Lat\u00EAncia (1)", "Padr\u00E3o (0)");
 
+            // A leitura de VRAM também precisa ser refeita após aplicar/remover o tweak.
+            // Sem isso, o switch e os valores de RAM/VRAM permanecem com o snapshot do Loaded.
             BuildVramRowsFromData(state.Gpus, state.TotalRam, recommended);
-        }
-
-        private void BuildVramRows()
-        {
-            var gpus = SystemTweaks.GetAllGpuInfo();
-            double totalRam = SystemUtils.GetTotalSystemRamGB();
-            int recommended = SystemTweaks.GetRecommendedVramMb(totalRam);
-            BuildVramRowsFromData(gpus, totalRam, recommended);
         }
 
         private void BuildVramRowsFromData(List<SystemTweaks.GpuInfo> gpus, double totalRam, int recommended)
         {
+            _vramGpus = gpus;
+            _vramTotalRamGb = totalRam;
+            _vramRecommendedMb = recommended;
+            string? previouslySelectedPnpId = (CmbVramGpu.SelectedItem as SystemTweaks.GpuInfo)?.PnpDeviceId;
+            _buildingVramSelector = true;
+            CmbVramGpu.ItemsSource = null;
+            CmbVramGpu.ItemsSource = _vramGpus;
+            CmbVramGpu.DisplayMemberPath = nameof(SystemTweaks.GpuInfo.Name);
+            CmbVramGpu.IsEnabled = _vramGpus.Count > 0;
+            if (_vramGpus.Count > 0)
+            {
+                int preservedIndex = _vramGpus.FindIndex(x => x.PnpDeviceId.Equals(previouslySelectedPnpId, StringComparison.OrdinalIgnoreCase));
+                CmbVramGpu.SelectedIndex = preservedIndex >= 0 ? preservedIndex : 0;
+            }
+            else if (_vramGpus.Count == 0)
+                CmbVramGpu.SelectedIndex = -1;
+            _buildingVramSelector = false;
+
             VramContainer.Children.Clear();
 
             if (gpus.Count == 0)
@@ -1314,17 +1252,19 @@ namespace KitLugia.GUI.Pages
                 VramContainer.Children.Add(new TextBlock
                 {
                     Text = "Nenhuma GPU detectada.",
-                    Foreground = _colorDefault,
                     Margin = new Thickness(20),
                     FontSize = 13
                 });
+                ((TextBlock)VramContainer.Children[^1]).SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
                 VramSeparator.Visibility = Visibility.Collapsed;
                 return;
             }
 
-            for (int i = 0; i < gpus.Count; i++)
+            var selectedGpu = CmbVramGpu.SelectedItem as SystemTweaks.GpuInfo ?? gpus[0];
+            var displayedGpus = new List<SystemTweaks.GpuInfo> { selectedGpu };
+            for (int i = 0; i < displayedGpus.Count; i++)
             {
-                var gpu = gpus[i];
+                var gpu = displayedGpus[i];
                 int vramMb = 0;
                 if (!string.IsNullOrEmpty(gpu.RegPath))
                 {
@@ -1350,49 +1290,51 @@ namespace KitLugia.GUI.Pages
                     Height = 30,
                     Cursor = System.Windows.Input.Cursors.Help,
                     Margin = new Thickness(0, 0, 10, 0),
-                    VerticalAlignment = VerticalAlignment.Top,
+                    VerticalAlignment = VerticalAlignment.Center,
                     Content = new TextBlock
                     {
                         Text = "\u2139\uFE0F",
                         FontSize = 16,
-                        Foreground = new SolidColorBrush(Color.FromRgb(170, 136, 255)),
                         Opacity = 0.6
                     }
                 };
+                ((TextBlock)infoBtn.Content).Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(170, 136, 255));
                 ToolTipService.SetInitialShowDelay(infoBtn, 0);
                 ToolTipService.SetShowDuration(infoBtn, 20000);
                 infoBtn.ToolTip = new System.Windows.Controls.ToolTip
                 {
                     Content = hasRegPath
                         ? $"Aumenta a VRAM dedicada (DedicatedSegmentSize) no registro para esta GPU.{Environment.NewLine}Caminho: {gpu.RegPath}{Environment.NewLine}Recomendado: {recommended} MB baseado em {totalRam:F1} GB de RAM.{Environment.NewLine}Útil para GPUs integradas e jogos que reportam pouca VRAM."
-                        : $"Caminho não encontrado — será criado ao ativar (força criação igual ao Dashboard).{Environment.NewLine}GPU: {gpu.Name}{Environment.NewLine}Recomendado: {recommended} MB."
+                        : $"Não foi possível identificar uma chave ou GUID de vídeo pertencente a esta GPU. O Kit não criará um GUID sem vínculo com o adaptador.{Environment.NewLine}GPU: {gpu.Name}{Environment.NewLine}Recomendado: {recommended} MB."
                 };
                 Grid.SetColumn(infoBtn, 0);
                 grid.Children.Add(infoBtn);
 
                 // GPU name
-                var stack = new StackPanel();
+                var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
                 var nameBlock = new TextBlock
                 {
                     Text = displayName,
                     FontSize = 14,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = System.Windows.Media.Brushes.White
                 };
+                nameBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
                 stack.Children.Add(nameBlock);
 
-                // VRAM info line - sempre visível, laranja vira aviso mas não bloqueia
-                string statusPart = isApplied ? $"{vramMb} MB" : "Padr\u00E3o";
-                string regPart = hasRegPath ? "" : " (será criado ao ativar)";
+                // Mantém os dados explícitos mesmo no padrão e reconstrói a linha em cada refresh.
+                string statusPart = isApplied ? $"Aplicado: {vramMb} MB" : "Não aplicado (padrão)";
+                string regPart = hasRegPath ? "" : " (chave do driver não encontrada)";
                 var vramLine = new TextBlock
                 {
                     Text = $"VRAM: {statusPart}  |  RAM: {totalRam:F1} GB  |  Recomendado: {recommended} MB{regPart}",
                     FontSize = 11,
-                    Foreground = hasRegPath
-                        ? (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#A0A0A0")!
-                        : new SolidColorBrush(Color.FromRgb(255, 193, 7)),
                     Margin = new Thickness(0, 2, 0, 0)
                 };
+                vramLine.Foreground = !hasRegPath
+                    ? new SolidColorBrush(Color.FromRgb(255, 183, 77))
+                    : isApplied
+                        ? new SolidColorBrush(Color.FromRgb(80, 220, 120))
+                        : new SolidColorBrush(Color.FromRgb(187, 153, 255));
                 stack.Children.Add(vramLine);
                 Grid.SetColumn(stack, 1);
                 grid.Children.Add(stack);
@@ -1403,124 +1345,120 @@ namespace KitLugia.GUI.Pages
                     VerticalAlignment = VerticalAlignment.Center,
                     Padding = new Thickness(8, 3, 8, 3),
                     CornerRadius = new CornerRadius(4),
-                    Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#0A2838")!,
-                    BorderBrush = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#1A6B80")!,
                     BorderThickness = new Thickness(1),
                     Margin = new Thickness(0, 0, 15, 0)
                 };
+                border.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(30, 10, 64));
+                border.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(119, 68, 204));
                 var statusLabel = new TextBlock
                 {
                     Text = isApplied ? "Aplicado" : "Padr\u00E3o",
-                    Foreground = isApplied ? _colorActive : _colorDefault,
                     FontWeight = FontWeights.SemiBold,
                     FontSize = 12
                 };
+                statusLabel.Foreground = new System.Windows.Media.SolidColorBrush(isApplied
+                    ? System.Windows.Media.Color.FromRgb(80, 220, 120)
+                    : System.Windows.Media.Color.FromRgb(187, 153, 255));
                 border.Child = statusLabel;
                 Grid.SetColumn(border, 2);
                 grid.Children.Add(border);
 
-                // Toggle sempre habilitado - força criação do caminho se não existir (igual Dashboard)
+                // Habilita quando PnP, descrição ou GUID Control\Video identificam a GPU.
                 var toggle = new System.Windows.Controls.CheckBox
                 {
                     Style = (System.Windows.Style)FindResource("ToggleSwitchStyle"),
                     IsChecked = isApplied,
-                    Tag = hasRegPath ? gpu.RegPath! : $"CREATE:{gpu.Name}",
-                    IsEnabled = true,
-                    Margin = new Thickness(0, 20, 20, 20),
+                    Tag = gpu.PnpDeviceId,
+                    IsEnabled = hasRegPath,
+                    Margin = new Thickness(0),
+                    VerticalAlignment = VerticalAlignment.Center,
                     Opacity = 1.0
                 };
+                if (!hasRegPath)
+                    toggle.ToolTip = "Não foi possível vincular uma chave de registro a esta GPU. Verifique a instalação do driver.";
                 toggle.Click += VramToggle_Click;
                 Grid.SetColumn(toggle, 3);
                 grid.Children.Add(toggle);
 
                 VramContainer.Children.Add(grid);
 
-                if (i < gpus.Count - 1)
+                if (i < displayedGpus.Count - 1)
                 {
                     VramContainer.Children.Add(new Separator
                     {
-                        Background = (System.Windows.Media.Brush)new BrushConverter().ConvertFromString("#1A5568")!,
                         Opacity = 0.4,
                         Margin = new Thickness(20, 0, 20, 0)
                     });
+                    ((Separator)VramContainer.Children[^1]).Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(85, 34, 136));
                 }
             }
 
             VramSeparator.Visibility = gpus.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void CmbVramGpu_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_buildingVramSelector || !_isPageLoaded || _vramGpus.Count == 0) return;
+            BuildVramRowsFromData(_vramGpus, _vramTotalRamGb, _vramRecommendedMb);
+        }
+
         private async void VramToggle_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            if (sender is System.Windows.Controls.CheckBox toggle && toggle.Tag is string regPath)
+            if (sender is not System.Windows.Controls.CheckBox toggle) return;
+            bool targetRequested = toggle.IsChecked == true;
+            if (!_loadCompleted)
             {
-                _isLoading = true;
+                // Nao deixa o switch mudar visualmente sem executar nada.
+                toggle.IsChecked = !targetRequested;
+                return;
+            }
+            // Tag ausente/vazio significa GPU sem identidade PnP: antes o handler caia
+            // fora do if e o clique nao fazia absolutamente nada.
+            string pnpDeviceId = toggle.Tag as string ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(pnpDeviceId))
+            {
+                toggle.IsChecked = !targetRequested;
+                if (Application.Current.MainWindow is MainWindow missingId)
+                    missingId.ShowError("VRAM", "Esta GPU não tem identificador PnP disponível. O estado não foi alterado.");
+                return;
+            }
+            {
                 try
                 {
                     bool targetActive = toggle.IsChecked == true;
-                    string gpuName = regPath.StartsWith("CREATE:", StringComparison.Ordinal)
-                        ? regPath.Substring(7)
-                        : (toggle.Parent is Grid parentGrid && parentGrid.Children.Count > 1
-                           && parentGrid.Children[1] is StackPanel sp && sp.Children.Count > 0
-                           && sp.Children[0] is TextBlock nameTb ? nameTb.Text.TrimEnd('.') : "GPU");
+                    var row = toggle.Parent as Grid;
+                    string gpuName = row != null && row.Children.Count > 1
+                           && row.Children[1] is StackPanel sp && sp.Children.Count > 0
+                           && sp.Children[0] is TextBlock nameTb ? nameTb.Text.TrimEnd('.') : "GPU";
+
+                    // Dá feedback imediato antes da operação de registro em background.
+                    toggle.IsEnabled = false;
+                    if (row != null)
+                    {
+                        var status = row.Children.OfType<Border>().FirstOrDefault()?.Child as TextBlock;
+                        if (status != null)
+                        {
+                            status.Text = "Aplicando...";
+                            status.Foreground = new SolidColorBrush(Color.FromRgb(255, 193, 7));
+                        }
+                        if (row.Children.OfType<StackPanel>().FirstOrDefault() is StackPanel details && details.Children.Count > 1 && details.Children[1] is TextBlock detailsLine)
+                            detailsLine.Text = "Gravando DedicatedSegmentSize...";
+                    }
+                    await Task.Yield();
 
                     var result = await Task.Run(() =>
                     {
-                        string effectivePath = regPath;
-                        // Drivers que não expõem DeviceInstance/MatchingDeviceId precisam
-                        // de uma chave sintética. Reencontramos pelo DriverDesc exato e
-                        // nunca reutilizamos 0000 quando não há slot livre.
-                        if (effectivePath.StartsWith("CREATE:", StringComparison.Ordinal))
-                        {
-                            string gpuDesc = effectivePath.Substring(7);
-                            effectivePath = SystemTweaks.FindGpuRegistryPathByDescription(gpuDesc) ?? "";
-                            if (string.IsNullOrEmpty(effectivePath))
-                            {
-                                const string baseGuid = "{4d36e968-e325-11ce-bfc1-08002be10318}";
-                                string basePath = $@"SYSTEM\CurrentControlSet\Control\Class\{baseGuid}";
-                                using var baseKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(basePath);
-                                if (baseKey == null) return (Success: false, Path: "", Message: "A chave da classe de vídeo não está acessível.");
-
-                                string? freeSlot = null;
-                                for (int i = 0; i < 10000; i++)
-                                {
-                                    string slot = i.ToString("D4");
-                                    using var existing = baseKey.OpenSubKey(slot);
-                                    if (existing == null) { freeSlot = slot; break; }
-                                }
-                                if (freeSlot == null) return (Success: false, Path: "", Message: "Não há slot livre para registrar esta GPU.");
-
-                                effectivePath = $@"HKEY_LOCAL_MACHINE\{basePath}\{freeSlot}";
-                                try
-                                {
-                                    using var created = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($@"{basePath}\{freeSlot}", true);
-                                    if (created == null) return (Success: false, Path: "", Message: "Não foi possível criar a chave de configuração da GPU.");
-                                    created.SetValue("DriverDesc", gpuDesc, Microsoft.Win32.RegistryValueKind.String);
-                                }
-                                catch (Exception ex) { return (Success: false, Path: "", Message: ex.Message); }
-                            }
-                        }
-
-                        bool success;
-                        if (targetActive)
-                        {
-                            int sizeToSet = SystemTweaks.GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
-                            success = SystemTweaks.ApplyGpuVramTweak(effectivePath, sizeToSet);
-                        }
-                        else
-                        {
-                            success = SystemTweaks.ApplyGpuVramTweak(effectivePath, 0);
-                        }
-
+                        if (string.IsNullOrWhiteSpace(pnpDeviceId))
+                            return (Success: false, Message: "O identificador PnP desta GPU está indisponível.");
+                        int sizeToSet = SystemTweaks.GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
+                        bool success = SystemTweaks.SetVramTweakForGpu(pnpDeviceId, targetActive, sizeToSet);
                         return success
-                            ? (Success: true, Path: effectivePath, Message: "")
-                            : (Success: false, Path: effectivePath, Message: "O Windows não confirmou a gravação de DedicatedSegmentSize.");
+                            ? (Success: true, Message: "")
+                            : (Success: false, Message: "O Windows não confirmou a gravação da chave GUID desta GPU ou a preferência individual não pôde ser salva.");
                     });
 
                     if (result.Success)
                     {
-                        toggle.Tag = result.Path;
-                        RecordTweak("Vram", targetActive);
                     }
                     else
                     {
@@ -1536,134 +1474,200 @@ namespace KitLugia.GUI.Pages
                             ? $"VRAM ajustada em {gpuName}"
                             : $"VRAM removida de {gpuName}");
                 }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                finally { _isLoading = false; }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning("VramToggle_Click", ex.Message);
+                    if (_isPageLoaded)
+                    {
+                        try { await RefreshGpuSectionAsync(); }
+                        catch { toggle.IsEnabled = true; }
+                    }
+                    else
+                    {
+                        toggle.IsEnabled = true;
+                    }
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("VRAM", $"Não foi possível concluir a atualização: {ex.Message}");
+                }
+                finally
+                {
+                    if (toggle.IsLoaded) toggle.IsEnabled = true;
+                }
             }
         }
 
         private async void ChkFrameQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkFrameQueue.IsChecked == true;
-                await Task.Run(() =>
+                bool success = await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.ApplyLowLatencyFrameQueue();
-                    else SystemTweaks.RevertFrameQueue();
+                    bool written = targetActive ? SystemTweaks.ApplyLowLatencyFrameQueue() : SystemTweaks.RevertFrameQueue();
+                    return written && SystemTweaks.IsFrameQueueModeSet() == targetActive;
                 });
                 await RefreshGpuSectionAsync();
-                RecordTweak("FrameQueue", targetActive);
+                bool actual = SystemTweaks.IsFrameQueueModeSet();
+                ChkFrameQueue.IsChecked = actual;
+                RecordTweak("FrameQueue", actual);
+                if (!success || actual != targetActive)
+                {
+                    if (Application.Current.MainWindow is MainWindow error) error.ShowError("GPU FrameQueue", "O Registro não confirmou a alteração. O controle foi restaurado ao estado real.");
+                    return;
+                }
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowInfo("GPU", targetActive ? "FrameQueueMode: Low Latency" : "FrameQueueMode: Padrão");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            catch (Exception ex) { Logger.LogError("TweaksPage", $"FrameQueue: {ex.Message}"); bool actual = false; try { actual = await Task.Run(SystemTweaks.IsFrameQueueModeSet); } catch { } ChkFrameQueue.IsChecked = actual; UpdateLabel(StatusFrameQueue, actual, "Low Latency (0)", "Padrão (1)"); }
         }
 
         private async void ChkPreemption_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkPreemption.IsChecked == true;
-                await Task.Run(() =>
+                bool success = await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.EnableGpuPreemption();
-                    else SystemTweaks.RevertGpuPreemption();
+                    bool written = targetActive ? SystemTweaks.EnableGpuPreemption() : SystemTweaks.RevertGpuPreemption();
+                    return written && SystemTweaks.IsPreemptionEnabled() == targetActive;
                 });
                 await RefreshGpuSectionAsync();
-                RecordTweak("Preemption", targetActive);
+                bool actual = SystemTweaks.IsPreemptionEnabled();
+                ChkPreemption.IsChecked = actual;
+                RecordTweak("Preemption", actual);
+                if (!success || actual != targetActive)
+                {
+                    if (Application.Current.MainWindow is MainWindow error) error.ShowError("GPU Preemption", "O Registro não confirmou a alteração. O controle foi restaurado ao estado real.");
+                    return;
+                }
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowInfo("GPU", targetActive ? "Preempção de GPU ativada" : "Preempção de GPU: Padrão");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            catch (Exception ex) { Logger.LogError("TweaksPage", $"Preemption: {ex.Message}"); bool actual = false; try { actual = await Task.Run(SystemTweaks.IsPreemptionEnabled); } catch { } ChkPreemption.IsChecked = actual; UpdateLabel(StatusPreemption, actual, "Ativado", "Padrão"); }
         }
 
         private async void ChkGpuIdle_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkGpuIdle.IsChecked == true;
-                await Task.Run(() =>
+                bool success = await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.DisableGpuIdleSchedule();
-                    else SystemTweaks.RevertGpuIdleSchedule();
+                    bool written = targetActive ? SystemTweaks.DisableGpuIdleSchedule() : SystemTweaks.RevertGpuIdleSchedule();
+                    return written && SystemTweaks.IsGpuIdleDisabled() == targetActive;
                 });
                 await RefreshGpuSectionAsync();
-
-                RecordTweak("GpuIdle", targetActive);
+                bool actual = SystemTweaks.IsGpuIdleDisabled();
+                ChkGpuIdle.IsChecked = actual;
+                RecordTweak("GpuIdle", actual);
+                if (!success || actual != targetActive)
+                {
+                    if (Application.Current.MainWindow is MainWindow error) error.ShowError("GPU Idle", "O Registro não confirmou a alteração. O controle foi restaurado ao estado real.");
+                    return;
+                }
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowInfo("GPU", targetActive ? "GPU Idle desativado" : "GPU Idle: Padrão");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            catch (Exception ex) { Logger.LogError("TweaksPage", $"GPU Idle: {ex.Message}"); bool actual = false; try { actual = await Task.Run(SystemTweaks.IsGpuIdleDisabled); } catch { } ChkGpuIdle.IsChecked = actual; UpdateLabel(StatusGpuIdle, actual, "Desativado", "Ativo"); }
         }
 
         private async void ChkPowerLatency_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkPowerLatency.IsChecked == true;
-                await Task.Run(() =>
+                bool success = await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.SetGpuPowerLatency();
-                    else SystemTweaks.RevertGpuPowerLatency();
+                    bool written = targetActive ? SystemTweaks.SetGpuPowerLatency() : SystemTweaks.RevertGpuPowerLatency();
+                    return written && SystemTweaks.IsGpuPowerLatencySet() == targetActive;
                 });
                 await RefreshGpuSectionAsync();
-
-                RecordTweak("PowerLatency", targetActive);
+                bool actual = SystemTweaks.IsGpuPowerLatencySet();
+                ChkPowerLatency.IsChecked = actual;
+                RecordTweak("PowerLatency", actual);
+                if (!success || actual != targetActive)
+                {
+                    if (Application.Current.MainWindow is MainWindow error) error.ShowError("GPU Power Latency", "O Registro não confirmou a alteração. O controle foi restaurado ao estado real.");
+                    return;
+                }
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowInfo("GPU", targetActive ? "GPU Power Latency: Priorizar Latência" : "GPU Power Latency: Padrão");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
-        }
-
-        private void ChkGpuSelector_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
-        {
-            if (_isLoading) return;
-            _selectedGpuIndex = ChkGpuSelector.SelectedIndex;
-            var names = SystemTweaks.GetAllGpuNames();
-            if (_selectedGpuIndex >= 0 && _selectedGpuIndex < names.Count)
-                _selectedGpuRegPath = SystemTweaks.FindGpuRegistryPathByDescription(names[_selectedGpuIndex]);
-            else
-                _selectedGpuRegPath = null;
+            catch (Exception ex) { Logger.LogError("TweaksPage", $"GPU Power Latency: {ex.Message}"); bool actual = false; try { actual = await Task.Run(SystemTweaks.IsGpuPowerLatencySet); } catch { } ChkPowerLatency.IsChecked = actual; UpdateLabel(StatusPowerLatency, actual, "Latência (1)", "Padrão (0)"); }
         }
 
         private async void ChkL2Cache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkL2Cache.IsChecked == true;
-                await Task.Run(() =>
+                var result = await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.ApplyAutoCacheTweak();
-                    else SystemTweaks.RevertRegistryValue(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache");
-                });
-                UpdateLabel(StatusL2Cache, targetActive, "Aplicado", "Padrão");
+                    if (targetActive)
+                    {
+                        bool success = SystemTweaks.TryApplyAutoCacheTweak(out int sizeKb);
+                        return (Success: success, Message: success ? $"Cache L2 aplicado: {sizeKb} KB." : "Não foi possível detectar e gravar o cache L2 da CPU.");
+                    }
 
+                    SystemTweaks.RevertRegistryValue(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache");
+                    bool reverted = !SystemTweaks.IsSecondLevelDataCacheSet();
+                    return (Success: reverted, Message: reverted ? "Cache L2 restaurado para o padrão." : "O Windows não confirmou a remoção do valor L2.");
+                });
+                if (!result.Success)
+                {
+                    ChkL2Cache.IsChecked = !targetActive;
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("CACHE L2", result.Message);
+                    return;
+                }
+
+                UpdateLabel(StatusL2Cache, targetActive, "Aplicado", "Padrão");
+                TweakRegistry.SaveTweakState("L2Cache", targetActive);
                 RecordTweak("L2Cache", targetActive);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("CACHE CPU", targetActive ? "Cache L2/L3 configurado conforme sua CPU." : "Cache L2/L3 restaurado para padrão.");
+                    mw.ShowInfo("CACHE L2", result.Message);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkRmCacheLoc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkRmCacheLoc.IsChecked == true;
@@ -1687,13 +1691,16 @@ namespace KitLugia.GUI.Pages
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkNagle_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkNagle.IsChecked == true;
@@ -1716,19 +1723,14 @@ namespace KitLugia.GUI.Pages
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkCoreParking_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkCoreParking.IsChecked == true;
-                await Task.Run(() =>
+            await ToggleVerifiedAsync("CoreParking", ChkCoreParking, StatusCoreParking,
+                target =>
                 {
-                    if (targetActive) SystemTweaks.DisableCoreParking();
+                    if (target) SystemTweaks.DisableCoreParking();
                     else
                     {
                         string[] keys = {
@@ -1741,43 +1743,55 @@ namespace KitLugia.GUI.Pages
                             SystemTweaks.RevertRegistryValue(k, "ValueMin");
                         }
                     }
-                });
-                UpdateLabel(StatusCoreParking, targetActive, "Aplicado", "Padrão");
-
-                RecordTweak("CoreParking", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("CORE PARKING", targetActive ? "Core Parking desativado. Todos os núcleos permanecem ativos." : "Core Parking restaurado para padrão.");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+                },
+                SystemTweaks.IsCoreParkingDisabled,
+                "Aplicado", "Padrão",
+                "Core Parking desativado. Todos os núcleos permanecem ativos.",
+                "Core Parking restaurado para padrão.");
         }
 
         private async void ChkHags_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkHags.IsChecked == true;
-                await Task.Run(() =>
+                var result = await Task.Run(() =>
                 {
-                    if (targetActive) SystemTweaks.EnableHags();
-                    else SystemTweaks.RevertHags();
+                    if (targetActive) return SystemTweaks.EnableHags();
+                    SystemTweaks.RevertHags();
+                    return (Success: !SystemTweaks.IsHagsEnabled(), Message: "HAGS voltou ao padrão do Windows.");
                 });
-                UpdateLabel(StatusHags, targetActive, "Ativado (2)", "Padrão");
+                if (!result.Success)
+                {
+                    ChkHags.IsChecked = false;
+                    UpdateLabel(StatusHags, false, "Ativado (2)", "Não compatível / padrão");
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("HAGS", result.Message);
+                    return;
+                }
+                UpdateLabel(StatusHags, targetActive, "Solicitado (reiniciar)", "Padrão");
 
                 RecordTweak("Hags", targetActive);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("GPU", targetActive ? "HAGS ativado (HwSchMode=2)" : "HAGS: Padrão");
+                    mw.ShowInfo("GPU", result.Message);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkTdr_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkTdr.IsChecked == true;
@@ -1786,65 +1800,54 @@ namespace KitLugia.GUI.Pages
                     if (targetActive) SystemTweaks.IncreaseTdrDelay();
                     else SystemTweaks.RevertTdrDelay();
                 });
-                UpdateLabel(StatusTdr, targetActive, "10s", "Padrão (2s)");
+                bool applied = SystemTweaks.IsTdrDelayIncreased();
+                if (applied != targetActive)
+                {
+                    ChkTdr.IsChecked = applied;
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("TDR", "O Windows não confirmou a alteração de TdrDelay.");
+                    return;
+                }
+                UpdateLabel(StatusTdr, applied, "10s (diagnóstico)", "Padrão (2s)");
 
-                RecordTweak("Tdr", targetActive);
+                RecordTweak("Tdr", applied);
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("GPU", targetActive ? "TDR Delay aumentado para 10s" : "TDR Delay: Padrão (2s)");
+                    mw.ShowInfo("GPU", targetActive
+                        ? "TdrDelay definido para 10s. Reinicie para aplicar; isso pode prolongar o congelamento se a GPU realmente travar."
+                        : "TdrDelay voltou ao padrão do Windows.");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkIoLock_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkIoLock.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.SetIoPageLockLimit();
-                    else SystemTweaks.RevertIoPageLockLimit();
-                });
-                UpdateLabel(StatusIoLock, targetActive, "8192 KB", "Padrão");
-
-                RecordTweak("IoLock", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("MEMÓRIA", targetActive ? "IoPageLockLimit=8192 KB" : "IoPageLockLimit: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("IoLock", ChkIoLock, StatusIoLock,
+                target => { if (target) SystemTweaks.SetIoPageLockLimit(); else SystemTweaks.RevertIoPageLockLimit(); },
+                SystemTweaks.IsIoPageLockLimitSet,
+                "8192 KB", "Padrão",
+                "IoPageLockLimit=8192 KB",
+                "IoPageLockLimit: Padrão");
         }
 
         private async void ChkInputQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkInputQueue.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.IncreaseInputQueueSize();
-                    else SystemTweaks.RevertInputQueueSize();
-                });
-                UpdateLabel(StatusInputQueue, targetActive, "200", "Padrão (100)");
-
-                RecordTweak("InputQueue", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("INPUT", targetActive ? "Fila de input aumentada para 200" : "Fila de input: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("InputQueue", ChkInputQueue, StatusInputQueue,
+                target => { if (target) SystemTweaks.IncreaseInputQueueSize(); else SystemTweaks.RevertInputQueueSize(); },
+                SystemTweaks.IsInputQueueSizeIncreased,
+                "200", "Padrão (100)",
+                "Fila de input aumentada para 200",
+                "Fila de input: Padrão");
         }
 
         // --- NVIDIA PowerMizer ---
         private async void ChkPowerMizer_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkPowerMizer.IsChecked == true;
@@ -1861,14 +1864,17 @@ namespace KitLugia.GUI.Pages
                     mw.ShowInfo("NVIDIA", newState ? "PowerMizer: Máximo desempenho (reinício necessário)" : "PowerMizer restaurado");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         // --- NVMe Latency ---
         private async void ChkNvMe_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkNvMe.IsChecked == true;
@@ -1885,14 +1891,17 @@ namespace KitLugia.GUI.Pages
                     mw.ShowInfo("NVME", newState ? "NVMe latency otimizado (D3Handoff=1)" : "NVMe restaurado");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         // --- GPU DPC Latency ---
         private async void ChkDpcLatency_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkDpcLatency.IsChecked == true;
@@ -1909,14 +1918,17 @@ namespace KitLugia.GUI.Pages
                     mw.ShowInfo("DPC LATENCY", newState ? "IRQ8 Priority=1 aplicado" : "DPC Latency restaurado");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         // --- Memory Prioritization ---
         private async void ChkMemPriority_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkMemPriority.IsChecked == true;
@@ -1933,233 +1945,111 @@ namespace KitLugia.GUI.Pages
                     mw.ShowInfo("MEMORIA", newState ? "Kernel mantido em RAM (reinício necessário)" : "Memory Prioritization restaurado");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkStartupDelay_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkStartupDelay.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.OptimizeStartupDelay();
-                    else SystemTweaks.RevertStartupDelay();
-                });
-                UpdateLabel(StatusStartupDelay, targetActive, "Removido", "Padrão");
-
-                RecordTweak("StartupDelay", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("STARTUP", targetActive ? "Startup delay removido (0ms)" : "Startup delay: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("StartupDelay", ChkStartupDelay, StatusStartupDelay,
+                target => { if (target) SystemTweaks.OptimizeStartupDelay(); else SystemTweaks.RevertStartupDelay(); },
+                SystemTweaks.IsStartupDelayOptimized,
+                "Removido", "Padrão",
+                "Startup delay removido (0ms)",
+                "Startup delay: Padrão");
         }
 
         private async void ChkFastStartup_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkFastStartup.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.DisableFastStartup();
-                    else SystemTweaks.EnableFastStartup();
-                });
-                UpdateLabel(StatusFastStartup, targetActive, "Desativado", "Ativo");
-
-                RecordTweak("FastStartup", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("STARTUP", targetActive ? "Fast Startup desativado (desligamento completo)" : "Fast Startup: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("FastStartup", ChkFastStartup, StatusFastStartup,
+                target => { if (target) SystemTweaks.DisableFastStartup(); else SystemTweaks.EnableFastStartup(); },
+                SystemTweaks.IsFastStartupDisabled,
+                "Desativado", "Ativo",
+                "Fast Startup desativado (desligamento completo)",
+                "Fast Startup: Padrão");
         }
 
         private async void ChkBootMenu_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkBootMenu.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.SetBootMenuTimeoutZero();
-                    else SystemTweaks.RevertBootMenuTimeout();
-                });
-                UpdateLabel(StatusBootMenu, targetActive, "0s", "Padrão (30s)");
-
-                RecordTweak("BootMenu", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("STARTUP", targetActive ? "Boot menu timeout: 0s" : "Boot menu timeout: 30s");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("BootMenu", ChkBootMenu, StatusBootMenu,
+                target => { if (target) SystemTweaks.SetBootMenuTimeoutZero(); else SystemTweaks.RevertBootMenuTimeout(); },
+                SystemTweaks.IsBootMenuTimeoutZero,
+                "0s", "Padrão (30s)",
+                "Boot menu timeout: 0s",
+                "Boot menu timeout: 30s");
         }
 
         private async void ChkNumLock_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkNumLock.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.EnableNumLockOnStartup();
-                    else SystemTweaks.DisableNumLockOnStartup();
-                });
-                UpdateLabel(StatusNumLock, targetActive, "Ativado", "Desativado");
-
-                RecordTweak("NumLock", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("STARTUP", targetActive ? "NumLock ativado na inicialização" : "NumLock desativado na inicialização");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("NumLock", ChkNumLock, StatusNumLock,
+                target => { if (target) SystemTweaks.EnableNumLockOnStartup(); else SystemTweaks.DisableNumLockOnStartup(); },
+                SystemTweaks.IsNumLockOnStartupEnabled,
+                "Ativado", "Desativado",
+                "NumLock ativado na inicialização",
+                "NumLock desativado na inicialização");
         }
 
         private async void ChkWaitToKillService_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkWaitToKillService.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.OptimizeWaitToKillService();
-                    else SystemTweaks.RevertWaitToKillService();
-                });
-                UpdateLabel(StatusWaitToKillService, targetActive, "2s", "Padrão (5s)");
-
-                RecordTweak("WaitToKillService", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("SHUTDOWN", targetActive ? "WaitToKillService: 2s" : "WaitToKillService: Padrão (5s)");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("WaitToKillService", ChkWaitToKillService, StatusWaitToKillService,
+                target => { if (target) SystemTweaks.OptimizeWaitToKillService(); else SystemTweaks.RevertWaitToKillService(); },
+                SystemTweaks.IsWaitToKillServiceOptimized,
+                "2s", "Padrão (5s)",
+                "WaitToKillService: 2s",
+                "WaitToKillService: Padrão (5s)");
         }
 
         private async void ChkQuickAppKill_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkQuickAppKill.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.ApplyQuickAppKill();
-                    else SystemTweaks.RevertQuickAppKill();
-                });
-                UpdateLabel(StatusQuickAppKill, targetActive, "Ativado", "Padrão");
-
-                RecordTweak("QuickAppKill", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("SHUTDOWN", targetActive ? "Quick App Kill: Ativado" : "Quick App Kill: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("QuickAppKill", ChkQuickAppKill, StatusQuickAppKill,
+                target => { if (target) SystemTweaks.ApplyQuickAppKill(); else SystemTweaks.RevertQuickAppKill(); },
+                SystemTweaks.IsQuickAppKillApplied,
+                "Ativado", "Padrão",
+                "Quick App Kill: Ativado",
+                "Quick App Kill: Padrão");
         }
 
         private async void ChkClearPageFile_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkClearPageFile.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.DisableClearPageFile();
-                    else SystemTweaks.EnableClearPageFile();
-                });
-                UpdateLabel(StatusClearPageFile, targetActive, "Desativado", "Padrão");
-
-                RecordTweak("ClearPageFile", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("SHUTDOWN", targetActive ? "Limpeza de PageFile: Desativada" : "Limpeza de PageFile: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("ClearPageFile", ChkClearPageFile, StatusClearPageFile,
+                target => { if (target) SystemTweaks.DisableClearPageFile(); else SystemTweaks.EnableClearPageFile(); },
+                SystemTweaks.IsClearPageFileDisabled,
+                "Desativado", "Padrão",
+                "Limpeza de PageFile: Desativada",
+                "Limpeza de PageFile: Padrão");
         }
 
         private async void ChkVerboseStatus_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkVerboseStatus.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.EnableVerboseStatus();
-                    else SystemTweaks.DisableVerboseStatus();
-                });
-                UpdateLabel(StatusVerboseStatus, targetActive, "Detalhado", "Oculto");
-
-                RecordTweak("VerboseStatus", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("SHUTDOWN", targetActive ? "VerboseStatus: Ativado (mensagens detalhadas)" : "VerboseStatus: Oculto");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("VerboseStatus", ChkVerboseStatus, StatusVerboseStatus,
+                target => { if (target) SystemTweaks.EnableVerboseStatus(); else SystemTweaks.DisableVerboseStatus(); },
+                SystemTweaks.IsVerboseStatusEnabled,
+                "Detalhado", "Oculto",
+                "VerboseStatus: Ativado (mensagens detalhadas)",
+                "VerboseStatus: Oculto");
         }
 
         private async void ChkMenuDelay_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkMenuDelay.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.OptimizeMenuShowDelay();
-                    else SystemTweaks.RevertMenuShowDelay();
-                });
-                UpdateLabel(StatusMenuDelay, targetActive, "0ms", "Padrão (400ms)");
-
-                RecordTweak("MenuDelay", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("INTERFACE", targetActive ? "MenuShowDelay: 0ms (instantâneo)" : "MenuShowDelay: Padrão (400ms)");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("MenuDelay", ChkMenuDelay, StatusMenuDelay,
+                target => { if (target) SystemTweaks.OptimizeMenuShowDelay(); else SystemTweaks.RevertMenuShowDelay(); },
+                SystemTweaks.IsMenuShowDelayOptimized,
+                "0ms", "Padrão (400ms)",
+                "MenuShowDelay: 0ms (instantâneo)",
+                "MenuShowDelay: Padrão (400ms)");
         }
 
         private async void ChkVisualFX_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkVisualFX.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.OptimizeVisualFX();
-                    else SystemTweaks.RevertVisualFX();
-                });
-                UpdateLabel(StatusVisualFX, targetActive, "Máximo", "Padrão");
-
-                RecordTweak("VisualFX", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("INTERFACE", targetActive ? "Animações visuais: Desativadas" : "Animações visuais: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("VisualFX", ChkVisualFX, StatusVisualFX,
+                target => { if (target) SystemTweaks.OptimizeVisualFX(); else SystemTweaks.RevertVisualFX(); },
+                SystemTweaks.IsVisualFXOptimized,
+                "Máximo", "Padrão",
+                "Animações visuais: Desativadas",
+                "Animações visuais: Padrão");
         }
 
         private async void ChkExplorerLaunchTo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted) return;
             try
             {
                 int value = ChkExplorerLaunchTo.SelectedIndex;
@@ -2169,69 +2059,36 @@ namespace KitLugia.GUI.Pages
                     mw.ShowInfo("EXPLORER", $"Explorer abre em: {label}");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         private async void ChkIconCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkIconCache.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.IncreaseIconCache();
-                    else SystemTweaks.ResetIconCache();
-                });
-                UpdateLabel(StatusIconCache, targetActive, "8192 KB", "Padrão");
-
-                RecordTweak("IconCache", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("EXPLORER", targetActive ? "Cache de ícones: 8192 KB" : "Cache de ícones: Padrão");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("IconCache", ChkIconCache, StatusIconCache,
+                target => { if (target) SystemTweaks.IncreaseIconCache(); else SystemTweaks.ResetIconCache(); },
+                SystemTweaks.IsIconCacheIncreased,
+                "8192 KB", "Padrão",
+                "Cache de ícones: 8192 KB",
+                "Cache de ícones: Padrão");
         }
 
         private async void ChkPCA_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool targetActive = ChkPCA.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (targetActive) SystemTweaks.DisablePCA();
-                    else SystemTweaks.EnablePCA();
-                });
-                UpdateLabel(StatusPCA, targetActive, "Desativado", "Ativo");
-
-                RecordTweak("PCA", targetActive);
-                RecordTweak("PCA", targetActive);
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("SISTEMA", targetActive ? "PCA: Desativado" : "PCA: Ativo (padrão)");
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ToggleVerifiedAsync("PCA", ChkPCA, StatusPCA,
+                target => { if (target) SystemTweaks.DisablePCA(); else SystemTweaks.EnablePCA(); },
+                SystemTweaks.IsPCADisabled,
+                "Desativado", "Ativo",
+                "PCA: Desativado",
+                "PCA: Ativo (padrão)");
         }
 
         // ── Switch 💀/✅ de saúde do Explorer ──
         // ✅ direita (verde) = tudo no padrão. Detecção: page load + após cada ação.
-        private void UpdateExplorerHealth(bool dirty)
+        private void UpdateExplorerHealth(bool dirty, string causes = "")
         {
             if (dirty)
             {
-                string causes = "";
-                try
-                {
-                    if (SystemTweaks.IsExplorerThumbnailsDisabled()) causes += "miniaturas desligadas; ";
-                    if (SystemTweaks.IsThumbnailCacheDisabled()) causes += "cache de miniaturas desligado; ";
-                    if (SystemTweaks.IsExplorerFolderDiscoveryDisabled()) causes += "agrupamento por data desligado; ";
-                }
-                catch { }
-                TxtExplorerHealth.Text = $"💀 Explorer prejudicado ({causes.TrimEnd(';', ')').TrimEnd()}). Fotos mostram só o ícone do app e/ou pastas sem Hoje/Ontem. Use REPARAR EXPLORER abaixo.";
+                string details = string.IsNullOrWhiteSpace(causes) ? "configuração de visualização alterada" : causes;
+                TxtExplorerHealth.Text = $"💀 Explorer prejudicado ({details}). Fotos mostram só o ícone do app e/ou pastas sem Hoje/Ontem. Use REPARAR EXPLORER abaixo.";
                 TxtExplorerHealth.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0x6A, 0x5E));
             }
             else
@@ -2253,12 +2110,16 @@ namespace KitLugia.GUI.Pages
         // intactas (fix 06/09). Afeta views, NÃO dados: fotos/arquivos nunca são tocados.
         private async void BtnRestoreExplorerVisual_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 var mw = Application.Current.MainWindow as MainWindow;
-                if (mw == null) { _isLoading = false; return; }
+                if (mw == null) { return; }
 
                 if (!await mw.ShowConfirmationDialog(
                     "REPARAR EXPLORER?\n\n" +
@@ -2269,7 +2130,6 @@ namespace KitLugia.GUI.Pages
                     "• As posições dos ícones da área de trabalho são preservadas.\n" +
                     "• O explorer.exe será reiniciado ao final (desktop pisca 1x)."))
                 {
-                    _isLoading = false;
                     return;
                 }
 
@@ -2313,8 +2173,6 @@ namespace KitLugia.GUI.Pages
                 BtnRestoreExplorerVisual.Content = "✔ REPARADO";
                 if (dirty) Logger.LogWarning("Explorer", "Reparo executado mas valores de tweak ainda detectados — outra ferramenta pode tê-los regravado.");
 
-                RecordTweak("ExplorerTurbo", false);
-                RecordTweak("ExplorerThumbs", false);
                 mw.ShowSuccess("EXPLORER", $"Explorer reparado! Miniaturas, agrupamento por data e cache reconstruídos ({cachesDeleted} arquivos de cache apagados). Nenhum arquivo foi apagado.");
 
                 // Reabilita o botão após alguns segundos (pode ser preciso reparar de novo
@@ -2324,13 +2182,16 @@ namespace KitLugia.GUI.Pages
                 BtnRestoreExplorerVisual.Content = "REPARAR EXPLORER";
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); BtnRestoreExplorerVisual.IsEnabled = true; BtnRestoreExplorerVisual.Content = "REPARAR EXPLORER"; }
-            finally { _isLoading = false; }
         }
 
         private async void ChkExplorerAutoTurbo_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool targetActive = ChkExplorerAutoTurbo.IsChecked == true;
@@ -2345,14 +2206,12 @@ namespace KitLugia.GUI.Pages
                 });
                 UpdateLabel(StatusExplorerAutoTurbo, targetActive, "Automático", "Manual");
 
-                RecordTweak("ExplorerAutoTurbo", targetActive);
                 if (Application.Current.MainWindow is MainWindow mw)
                     mw.ShowInfo("EXPLORER", targetActive
                         ? "Turbo Explorer automático ATIVADO — quando o explorer.exe reiniciar (login/crash), o Kit aplica o F11 re-render sozinho na 1ª pasta aberta. 'Ir direto ao arquivo' continua instantâneo após reboot."
                         : "Turbo Explorer automático DESATIVADO — o F11 só será aplicado manualmente (item ⚡ Turbo Explorer do tray ou Ctrl+F11).");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            finally { _isLoading = false; }
         }
 
         // ── Seção Privacidade & Telemetria (recolhível) ───────────────
@@ -2367,65 +2226,114 @@ namespace KitLugia.GUI.Pages
 
         // ── Top Achados 2025 ──────────────────────────────────────────
 
-        private void ApplyTopAchado(string name, Action apply, Action revert, TextBlock status, System.Windows.Controls.CheckBox chk)
+        private async void ApplyTopAchado(string name, Action apply, Action revert, TextBlock status, System.Windows.Controls.CheckBox chk, Func<bool> verify)
         {
             bool targetActive = chk.IsChecked == true;
-            Task.Run(() => { if (targetActive) apply(); else revert(); });
-            UpdateLabel(status, targetActive, "Aplicado", "Padrão");
-            RecordTweak(name, targetActive);
-            if (Application.Current.MainWindow is MainWindow mw)
-                mw.ShowInfo("TOP ACHADOS", $"{name}: {(targetActive ? "aplicado" : "revertido ao padrão")}");
+            chk.IsEnabled = false;
+            UpdateLabel(status, false, "Processando...", "Processando...");
+            try
+            {
+                await Task.Run(() => { if (targetActive) apply(); else revert(); });
+                bool success = await Task.Run(verify) == targetActive;
+                if (!success)
+                {
+                    bool actualState = await Task.Run(verify);
+                    chk.IsChecked = actualState;
+                    UpdateLabel(status, actualState, "Aplicado", "Padrão");
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(name, "O Windows não confirmou o estado solicitado. A opção visual foi restaurada.");
+                    return;
+                }
+                UpdateLabel(status, targetActive, "Aplicado", "Padrão");
+                RecordTweak(name, targetActive);
+                if (Application.Current.MainWindow is MainWindow mw)
+                    mw.ShowInfo("TOP ACHADOS", $"{name}: {(targetActive ? "aplicado" : "revertido ao padrão")}");
+            }
+            catch (Exception ex)
+            {
+                bool actualState = !targetActive;
+                try { actualState = await Task.Run(verify); }
+                catch (Exception verifyEx)
+                {
+                    Logger.LogWarning("TweaksPage", $"Não foi possível reler {name} após falha: {verifyEx.Message}");
+                }
+                chk.IsChecked = actualState;
+                UpdateLabel(status, actualState, "Aplicado", "Padrão");
+                Logger.LogError("TweaksPage", $"{name}: {ex.Message}");
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError(name, ex.Message);
+            }
+            finally { chk.IsEnabled = true; }
         }
 
         private void ChkSleepStudy_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Sleep Study",
-            () => SystemTweaks.DisableSleepStudy(), () => SystemTweaks.EnableSleepStudy(), StatusSleepStudy, ChkSleepStudy);
+            () => SystemTweaks.DisableSleepStudy(), () => SystemTweaks.EnableSleepStudy(), StatusSleepStudy, ChkSleepStudy,
+            () => SystemTweaks.IsSleepStudyDisabled());
 
         private void ChkNtfsPerf_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("NTFS Performance",
-            () => SystemTweaks.OptimizeNtfsPerformance(), () => SystemTweaks.RevertNtfsPerformance(), StatusNtfsPerf, ChkNtfsPerf);
+            () => SystemTweaks.OptimizeNtfsPerformance(), () => SystemTweaks.RevertNtfsPerformance(), StatusNtfsPerf, ChkNtfsPerf,
+            () => SystemTweaks.IsNtfsOptimized());
 
         private void ChkFth_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Fault Tolerant Heap",
-            () => SystemTweaks.DisableFaultTolerantHeap(), () => SystemTweaks.EnableFaultTolerantHeap(), StatusFth, ChkFth);
+            () => SystemTweaks.DisableFaultTolerantHeap(), () => SystemTweaks.EnableFaultTolerantHeap(), StatusFth, ChkFth,
+            () => SystemTweaks.IsFthDisabled());
 
         private void ChkRecallAI_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Recall/IA",
-            () => SystemTweaks.DisableWindowsAIAnalysis(), () => SystemTweaks.EnableWindowsAIAnalysis(), StatusRecallAI, ChkRecallAI);
+            () => SystemTweaks.DisableWindowsAIAnalysis(), () => SystemTweaks.EnableWindowsAIAnalysis(), StatusRecallAI, ChkRecallAI,
+            () => SystemTweaks.IsWindowsAIAnalysisDisabled());
 
         private void ChkDeliveryOpt_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Delivery Optimization",
-            () => SystemTweaks.RestrictDeliveryOptimization(), () => SystemTweaks.RevertDeliveryOptimization(), StatusDeliveryOpt, ChkDeliveryOpt);
+            () => SystemTweaks.RestrictDeliveryOptimization(), () => SystemTweaks.RevertDeliveryOptimization(), StatusDeliveryOpt, ChkDeliveryOpt,
+            () => SystemTweaks.IsDeliveryOptimizationRestricted());
 
         private void ChkActivityFeed_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Activity Feed",
-            () => SystemTweaks.DisableActivityFeed(), () => SystemTweaks.EnableActivityFeed(), StatusActivityFeed, ChkActivityFeed);
+            () => SystemTweaks.DisableActivityFeed(), () => SystemTweaks.EnableActivityFeed(), StatusActivityFeed, ChkActivityFeed,
+            () => SystemTweaks.IsActivityFeedDisabled());
 
         private void ChkLaunchTrack_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("App Launch Tracking",
-            () => SystemTweaks.DisableAppLaunchTracking(), () => SystemTweaks.EnableAppLaunchTracking(), StatusLaunchTrack, ChkLaunchTrack);
+            () => SystemTweaks.DisableAppLaunchTracking(), () => SystemTweaks.EnableAppLaunchTracking(), StatusLaunchTrack, ChkLaunchTrack,
+            () => SystemTweaks.IsAppLaunchTrackingDisabled());
 
         private void ChkSpeech_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Fala Online",
-            () => SystemTweaks.DisableOnlineSpeechRecognition(), () => SystemTweaks.EnableOnlineSpeechRecognition(), StatusSpeech, ChkSpeech);
+            () => SystemTweaks.DisableOnlineSpeechRecognition(), () => SystemTweaks.EnableOnlineSpeechRecognition(), StatusSpeech, ChkSpeech,
+            () => SystemTweaks.IsOnlineSpeechRecognitionDisabled());
 
         private void ChkLockCam_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Câmera Lock Screen",
-            () => SystemTweaks.DisableLockScreenCamera(), () => SystemTweaks.EnableLockScreenCamera(), StatusLockCam, ChkLockCam);
+            () => SystemTweaks.DisableLockScreenCamera(), () => SystemTweaks.EnableLockScreenCamera(), StatusLockCam, ChkLockCam,
+            () => SystemTweaks.IsLockScreenCameraDisabled());
 
         private void ChkPerfTrack_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("PerfTrack",
-            () => SystemTweaks.DisablePerfTrack(), () => SystemTweaks.EnablePerfTrack(), StatusPerfTrack, ChkPerfTrack);
+            () => SystemTweaks.DisablePerfTrack(), () => SystemTweaks.EnablePerfTrack(), StatusPerfTrack, ChkPerfTrack,
+            () => SystemTweaks.IsPerfTrackDisabled());
 
         private void ChkExperiment_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Experimentação MS",
-            () => SystemTweaks.DisableExperimentation(), () => SystemTweaks.EnableExperimentation(), StatusExperiment, ChkExperiment);
+            () => SystemTweaks.DisableExperimentation(), () => SystemTweaks.EnableExperimentation(), StatusExperiment, ChkExperiment,
+            () => SystemTweaks.IsExperimentationDisabled());
 
         private void ChkRsop_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("RSoP Logging",
-            () => SystemTweaks.DisableRsopLogging(), () => SystemTweaks.EnableRsopLogging(), StatusRsop, ChkRsop);
+            () => SystemTweaks.DisableRsopLogging(), () => SystemTweaks.EnableRsopLogging(), StatusRsop, ChkRsop,
+            () => SystemTweaks.IsRsopLoggingDisabled());
 
         private void ChkWmp_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Telemetria WMP",
-            () => SystemTweaks.DisableWmpTelemetry(), () => SystemTweaks.EnableWmpTelemetry(), StatusWmp, ChkWmp);
+            () => SystemTweaks.DisableWmpTelemetry(), () => SystemTweaks.EnableWmpTelemetry(), StatusWmp, ChkWmp,
+            () => SystemTweaks.IsWmpTelemetryDisabled());
 
         private void ChkMaintenance_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Manutenção Automática",
-            () => SystemTweaks.ConfigureAutomaticMaintenance(), () => SystemTweaks.RevertAutomaticMaintenance(), StatusMaintenance, ChkMaintenance);
+            () => SystemTweaks.ConfigureAutomaticMaintenance(), () => SystemTweaks.RevertAutomaticMaintenance(), StatusMaintenance, ChkMaintenance,
+            () => SystemTweaks.IsAutomaticMaintenanceConfigured());
 
         private void ChkStorageSense_Click(object sender, RoutedEventArgs e) => ApplyTopAchado("Storage Sense",
-            () => SystemTweaks.DisableStorageSense(), () => SystemTweaks.EnableStorageSense(), StatusStorageSense, ChkStorageSense);
+            () => SystemTweaks.DisableStorageSense(), () => SystemTweaks.EnableStorageSense(), StatusStorageSense, ChkStorageSense,
+            () => SystemTweaks.IsStorageSenseDisabled());
 
         private async void ChkReserveStorage_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
+            if (!_loadCompleted)
+            {
+                // Operacao em andamento: devolve o switch ao estado anterior.
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             try
             {
                 bool disable = ChkReserveStorage.IsChecked == true;
@@ -2434,44 +2342,82 @@ namespace KitLugia.GUI.Pages
                 var (ok, msg) = await Task.Run(() => disable
                     ? SystemTweaks.DisableReservedStorage()
                     : SystemTweaks.EnableReservedStorage());
-                ChkReserveStorage.IsEnabled = true;
-                if (ok)
+                bool actual = await Task.Run(SystemTweaks.IsReservedStorageDisabled);
+                if (ok && actual == disable)
                 {
-                    UpdateLabel(StatusReserveStorage, disable, "Liberado", "Reservado");
-                    RecordTweak("Reserved Storage", disable);
+                    ChkReserveStorage.IsChecked = actual;
+                    UpdateLabel(StatusReserveStorage, actual, "Liberado", "Reservado");
+                    RecordTweak("Reserved Storage", actual);
                     if (Application.Current.MainWindow is MainWindow mw) mw.ShowInfo("RESERVED STORAGE", msg);
                 }
                 else
                 {
                     // reverte o checkbox visual se falhou
-                    ChkReserveStorage.IsChecked = !disable;
-                    UpdateLabel(StatusReserveStorage, !disable, "Liberado", "Reservado");
-                    if (Application.Current.MainWindow is MainWindow mw) mw.ShowError("RESERVED STORAGE", msg);
+                    ChkReserveStorage.IsChecked = actual;
+                    UpdateLabel(StatusReserveStorage, actual, "Liberado", "Reservado");
+                    if (Application.Current.MainWindow is MainWindow mw) mw.ShowError("RESERVED STORAGE", ok ? "O estado real não corresponde ao solicitado." : msg);
                 }
             }
             catch (Exception ex)
             {
                 Logger.LogWarning("Unknown", $"ReservedStorage: {ex.Message}");
+                try
+                {
+                    bool actual = await Task.Run(SystemTweaks.IsReservedStorageDisabled);
+                    ChkReserveStorage.IsChecked = actual;
+                    UpdateLabel(StatusReserveStorage, actual, "Liberado", "Reservado");
+                }
+                catch { Logger.LogWarning("ReservedStorage", "Não foi possível reler o estado após a falha."); }
+                if (Application.Current.MainWindow is MainWindow error) error.ShowError("RESERVED STORAGE", ex.Message);
             }
-            finally { _isLoading = false; }
+            finally { ChkReserveStorage.IsEnabled = true; }
         }
 
         // ── Manter Tweaks Apos Reboot ──────────────────────────────────
 
-        private void ChkMaintainTweaks_Click(object sender, RoutedEventArgs e)
+        private async void ChkMaintainTweaks_Click(object sender, RoutedEventArgs e)
         {
             bool enabled = ChkMaintainTweaks.IsChecked == true;
-            TweakRegistry.SetMaintained(enabled);
-            if (enabled)
+            // Salvar todos os estados percorre dezenas de chaves: fora da thread de UI
+            // para o clique nao parecer travado.
+            ChkMaintainTweaks.IsEnabled = false;
+            try
             {
-                TweakRegistry.SaveAllTweakStates();
-                if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowSuccess("TWEAKS", "Estados dos tweaks salvos. Serão verificados e reaplicados a cada inicialização.");
+                bool salvo = await Task.Run(() => TweakRegistry.SetMaintained(enabled));
+                if (!salvo)
+                {
+                    ChkMaintainTweaks.IsChecked = !enabled;
+                    if (Application.Current.MainWindow is MainWindow saveError)
+                        saveError.ShowError("TWEAKS", "Não foi possível salvar a preferência de manutenção no Registro. A opção visual foi revertida.");
+                    return;
+                }
+                if (enabled)
+                {
+                    var result = await Task.Run(() => TweakRegistry.SaveAllTweakStates());
+                    if (Application.Current.MainWindow is MainWindow mw)
+                    {
+                        if (result.Failed == 0)
+                            mw.ShowSuccess("TWEAKS", $"{result.Saved} estados salvos. Os tweaks ativos serão verificados e reaplicados a cada inicialização.");
+                        else
+                            mw.ShowInfo("TWEAKS", $"Atenção: {result.Saved} estados salvos; {result.Failed} não puderam ser lidos ou gravados. Consulte o log antes de confiar na manutenção automática.");
+                    }
+                }
+                else
+                {
+                    if (Application.Current.MainWindow is MainWindow mw)
+                        mw.ShowInfo("TWEAKS", "Manutenção automática desativada. Tweaks não serão reaplicados no boot.");
+                }
             }
-            else
+            catch (Exception ex)
             {
+                Logger.LogError("TWEAKS", ex.Message);
+                ChkMaintainTweaks.IsChecked = TweakRegistry.IsMaintained();
                 if (Application.Current.MainWindow is MainWindow mw)
-                    mw.ShowInfo("TWEAKS", "Manutenção automática desativada. Tweaks não serão reaplicados no boot.");
+                    mw.ShowError("TWEAKS", ex.Message);
+            }
+            finally
+            {
+                ChkMaintainTweaks.IsEnabled = true;
             }
         }
 
@@ -2482,7 +2428,10 @@ namespace KitLugia.GUI.Pages
         private void RecordTweak(string name, bool active)
         {
             if (TweakRegistry.IsMaintained())
-                TweakRegistry.SaveTweakState(name, active);
+            {
+                if (!TweakRegistry.SaveTweakState(name, active))
+                    Logger.LogWarning("Tweaks", $"Não foi possível persistir o estado de {name}.");
+            }
         }
     }
 }

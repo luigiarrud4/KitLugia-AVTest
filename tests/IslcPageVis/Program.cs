@@ -145,8 +145,8 @@ foreach (var n in new[] { "TxtIslcThreshold", "TxtIslcFreeThreshold", "TxtIslcMi
         catch { }
         Check("RAM total lida para a formula", ramMB > 0, ramMB + " MB");
 
-        long esperadoStandby = Math.Clamp(ramMB / 8, 1024, 16384);
-        long esperadoLivre = Math.Clamp(ramMB / 16, 512, 4096);
+        long esperadoStandby = Math.Max(1024, ramMB / 8);
+        long esperadoLivre = Math.Max(512, ramMB / 16);
         int esperadoIntervalo = ramMB <= 16 * 1024 ? 60 : ramMB <= 64 * 1024 ? 30 : 15;
 
         var svc = new KitLugia.GUI.Services.TrayIconService();
@@ -171,13 +171,28 @@ foreach (var n in new[] { "TxtIslcThreshold", "TxtIslcFreeThreshold", "TxtIslcMi
               svc.IslcMinIntervalSeconds == esperadoIntervalo,
               $"{svc.IslcThresholdMB}/{svc.IslcFreeThresholdMB}/{svc.IslcMinIntervalSeconds}");
 
-        // Desligado = respeita o valor manual
+        // Compatibilidade: mesmo se uma versao antiga tiver salvo AutoTune=false,
+        // a rotina atual migra para o calculo automatico e ignora valores manuais.
         svc.IslcAutoTune = false;
         svc.IslcThresholdMB = 777;
         svc.ApplyIslcAutoTuning();
-        Check("com o automatico DESLIGADO o valor manual e' respeitado", svc.IslcThresholdMB == 777,
-              svc.IslcThresholdMB + " MB");
-        svc.IslcAutoTune = true;
+        Check("o automatico nao pode mais ser desligado", svc.IslcAutoTune &&
+              svc.IslcThresholdMB == esperadoStandby,
+              $"Auto={svc.IslcAutoTune}, standby={svc.IslcThresholdMB} MB");
+
+        // A escala continua crescendo em maquinas com mais de 128 GB: sem tetos fixos.
+        foreach (long ramGB in new long[] { 4, 8, 16, 32, 64, 128, 256 })
+        {
+            long sampleMB = ramGB * 1024;
+            long standbyCalc = KitLugia.GUI.Services.TrayIconService.CalculateIslcThresholdMB(sampleMB);
+            long freeCalc = KitLugia.GUI.Services.TrayIconService.CalculateIslcFreeThresholdMB(sampleMB);
+            int intervalCalc = KitLugia.GUI.Services.TrayIconService.CalculateIslcMinIntervalSeconds(sampleMB);
+            Check($"formula escala para {ramGB} GB",
+                  standbyCalc == Math.Max(1024, sampleMB / 8) &&
+                  freeCalc == Math.Max(512, sampleMB / 16) &&
+                  intervalCalc == (sampleMB <= 16 * 1024 ? 60 : sampleMB <= 64 * 1024 ? 30 : 15),
+                  $"standby={standbyCalc} MB, livre={freeCalc} MB, intervalo={intervalCalc}s");
+        }
 
         // UI: os campos aparecem preenchidos e TRAVADOS no modo automatico
         try
@@ -194,6 +209,9 @@ foreach (var n in new[] { "TxtIslcThreshold", "TxtIslcFreeThreshold", "TxtIslcMi
             Check("com o automatico ligado os campos ficam SOMENTE LEITURA",
                   t1?.IsReadOnly == true && t2?.IsReadOnly == true && t3?.IsReadOnly == true,
                   $"{t1?.IsReadOnly}/{t2?.IsReadOnly}/{t3?.IsReadOnly}");
+            Check("o calculo automatico e obrigatorio na interface",
+                  chkAuto?.IsChecked == true && chkAuto?.IsEnabled == false,
+                  $"checked={chkAuto?.IsChecked}, enabled={chkAuto?.IsEnabled}");
         }
         catch (Exception ex)
         {

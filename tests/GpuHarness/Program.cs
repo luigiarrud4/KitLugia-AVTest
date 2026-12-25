@@ -42,6 +42,24 @@ internal static class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         Console.WriteLine("=== Medicoes de GPU (aba Desempenho) ===");
 
+        // O valor bruto permanece visível, mas uma leitura congelada deve ser
+        // identificada como N/D e voltar ao estado normal quando variar.
+        Console.WriteLine("\n== 0) Saúde da leitura térmica da CPU ==");
+        var tempHealth = new CpuTemperatureHealthTracker(TimeSpan.FromSeconds(45));
+        var tempStart = DateTime.UtcNow;
+        Check(tempHealth.Observe(28.0, tempStart) == CpuTemperatureHealthState.Updating,
+              "primeira leitura válida inicia como atualizando");
+        Check(tempHealth.Observe(28.0, tempStart.AddSeconds(44)) == CpuTemperatureHealthState.Updating,
+              "leitura constante ainda não é marcada antes do limite");
+        Check(tempHealth.Observe(28.0, tempStart.AddSeconds(46)) == CpuTemperatureHealthState.Unchanged,
+              "leitura constante por 45s é classificada como sem atualização");
+        Check(tempHealth.Observe(28.5, tempStart.AddSeconds(47)) == CpuTemperatureHealthState.Updating,
+              "mudança de temperatura restaura o estado de atualização");
+        Check(tempHealth.Observe(null, tempStart.AddSeconds(48)) == CpuTemperatureHealthState.Unavailable,
+              "falha/ausência de leitura é classificada como N/D");
+        Check(tempHealth.Observe(29.0, tempStart.AddSeconds(49)) == CpuTemperatureHealthState.Updating,
+              "sensor que volta a responder reinicia o rastreamento");
+
         // ─────────────────────────────────────────────────────────────────
         // 1) CORE: DXGI enumera os adaptadores
         // ─────────────────────────────────────────────────────────────────
@@ -55,6 +73,13 @@ internal static class Program
             Check(d.VendorId != 0, $"[{d.Name}] o VendorId nao e zero");
             Check(Regex.IsMatch(d.LuidKey, @"^luid_0x[0-9A-F]{8}_0x[0-9A-F]{8}$"),
                   $"[{d.Name}] a chave LUID tem o formato de PDH ({d.LuidKey})");
+            bool nativeTemperatureAvailable = GpuTemperatureReader.TryRead(d, out double nativeTemperature);
+            Console.WriteLine(nativeTemperatureAvailable
+                ? $"      D3DKMT temperature={nativeTemperature:F1} °C"
+                : "      D3DKMT temperature indisponível neste driver/adaptador");
+            if (nativeTemperatureAvailable)
+                Check(nativeTemperature is > 0 and <= 200,
+                      $"[{d.Name}] D3DKMT retornou temperatura plausível ({nativeTemperature:F1} °C)");
         }
         if (dxgi.Count == 0) { Console.WriteLine("== FIM (sem GPU) =="); return 1; }
 
@@ -70,6 +95,11 @@ internal static class Program
             Console.WriteLine($"      driver={a.DriverVersion} | data={a.DriverDate} | directx={a.DirectXVersion}");
             Console.WriteLine($"      pci={a.PciLocation}");
             Console.WriteLine($"      vram={a.VramTotalBytes} ({a.VramTotalBytes / 1073741824.0:F2} GiB) | reservada={a.ReservedBytes} | temp={a.TemperatureC}");
+            Check(a.LuidHigh == dxgi[a.Index].LuidHigh && a.LuidLow == dxgi[a.Index].LuidLow,
+                  $"[{a.Name}] preservou o LUID DXGI para D3DKMT");
+            if (GpuTemperatureReader.TryRead(dxgi[a.Index], out double nativeTemperature))
+                Check(Math.Abs(a.TemperatureC - nativeTemperature) < 0.11,
+                      $"[{a.Name}] GpuMetrics prioriza D3DKMT ({a.TemperatureC:F1} °C vs {nativeTemperature:F1} °C)");
             Check(!string.IsNullOrWhiteSpace(a.Name) && a.Name != "—", $"[{a.Name}] o adaptador tem nome comercial");
             Check(a.DriverVersion != "—", $"[{a.Name}] tem versao de driver ({a.DriverVersion})");
             Check(a.DriverDate != "—", $"[{a.Name}] tem data de driver ({a.DriverDate})");
@@ -79,6 +109,18 @@ internal static class Program
             Check(a.DirectXVersion.StartsWith("12 (FL ", StringComparison.OrdinalIgnoreCase),
                   $"[{a.Name}] tem versao do DirectX com feature level ({a.DirectXVersion})");
         }
+
+        // ─────────────────────────────────────────────────────────────────
+        // 2.1) DASHBOARD: snapshot geral usa os mesmos coletores térmicos
+        // ─────────────────────────────────────────────────────────────────
+        Console.WriteLine("\n== 2.1) DashboardManager: snapshot térmico compartilhado ==");
+        var dashboard = new KitLugia.Core.DashboardManager()
+            .GetSystemSnapshotAsync().GetAwaiter().GetResult();
+        Console.WriteLine($"  Dashboard CPU={dashboard.CpuTemp:F1} °C | GPU={dashboard.GpuTemp:F1} °C");
+        Check(dashboard.GpuTemp > 0 && dashboard.GpuTemp <= 200,
+              $"Dashboard recebeu temperatura da GPU ({dashboard.GpuTemp:F1} °C)");
+        Check(Math.Abs(dashboard.GpuTemp - ads[0].TemperatureC) <= 1.0,
+              $"Dashboard e GpuMetrics usam a mesma fonte térmica ({dashboard.GpuTemp:F1} °C vs {ads[0].TemperatureC:F1} °C)");
 
         // ─────────────────────────────────────────────────────────────────
         // 3) CORE: PDH (engines + VRAM em uso) com a chave LUID do DXGI
@@ -349,6 +391,31 @@ internal static class Program
         }
         Console.WriteLine($"  linha do DirectX: \"{dx}\"");
         Check(dx.Contains("12.2"), $"a linha do DirectX chegou a \"12 (FL 12.2)\" (dxdiag) — obtido: \"{dx}\"");
+
+        // Força 50 amostras reais pela mesma rotina usada pela janela, mantendo o
+        // dispatcher ativo para validar também o texto e a cor renderizados.
+        Console.WriteLine("\n== 5.1) CPU: amostragem real da janela por 50s ==");
+        var updatePerf = janela.GetType().GetMethod("UpdatePerformanceGraphsSafe", BindingFlags.NonPublic | BindingFlags.Instance);
+        Check(updatePerf != null, "a rotina real de atualização de desempenho foi localizada");
+        for (int i = 0; i < 50 && updatePerf != null; i++)
+        {
+            try { updatePerf.Invoke(janela, null); } catch { }
+            Pump(1000);
+        }
+
+        // O número deve continuar visível, com N/D e cinza após 45s sem variação.
+        var cpuTempLabel = Campo(janela, "TxtCpuTemp") as TextBlock;
+        var cpuTempHealth = NativeMetricsHelper.CpuTemperatureHealth;
+        string cpuTempLabelText = cpuTempLabel?.Text ?? "";
+        Console.WriteLine($"  temperatura CPU: \"{cpuTempLabelText}\" | saúde={cpuTempHealth}");
+        Check(cpuTempLabel != null, "o indicador de temperatura CPU existe na barra do Task Manager");
+        Check(cpuTempHealth == CpuTemperatureHealthState.Unchanged,
+              $"a leitura ACPI fixa foi detectada após a amostragem contínua ({cpuTempHealth})");
+        Check(Regex.IsMatch(cpuTempLabelText, @"\d+(?:[.,]\d+)?\s*°C") && cpuTempLabelText.Contains("N/D"),
+              $"a leitura congelada preserva o número e acrescenta N/D (\"{cpuTempLabelText}\")");
+        var tempBrush = cpuTempLabel?.Foreground as System.Windows.Media.SolidColorBrush;
+        Check(tempBrush != null && Math.Max(tempBrush.Color.R, Math.Max(tempBrush.Color.G, tempBrush.Color.B)) < 220,
+              "a leitura sem atualização usa texto cinza em vez da cor normal/temperatura");
 
         // ── 4.4) Prova VISUAL: print da janela real (card + painel) ──────
         try

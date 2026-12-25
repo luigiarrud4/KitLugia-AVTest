@@ -41,7 +41,30 @@ namespace KitLugia.Core
         {
             if (string.IsNullOrWhiteSpace(CleanValue)) return false;
             if (CleanValue.Contains('%') && CleanValue.IndexOf('%') < CleanValue.LastIndexOf('%')) return true;
-            try { return Directory.Exists(ExpandedValue); }
+            try
+            {
+                // Directory.Exists retorna false tanto para pasta removida quanto
+                // para volume/rede temporariamente indisponível. Nunca apagar do
+                // PATH uma entrada de USB, unidade mapeada ou UNC só porque o
+                // dispositivo/share está desconectado neste instante.
+                if (ExpandedValue.StartsWith("\\\\", StringComparison.Ordinal)) return true;
+
+                string? root = Path.GetPathRoot(ExpandedValue);
+                if (!string.IsNullOrEmpty(root))
+                {
+                    try
+                    {
+                        var drive = new DriveInfo(root);
+                        if (drive.DriveType == DriveType.Network || drive.DriveType == DriveType.Removable)
+                            return true;
+                        try { if (!drive.IsReady) return true; }
+                        catch { return true; }
+                    }
+                    catch { return true; } // não conseguir consultar a unidade = preservar
+                }
+
+                return Directory.Exists(ExpandedValue);
+            }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
     }

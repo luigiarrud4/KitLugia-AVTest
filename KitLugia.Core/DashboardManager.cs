@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
+using KitLugia.Core.TaskManager;
 
 namespace KitLugia.Core
 {
@@ -95,6 +96,8 @@ namespace KitLugia.Core
                 }
                 catch { Logger.LogWarning("Dashboard", "GPU registry falhou"); }
 
+                var temperatures = ReadTemperatureSnapshot(gpuName);
+
                 // SO: ProductName + DisplayVersion + build do registry
                 string osName = ReadOsDisplayName();
 
@@ -121,9 +124,9 @@ namespace KitLugia.Core
                 return new SystemStats(
                     CpuName: cpuName,
                     CpuLoad: cpuLoad,
-                    CpuTemp: 0,
+                    CpuTemp: temperatures.CpuTemp,
                     GpuName: gpuName,
-                    GpuTemp: 0,
+                    GpuTemp: temperatures.GpuTemp,
                     GpuVramUsed: gpuVram,
                     RamUsed: ramUsed,
                     RamTotal: ramTotal,
@@ -374,13 +377,15 @@ namespace KitLugia.Core
 
                     double ramUsed = ramTotal - ramFree;
 
-                    // Retorna o objeto (Nota: Temps ficam 0 pois WMI nativo não lê sensores térmicos com precisão)
+                    var temperatures = ReadTemperatureSnapshot(gpuName);
+
+                    // Temperaturas vêm dos mesmos coletores compartilhados do KitTaskManager.
                     return new SystemStats(
                         CpuName: cpuName,
                         CpuLoad: cpuLoad,
-                        CpuTemp: 0,
+                        CpuTemp: temperatures.CpuTemp,
                         GpuName: gpuName,
-                        GpuTemp: 0,
+                        GpuTemp: temperatures.GpuTemp,
                         GpuVramUsed: gpuVram, // Mostramos o total da placa aqui na verdade, ou 0
                         RamUsed: ramUsed,
                         RamTotal: ramTotal,
@@ -395,6 +400,31 @@ namespace KitLugia.Core
                     return new SystemStats("Erro WMI", 0, 0, "Erro WMI", 0, 0, 0, 0, "Erro", TimeSpan.Zero, new List<StorageInfo>());
                 }
             });
+        }
+
+        /// <summary>Temperaturas compartilhadas pelo Dashboard, TaskManager e páginas de hardware.</summary>
+        private static (float CpuTemp, float GpuTemp) ReadTemperatureSnapshot(string gpuName)
+        {
+            float cpuTemp = 0, gpuTemp = 0;
+            try
+            {
+                double? value = NativeMetricsHelper.GetCpuTemperatureC();
+                if (value is > 0 and < 200) cpuTemp = (float)value.Value;
+            }
+            catch { }
+
+            try
+            {
+                var adapters = GpuMetrics.GetAdapters();
+                var adapter = adapters.FirstOrDefault(a =>
+                    !string.IsNullOrWhiteSpace(gpuName) && GpuMetrics.NamesMatch(a.Name, gpuName))
+                    ?? adapters.FirstOrDefault();
+                if (adapter != null && adapter.TemperatureC > 0 && adapter.TemperatureC <= 200)
+                    gpuTemp = (float)adapter.TemperatureC;
+            }
+            catch { }
+
+            return (cpuTemp, gpuTemp);
         }
 
         // ════════════════════════════════════════════════════════════════════

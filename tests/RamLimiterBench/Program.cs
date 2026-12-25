@@ -81,6 +81,27 @@ internal static class Program
                   src.Contains("TrimLogWindow = TimeSpan.FromMinutes(30)"),
                   "sem inundar o log durante ciclos repetidos");
 
+            Check("Inicialização não executa limpeza global de RAM",
+                !src.Contains("RunSafetyProfiler") &&
+                !src.Contains("MemoryOptimizer.Optimize(MemoryOptimizer.CleaningMode.Leve)"),
+                "auto-limpeza só age pelo limiar/cooldown configurados, não durante o startup");
+
+            Check("Trim Firemin legado não altera processos em segundo plano",
+                !src.Contains("ApplyFireminOptimizations") &&
+                !src.Contains("private void ApplyFireminOptimizations"),
+                "evita prioridade VERY_LOW e limites de Working Set sem restauração por PID");
+
+            int growthStart = src.IndexOf("private void DetectAbnormalProcessGrowth()", StringComparison.Ordinal);
+            int growthEnd = growthStart < 0 ? -1 : src.IndexOf("private readonly object _boostLock", growthStart, StringComparison.Ordinal);
+            string growthBlock = growthStart >= 0 && growthEnd > growthStart ? src[growthStart..growthEnd] : "";
+            Check("Detector de crescimento é somente observacional",
+                growthBlock.Contains("ProcessGrowthSample") &&
+                growthBlock.Contains("CreationTimeUtcTicks") &&
+                !growthBlock.Contains("EmptyWorkingSet") &&
+                !growthBlock.Contains("SetProcessMemoryPriority") &&
+                !growthBlock.Contains("SetProcessWorkingSetSizeEx"),
+                "acompanha PID/instância e alerta sem alterar memória ou prioridade de terceiros");
+
             int applyLimitsStart = src.IndexOf("private void ApplyProcessRamLimits()", StringComparison.Ordinal);
             int adaptiveStart = applyLimitsStart < 0 ? -1 : src.IndexOf("if (limit.AdaptiveMode)", applyLimitsStart, StringComparison.Ordinal);
             int adaptiveEnd = adaptiveStart < 0 ? -1 : src.IndexOf("else if (limit.AdaptivePressureActive)", adaptiveStart, StringComparison.Ordinal);
@@ -113,6 +134,21 @@ internal static class Program
                 directBlock.Contains("foreach (var proc in processes)") &&
                 directBlock.Contains("EmptyWorkingSet(he)"),
                 "esvazia todas as instâncias do executável, sem piso ou seleção individual");
+            Check("Cooldown do Direto é independente do backoff do Governador",
+                src.Contains("limit.DirectMode ? directIntervalPassed : governorCooldownPassed") &&
+                src.Contains("now - limit.LastDirectAttemptTime") &&
+                src.Contains("Math.Max(2000, _ramLimiterIntervalMs)"),
+                "Direto respeita seu intervalo configurado (mínimo 2 s), sem esperar 5–20 s do Cérebro");
+            Check("Direto valida PID + CreationTime no mesmo handle antes do trim",
+                directBlock.Contains("IsSameProcessInstance(he, proc)") &&
+                src.Contains("GetProcessTimes(") &&
+                src.Contains("DateTime.FromFileTimeUtc(creationFileTime)"),
+                "não aplica EmptyWorkingSet a um PID reciclado entre enumeração e abertura");
+            Check("Tentativa Direta malsucedida não consome o último trim válido",
+                directBlock.Contains("LastDirectAttemptTime = now") &&
+                directBlock.Contains("if (limpos.Count > 0)") &&
+                directBlock.Contains("LastTrimTime = now"),
+                "falhas de acesso são tentadas novamente no intervalo, sem registrar falso trim");
 
             Check("Seletor prioriza PIDs acima do piso, mas mantém fallback para subprocessos menores",
                 src.Contains("GetProcessTrimCandidates") &&
@@ -132,6 +168,52 @@ internal static class Program
                 adaptiveSource.Contains("process.StartTime"), "protege contra PID reciclado");
             Check("Notificação nativa de baixa memória", adaptiveSource.Contains("CreateMemoryResourceNotification") &&
                 adaptiveSource.Contains("QueryMemoryResourceNotification"), "consulta o estado sinalizado pelo Windows");
+            Check("Amostras antigas do RAM Limiter são podadas",
+                adaptiveSource.Contains("PruneStaleProcessStateOccasionally") &&
+                adaptiveSource.Contains("SampledAtUtc < cutoff") &&
+                adaptiveSource.Contains("AddMinutes(-2)"),
+                "PIDs transitórios não ficam retidos indefinidamente em Samples");
+            Check("Estados adaptativos de processos encerrados são descartados",
+                adaptiveSource.Contains("Process.GetProcessById(pair.Key)") &&
+                adaptiveSource.Contains("RemoveStaleProcessState(pair)") &&
+                adaptiveSource.Contains("ICollection<KeyValuePair<int, AppliedState>>"),
+                "não acumula entradas de processos mortos nem mantém PID reciclado");
+
+            Check("Update e Restore adaptativos s?o serializados por PID",
+                adaptiveSource.Contains("lock (PidLocks[(int)((uint)pid % (uint)PidLocks.Length)])") &&
+                adaptiveSource.Contains("lock (PidLocks[(int)((uint)pair.Key % (uint)PidLocks.Length)])") &&
+                adaptiveSource.Contains("private static void RestorePidCore"),
+                "Update, RestorePid e poda usam o mesmo lock stripe por PID");
+            Check("Poda adaptativa n?o remove estado concorrente",
+                adaptiveSource.Contains("private static void RemoveStaleProcessState") &&
+                adaptiveSource.Contains("if (!((ICollection<KeyValuePair<int, AppliedState>>)Applied).Remove(pair)) return;"),
+                "a poda bloqueia por PID e s? remove a refer?ncia observada");
+
+            int captureBaselineStart = src.IndexOf("private static ProBalanceProcessBaseline? CaptureEngineProcessBaseline", StringComparison.Ordinal);
+            int restoreBaselineStart = src.IndexOf("private static void RestoreEngineProcess", captureBaselineStart, StringComparison.Ordinal);
+            int baselineClassStart = src.IndexOf("public sealed class ProBalanceProcessBaseline", StringComparison.Ordinal);
+            int baselineClassEnd = src.IndexOf("public class ProcessRamLimit", baselineClassStart, StringComparison.Ordinal);
+            string captureBaselineBlock = captureBaselineStart >= 0 && restoreBaselineStart > captureBaselineStart
+                ? src[captureBaselineStart..restoreBaselineStart] : "";
+            string restoreBaselineBlock = restoreBaselineStart >= 0 && baselineClassStart > restoreBaselineStart
+                ? src[restoreBaselineStart..baselineClassStart] : "";
+            string baselineClassBlock = baselineClassStart >= 0 && baselineClassEnd > baselineClassStart
+                ? src[baselineClassStart..baselineClassEnd] : "";
+            Check("ProBalance captura e restaura sob lock do limite",
+                captureBaselineBlock.Contains("lock (limit.ProBalanceBaselineLock)") &&
+                restoreBaselineBlock.Contains("lock (limit.ProBalanceBaselineLock)"),
+                "captura/substitui??o e restaura??o n?o intercalam no mesmo limite");
+            Check("ProBalance remove somente a refer?ncia processada",
+                src.Contains("TryRemoveProBalanceBaseline(limit, proc.Id, existing)") &&
+                restoreBaselineBlock.Contains("TryRemoveProBalanceBaseline(limit, pair.Key, pair.Value)") &&
+                src.Contains("ICollection<System.Collections.Generic.KeyValuePair<int, ProBalanceProcessBaseline>>"),
+                "baseline novo n?o ? removido por uma opera??o antiga");
+            Check("ProBalance valida baseline ap?s TryAdd e mant?m campos init-only",
+                captureBaselineBlock.Contains("captured.CreationTimeUtcTicks == creationTicks") &&
+                baselineClassBlock.Contains("CreationTimeUtcTicks { get; init; }") &&
+                baselineClassBlock.Contains("PriorityClass { get; init; }") &&
+                baselineClassBlock.Contains("MemoryPriority { get; init; }"),
+                "retorno de captura pertence ? mesma inst?ncia e os valores s?o imut?veis ap?s init");
 
             Check("Ciclo dos três modos", src.Contains("ProcessRamMode.Direct => ProcessRamMode.Governor") &&
                 src.Contains("ProcessRamMode.Governor => ProcessRamMode.Adaptive") &&
@@ -142,6 +224,110 @@ internal static class Program
             var uiSource = File.Exists(uiPath) ? File.ReadAllText(uiPath) : "";
             Check("Modo novo identificado em azul na UI", uiSource.Contains("Color.FromRgb(55, 134, 255)") &&
                 uiSource.Contains("ADAPTATIVO"), "ícone azul e texto do modo");
+            Check("Alertas de RAM respeitam Warning/Danger configurados",
+                uiSource.Contains("tray?.MemoryWarningLevel") && uiSource.Contains("tray?.MemoryDangerLevel"),
+                "cores e rótulos do Monitor de RAM usam os mesmos níveis da tela avançada");
+
+            var optimizationPath = Path.Combine(Path.GetDirectoryName(srcPath)!, "..", "Pages", "OptimizationPage.xaml.cs");
+            var optimizationSource = File.Exists(optimizationPath) ? File.ReadAllText(optimizationPath) : "";
+            Check("Slider de auto-limpeza grava a fonte de verdade", optimizationSource.Contains("SetAutoCleanThresholdPercent(value)"),
+                "mantém TraySettings\\Threshold e AdvancedRamClean\\AutoReductLimit sincronizados");
+            Check("Padrão de auto-limpeza alinhado à tela avançada", src.Contains("_autoCleanThresholdPercent = 80"),
+                "instalação limpa inicia em 80%, compatível com o comportamento 2.0.66");
+            Check("Auto-clean dispara ao cruzar o limite", src.Contains("bool crossedThreshold = aboveThreshold && wasAboveThreshold == 0") &&
+                src.Contains("crossedThreshold || repeatIntervalElapsed"),
+                "a primeira amostra acima do percentual escolhido não espera o intervalo de repetição");
+            Check("Auto-clean tenta novamente se outra limpeza estiver ocupada", src.Contains("else if (crossedThreshold)") &&
+                src.Contains("Interlocked.Exchange(ref _autoCleanWasAboveThreshold, 0)"),
+                "um disparo recusado pelo lock não é perdido; tenta no próximo ciclo");
+
+            var advancedSettingsPath = Path.Combine(Path.GetDirectoryName(srcPath)!, "..", "Pages", "AdvancedRamCleanSettingsPage.xaml.cs");
+            var advancedSettingsSource = File.Exists(advancedSettingsPath) ? File.ReadAllText(advancedSettingsPath) : "";
+            Check("Falha ao salvar configurações avançadas não vira falso sucesso",
+                advancedSettingsSource.Contains("Task<bool> SaveSettingsAsync()") &&
+                advancedSettingsSource.Contains("if (!await SaveSettingsAsync())") &&
+                advancedSettingsSource.Contains("return false;"),
+                "a UI só confirma e navega depois de persistência confirmada");
+            Check("Leitura do Registro avançado tem fallback por valor",
+                advancedSettingsSource.Contains("ReadRegistryInt") &&
+                advancedSettingsSource.Contains("_isCleanedUp) return"),
+                "valores inesperados não invalidam toda a configuração e unload não atualiza a página morta");
+
+            var coreMemoryPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(srcPath)!, "..", "..", "KitLugia.Core", "MemoryOptimizer.cs"));
+            var coreMemorySource = File.Exists(coreMemoryPath) ? File.ReadAllText(coreMemoryPath) : "";
+            Check("Motor Core lê cada opção avançada com fallback isolado",
+                coreMemorySource.Contains("ReadAdvancedSetting") &&
+                coreMemorySource.Contains("WorkingSet: ReadAdvancedSetting") &&
+                !coreMemorySource.Contains("Convert.ToInt32(key?.GetValue"),
+                "um valor corrompido do Registro não reativa todas as opções por fallback global");
+            Check("Serviço Tray carrega níveis avançados sem cast global frágil",
+                src.Contains("ReadIntSetting(ramKey, \"AutoReductLimit\"") &&
+                src.Contains("ReadIntSetting(ramKey, \"WarningLevel\""),
+                "threshold e alertas continuam independentes mesmo com valor de Registro inválido");
+
+            var advancedXamlPath = Path.Combine(Path.GetDirectoryName(srcPath)!, "..", "Pages", "AdvancedRamCleanSettingsPage.xaml");
+            var advancedXamlSource = File.Exists(advancedXamlPath) ? File.ReadAllText(advancedXamlPath) : "";
+            Check("Descrições das operações avançadas refletem o motor atual",
+                advancedXamlSource.Contains("reconcilia") && advancedXamlSource.Contains("FlushFileBuffers") &&
+                !advancedXamlSource.Contains("Opção desativada."),
+                "Registry Cache e Modified File Cache não são mais descritos como inativos");
+
+            var latencyPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(srcPath)!, "..", "..", "KitLugia.Core", "TaskManager", "LatencyMonitor.cs"));
+            var latencySource = File.Exists(latencyPath) ? File.ReadAllText(latencyPath) : "";
+            int previousSnapshotAssignment = latencySource.IndexOf("_prevHardFaults = curHf", StringComparison.Ordinal);
+            int perPidDeltaAssignment = latencySource.IndexOf("deltaByPid[p.Pid] = delta", StringComparison.Ordinal);
+            Check("Taxa de hard faults por processo usa amostra anterior",
+                perPidDeltaAssignment >= 0 && previousSnapshotAssignment > perPidDeltaAssignment &&
+                latencySource.Contains("hf.PerSec = rateByPid.TryGetValue") &&
+                latencySource.Contains("sampleElapsedSeconds"),
+                "o delta usa a amostra anterior e o tempo real entre snapshots; a UI não fica zerada");
+            Check("Hard faults não misturam PIDs reciclados e histórico é limitado",
+                latencySource.Contains("CreationTimeFiletime != p.CreationTimeFiletime") &&
+                latencySource.Contains("_hfByProc.Count > 512") &&
+                latencySource.Contains("_prevHardFaults.Clear()") &&
+                !latencySource.Contains("hf.Total = p.HardFaults"),
+                "reconhece nova instância, reinicia baseline ao retomar, limita histórico e não soma contadores anteriores à sessão");
+
+            int applyPriorityStart = src.IndexOf("private static bool ApplyMemPriority", StringComparison.Ordinal);
+            int applyPriorityEnd = src.IndexOf("private static System.Diagnostics.Process[] GetProcessTrimCandidates", applyPriorityStart, StringComparison.Ordinal);
+            string applyPriorityBlock = applyPriorityStart >= 0 && applyPriorityEnd > applyPriorityStart
+                ? src[applyPriorityStart..applyPriorityEnd] : "";
+            Check("Prioridade só é considerada aplicada quando todos os PIDs tiveram sucesso",
+                applyPriorityBlock.Contains("allSucceeded") && applyPriorityBlock.Contains("allSucceeded = false") &&
+                applyPriorityBlock.Contains("return allSucceeded"),
+                "falha parcial mantém o estado pendente para retry no próximo ciclo");
+
+            int releaseCeilingStart = src.IndexOf("private static bool ReleaseWorkingSetCeilings", StringComparison.Ordinal);
+            int releaseCeilingEnd = src.IndexOf("private static void ClearGovernorCpuSamples", releaseCeilingStart, StringComparison.Ordinal);
+            string releaseCeilingBlock = releaseCeilingStart >= 0 && releaseCeilingEnd > releaseCeilingStart
+                ? src[releaseCeilingStart..releaseCeilingEnd] : "";
+            Check("Teto de Working Set só é liberado após sucesso em todas as instâncias",
+                releaseCeilingBlock.Contains("allRestored") && releaseCeilingBlock.Contains("!allRestored"),
+                "restauração parcial não apaga o estado do grupo e será tentada novamente");
+
+            int ramLimitsStart = src.IndexOf("private void ApplyProcessRamLimits()", StringComparison.Ordinal);
+            int ramLimitsEnd = src.IndexOf("private static bool ReleaseWorkingSetCeiling", ramLimitsStart, StringComparison.Ordinal);
+            string ramLimitsBlock = ramLimitsStart >= 0 && ramLimitsEnd > ramLimitsStart
+                ? src[ramLimitsStart..ramLimitsEnd] : "";
+            Check("Foreground restaura prioridade e teto antes de pausar o limiter",
+                ramLimitsBlock.Contains("if (anyForeground && !limit.AdaptiveMode)") &&
+                ramLimitsBlock.Contains("ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL)") &&
+                ramLimitsBlock.Contains("ReleaseWorkingSetCeilings(processes, limit)"),
+                "o app não fica com prioridade VERY_LOW/teto antigo quando ganha foco");
+            Check("Grupo sem processos limpa estado e amostras do Governador",
+                ramLimitsBlock.Contains("limit.MemPriorityApplied = false") &&
+                ramLimitsBlock.Contains("limit.WorkingSetCeilingApplied = false") &&
+                ramLimitsBlock.Contains("ClearGovernorCpuSamples(limit.ProcessName)"),
+                "nova instância não herda flags/counters da geração anterior");
+
+            int removeLimitStart = src.IndexOf("public bool RemoveProcessRamLimit", StringComparison.Ordinal);
+            int removeLimitEnd = src.IndexOf("/// <summary>", removeLimitStart + 1, StringComparison.Ordinal);
+            string removeLimitBlock = removeLimitStart >= 0 && removeLimitEnd > removeLimitStart
+                ? src[removeLimitStart..removeLimitEnd] : "";
+            Check("Remoção do limite preserva configuração se restauração falhar",
+                removeLimitBlock.Contains("if (!restored)") && removeLimitBlock.Contains("existing.Enabled = false") &&
+                removeLimitBlock.Contains("return false"),
+                "mantém o limite desativado para retry em vez de descartar estado pendente");
         }
 
         Console.WriteLine();

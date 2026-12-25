@@ -49,7 +49,7 @@
 
                     <Separator Background="{DynamicResource CardBorder}"/>
 
-                    <!-- TCP NonBestEffortLimit -->
+                    <!-- QoS Packet Scheduler: Limit reservable bandwidth -->
                     <Grid Margin="20">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -59,14 +59,14 @@
                         </Grid.ColumnDefinitions>
                         <Button Grid.Column="0" Background="Transparent" BorderThickness="0" Width="30" Height="30" Cursor="Help" Margin="0,0,10,0" ToolTipService.InitialShowDelay="0" ToolTipService.ShowDuration="20000" Template="{StaticResource IconButtonTemplate}">
                             <Button.ToolTip>
-                                <ToolTip Content="Define NonBestEffortLimit=0 para desabilitar a limita&#xE7;&#xE3;o de QoS. Permite que aplica&#xE7;&#xF5;es usem toda a largura de banda dispon&#xED;vel sem restri&#xE7;&#xF5;es."/>
+                                <ToolTip Content="Habilita a pol&#xED;tica 'Limitar largura de banda reserv&#xE1;vel' e define o limite em 0%. Isso zera a parcela que o Agendador de Pacotes pode reservar para solicita&#xE7;&#xF5;es QoS; n&#xE3;o desativa o componente QoS nem garante aumento de velocidade."/>
                             </Button.ToolTip>
                             <TextBlock Text="&#x2139;&#xFE0F;" FontSize="16" Foreground="{DynamicResource AccentColor}" Opacity="0.6"/>
                             
                         </Button>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="TCP NonBestEffortLimit (0)" FontSize="16" Foreground="White"/>
-                            <TextBlock Text="Desativa limite de QoS para melhor throughput." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
+                            <TextBlock Text="QoS — largura de banda reservável (0%)" FontSize="16" Foreground="White"/>
+                            <TextBlock Text="Habilita a política e define em 0% a reserva máxima do Agendador de Pacotes." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
                         </StackPanel>
                         <TextBlock x:Name="StatusTcpNonBestEffort" Text="Verificando..." Grid.Column="2" VerticalAlignment="Center" Margin="0,0,20,0" Foreground="Gray" FontWeight="SemiBold"/>
                         <CheckBox x:Name="ChkTcpNonBestEffort" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkTcpNonBestEffort_Click"/>

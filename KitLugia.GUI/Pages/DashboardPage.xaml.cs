@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -718,7 +718,10 @@ namespace KitLugia.GUI.Pages
                 UseExtremeProfile = ChkExtremeVisuals.IsChecked == true
             };
 
-            if (ChkTurboShutdown.IsChecked == true)
+            // ToggleFastShutdown inverte o estado atual: so chama quando o checkbox
+            // pede para ativar e o tweak ainda nao esta aplicado (antes, clicar duas
+            // vezes com a caixa marcada DESLIGAVA o turbo shutdown).
+            if (ChkTurboShutdown.IsChecked == true && !SystemTweaks.IsFastShutdownEnabled())
             {
                 SystemTweaks.ToggleFastShutdown();
             }
@@ -783,6 +786,10 @@ namespace KitLugia.GUI.Pages
                 var regPath = gpuInfos[index].RegPath;
                 if (!string.IsNullOrWhiteSpace(regPath))
                     settings.TargetGpuRegPath = regPath;
+                // PnP e' a identidade usada pela TweaksPage: o orchestrator grava a VRAM
+                // por SetVramTweakForGpu (confere o registro e persiste a preferencia individual).
+                if (!string.IsNullOrWhiteSpace(gpuInfos[index].PnpDeviceId))
+                    settings.TargetGpuPnpDeviceId = gpuInfos[index].PnpDeviceId;
             }
 
             // Mapear VRAM
@@ -1237,25 +1244,21 @@ namespace KitLugia.GUI.Pages
 
         private void BtnAtivarTodosCriador_Click(object sender, RoutedEventArgs e)
         {
-            // ATIVADOS: check = ativar
-            if (ChkCrBgApps.IsChecked != true) ChkCrBgApps.IsChecked = true;
-            if (ChkCrDiag.IsChecked != true) ChkCrDiag.IsChecked = true;
-            if (ChkCrGameBar.IsChecked != true) ChkCrGameBar.IsChecked = true;
-            if (ChkCrGdi.IsChecked != true) ChkCrGdi.IsChecked = true;
-            if (ChkCrNdu.IsChecked != true) ChkCrNdu.IsChecked = true;
-            if (ChkCrPcie.IsChecked != true) ChkCrPcie.IsChecked = true;
-            if (ChkCrBing.IsChecked != true) ChkCrBing.IsChecked = true;
-            if (ChkCrPowerThrottle.IsChecked != true) ChkCrPowerThrottle.IsChecked = true;
-            if (ChkCrVbs.IsChecked != true) ChkCrVbs.IsChecked = true;
-            if (ChkCrDiskTimeout.IsChecked != true) ChkCrDiskTimeout.IsChecked = true;
-            if (ChkCrTurboShutdown.IsChecked != true) ChkCrTurboShutdown.IsChecked = true;
-            if (ChkCrGameBoost.IsChecked != true) ChkCrGameBoost.IsChecked = true;
-            if (ChkCrNoReboot.IsChecked != true) ChkCrNoReboot.IsChecked = true;
-            if (ChkCrAutoStart.IsChecked != true) ChkCrAutoStart.IsChecked = true;
-            if (ChkCrExtremeLatency.IsChecked != true) ChkCrExtremeLatency.IsChecked = true;
-            if (ChkCrFsutil.IsChecked != true) ChkCrFsutil.IsChecked = true;
-            if (ChkCrGameMode.IsChecked != true) ChkCrGameMode.IsChecked = true;
-            if (ChkCrUnpark.IsChecked != true) ChkCrUnpark.IsChecked = true;
+            // Marcar o CheckBox NAO dispara o Click — antes "ATIVAR TODOS" so mudava
+            // o visual e nao aplicava nada. Marca e dispara o handler de cada item.
+            var checks = new System.Windows.Controls.CheckBox[]
+            {
+                ChkCrBgApps, ChkCrDiag, ChkCrGameBar, ChkCrGdi, ChkCrNdu, ChkCrPcie,
+                ChkCrBing, ChkCrPowerThrottle, ChkCrVbs, ChkCrDiskTimeout,
+                ChkCrTurboShutdown, ChkCrGameBoost, ChkCrNoReboot, ChkCrAutoStart,
+                ChkCrExtremeLatency, ChkCrFsutil, ChkCrGameMode, ChkCrUnpark
+            };
+            foreach (var chk in checks)
+            {
+                if (chk == null) continue;
+                if (chk.IsChecked != true) chk.IsChecked = true;
+                chk.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            }
         }
 
         /// <summary>Sincroniza os checkboxes da coluna direita com o estado real do
@@ -1266,12 +1269,19 @@ namespace KitLugia.GUI.Pages
         {
             try
             {
+                // Application.Current.MainWindow e um DispatcherObject: precisa ser lido
+                // na thread de UI ANTES do Task.Run (le-lo la dentro lanca
+                // InvalidOperationException "thread diferente").
+                bool? gameBarFromTray = (Application.Current.MainWindow as MainWindow)?.TrayService?.GameBarPresenceWriterDisabled;
+
                 // Estas consultas leem varias chaves do Registro; não devem bloquear
                 // a thread de layout durante a primeira apresentação do Dashboard.
                 var state = await Task.Run(() => (
                     BgApps: SystemTweaks.IsBackgroundAppsDisabled(),
-                    Diag: SystemTweaks.IsDiagTrackDisabled(),
-                    GameBar: SystemTweaks.IsGameBarDisabled(),
+                    Diag: SystemTweaks.IsDiagnosticServicesDisabled(),
+                    GameBar: gameBarFromTray
+                             ?? (!File.Exists(Path.Combine(Environment.SystemDirectory, "GameBarPresenceWriter.exe"))
+                                 && File.Exists(Path.Combine(Environment.SystemDirectory, "GameBarPresenceWriter.exe.bak"))),
                     Gdi: SystemTweaks.IsGdiScalingDisabled(),
                     Pcie: SystemTweaks.IsPcieLinkStatePowerManagementDisabled(),
                     Bing: SystemTweaks.IsBingDisabled(),
@@ -1315,18 +1325,24 @@ namespace KitLugia.GUI.Pages
 
         private void ChkCrDiag_Click(object sender, RoutedEventArgs e)
         {
+            // Mesmo comando do toggle "Serviços de Diagnóstico" da TweaksPage (DPS/Wdi).
             if (ChkCrDiag.IsChecked == true)
-                SystemTweaks.DisableDiagTrack();
+                SystemTweaks.DisableDiagnosticServices();
             else
-                SystemTweaks.EnableDiagTrack();
+                SystemTweaks.EnableDiagnosticServices();
         }
 
         private void ChkCrGameBar_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrGameBar.IsChecked == true)
-                SystemTweaks.DisableGameBar();
+            // O rotulo fala do GameBarPresenceWriter.exe: usa o mesmo caminho da pagina
+            // GameBoost (renomeia .exe -> .bak e restaura), nao o antigo DisableGameBar
+            // que mexia em Game Mode/GameDVR.
+            bool disable = ChkCrGameBar.IsChecked == true;
+            var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
+            if (tray != null)
+                tray.SetGameBarPresenceWriterDisabled(disable);
             else
-                SystemTweaks.EnableGameBar();
+                Logger.LogWarning("DashboardTweaks", "TrayService indisponivel para GameBarPresenceWriter");
         }
 
         private void ChkCrGdi_Click(object sender, RoutedEventArgs e)
@@ -1371,10 +1387,15 @@ namespace KitLugia.GUI.Pages
 
         private void ChkCrVbs_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrVbs.IsChecked == true)
-                SystemTweaks.DisableVBSCodeIntegrity();
-            else
-                SystemTweaks.EnableVBSCodeIntegrity();
+            // Mesmo ajuste do toggle de VBS da TweaksPage (DeviceGuard\EnableVirtualizationBasedSecurity).
+            // SetVbsEnabled e' deterministico: so grava quando o estado real difere do pedido.
+            bool wantDisabled = ChkCrVbs.IsChecked == true;
+            if (wantDisabled != !SystemTweaks.IsVbsEnabled())
+            {
+                var result = SystemTweaks.SetVbsEnabled(!wantDisabled);
+                if (!result.Success)
+                    Logger.LogWarning("DashboardTweaks", $"VBS: {result.Message}");
+            }
         }
 
         private void ChkCrDiskTimeout_Click(object sender, RoutedEventArgs e)

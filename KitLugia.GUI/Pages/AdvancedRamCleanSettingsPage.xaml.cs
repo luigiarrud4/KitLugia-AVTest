@@ -11,6 +11,7 @@ namespace KitLugia.GUI.Pages
     public partial class AdvancedRamCleanSettingsPage : Page
     {
         private bool _isSavingSettings;
+        private bool _isCleanedUp;
 
         public AdvancedRamCleanSettingsPage()
         {
@@ -53,6 +54,7 @@ namespace KitLugia.GUI.Pages
 
         public void Cleanup()
         {
+            _isCleanedUp = true;
             Unloaded -= AdvancedRamCleanSettingsPage_Unloaded;
             SliderAutoReductLimit.ValueChanged -= SliderAutoReductLimit_ValueChanged;
             SliderAutoReductInterval.ValueChanged -= SliderAutoReductInterval_ValueChanged;
@@ -69,7 +71,6 @@ namespace KitLugia.GUI.Pages
         
         private void CheckWindowsVersion()
         {
-            var windowsVersion = SystemInfo.GetWindowsVersion();
             var versionString = SystemInfo.GetWindowsVersionString();
             
             Logger.Log($"🖥️ Sistema detectado: {versionString}");
@@ -88,13 +89,6 @@ namespace KitLugia.GUI.Pages
                 ChkCombineLists.IsEnabled = false;
                 Logger.Log("⚠️ Combine Memory Lists desabilitado - não suportado nesta versão do Windows");
             }
-
-
-            // Nao ha comandos estaveis para limpar isoladamente estas duas listas.
-            ChkRegistryCache.IsChecked = false;
-            ChkRegistryCache.IsEnabled = false;
-            ChkModifiedFileCache.IsChecked = false;
-            ChkModifiedFileCache.IsEnabled = false;
         }
         
         private async Task LoadSettingsAsync()
@@ -107,24 +101,26 @@ namespace KitLugia.GUI.Pages
                     if (key == null) return null;
                     return new Dictionary<string, int>
                     {
-                        ["WorkingSet"] = (int)key.GetValue("WorkingSet", 1),
-                        ["SystemFileCache"] = (int)key.GetValue("SystemFileCache", 1),
-                        ["StandbyPriority0"] = (int)key.GetValue("StandbyPriority0", 1),
-                        ["StandbyList"] = (int)key.GetValue("StandbyList", 0),
-                        ["ModifiedList"] = (int)key.GetValue("ModifiedList", 0),
-                        ["CombineLists"] = (int)key.GetValue("CombineLists", 1),
-                        ["RegistryCache"] = (int)key.GetValue("RegistryCache", 1),
-                        ["ModifiedFileCache"] = (int)key.GetValue("ModifiedFileCache", 1),
-                        ["AutoReductLimit"] = (int)key.GetValue("AutoReductLimit", 90),
-                        ["AutoReductInterval"] = (int)key.GetValue("AutoReductInterval", 30),
-                        ["WarningLevel"] = (int)key.GetValue("WarningLevel", 70),
-                        ["DangerLevel"] = (int)key.GetValue("DangerLevel", 90)
+                        ["WorkingSet"] = ReadRegistryInt(key, "WorkingSet", 1),
+                        ["SystemFileCache"] = ReadRegistryInt(key, "SystemFileCache", 1),
+                        ["StandbyPriority0"] = ReadRegistryInt(key, "StandbyPriority0", 1),
+                        ["StandbyList"] = ReadRegistryInt(key, "StandbyList", 0),
+                        ["ModifiedList"] = ReadRegistryInt(key, "ModifiedList", 0),
+                        ["CombineLists"] = ReadRegistryInt(key, "CombineLists", 1),
+                        ["RegistryCache"] = ReadRegistryInt(key, "RegistryCache", 1),
+                        ["ModifiedFileCache"] = ReadRegistryInt(key, "ModifiedFileCache", 1),
+                        ["AutoReductLimit"] = Math.Clamp(ReadRegistryInt(key, "AutoReductLimit", 80), 50, 95),
+                        ["AutoReductInterval"] = Math.Clamp(ReadRegistryInt(key, "AutoReductInterval", 30), 5, 120),
+                        ["WarningLevel"] = Math.Clamp(ReadRegistryInt(key, "WarningLevel", 70), 50, 85),
+                        ["DangerLevel"] = ReadRegistryInt(key, "DangerLevel", 90)
                     };
                 }
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); return null; }
             });
 
-            if (data == null) return;
+            if (data == null || _isCleanedUp) return;
+
+            data["DangerLevel"] = Math.Clamp(data["DangerLevel"], data["WarningLevel"] + 1, 95);
 
             ChkWorkingSet.IsChecked = data["WorkingSet"] == 1;
             ChkSystemFileCache.IsChecked = data["SystemFileCache"] == 1;
@@ -145,7 +141,25 @@ namespace KitLugia.GUI.Pages
             CheckWindowsVersion();
         }
         
-        private async Task SaveSettingsAsync()
+        private static int ReadRegistryInt(Microsoft.Win32.RegistryKey key, string name, int fallback)
+        {
+            try
+            {
+                object? value = key.GetValue(name);
+                return value switch
+                {
+                    int i => i,
+                    long l when l >= int.MinValue && l <= int.MaxValue => (int)l,
+                    string s when int.TryParse(s, System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out int parsed) => parsed,
+                    byte[] b when b.Length == 4 => BitConverter.ToInt32(b, 0),
+                    _ => fallback
+                };
+            }
+            catch { return fallback; }
+        }
+
+        private async Task<bool> SaveSettingsAsync()
         {
             var ws = ChkWorkingSet.IsChecked == true ? 1 : 0;
             var sfc = ChkSystemFileCache.IsChecked == true ? 1 : 0;
@@ -160,11 +174,12 @@ namespace KitLugia.GUI.Pages
             var wl = Math.Clamp((int)SliderWarningLevel.Value, 50, 85);
             var dl = Math.Clamp((int)SliderDangerLevel.Value, wl + 1, 95);
 
-            await Task.Run(() =>
+            bool saved = await Task.Run(() =>
             {
                 try
                 {
-                    using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\AdvancedRamClean");
+                    using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\AdvancedRamClean")
+                        ?? throw new InvalidOperationException("Não foi possível abrir a chave de configurações de RAM.");
                     key.SetValue("WorkingSet", ws);
                     key.SetValue("SystemFileCache", sfc);
                     key.SetValue("StandbyPriority0", spo);
@@ -178,15 +193,20 @@ namespace KitLugia.GUI.Pages
                     key.SetValue("WarningLevel", wl);
                     key.SetValue("DangerLevel", dl);
                     Logger.Log("✅ AdvancedRamCleanSettings: Configurações salvas");
+                    return true;
                 }
                 catch (Exception ex)
                 {
                     Logger.LogError("AdvancedRamCleanSettingsPage.SaveSettings", $"Erro: {ex.Message}");
+                    return false;
                 }
             });
 
+            if (!saved) return false;
+
             if (Application.Current.MainWindow is MainWindow mainWindow)
                 mainWindow.TrayService?.ReloadAdvancedRamSettings();
+            return true;
         }
         
         private void BtnRestoreDefault_Click(object sender, RoutedEventArgs e)
@@ -201,7 +221,7 @@ namespace KitLugia.GUI.Pages
             ChkRegistryCache.IsChecked = true;
             ChkModifiedFileCache.IsChecked = true;
             
-            SliderAutoReductLimit.Value = 90;
+            SliderAutoReductLimit.Value = 80;
             SliderAutoReductInterval.Value = 30;
             SliderWarningLevel.Value = 70;
             SliderDangerLevel.Value = 90;
@@ -245,7 +265,12 @@ namespace KitLugia.GUI.Pages
             _isSavingSettings = true;
             try
             {
-                await SaveSettingsAsync();
+                if (!await SaveSettingsAsync())
+                {
+                    if (Application.Current.MainWindow is MainWindow failedWindow)
+                        failedWindow.ShowError("CONFIGURAÇÕES", "Não foi possível salvar as configurações avançadas de RAM. Verifique o log e tente novamente.");
+                    return;
+                }
                 
                 if (Application.Current.MainWindow is MainWindow mw)
                 {

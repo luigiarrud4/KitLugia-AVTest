@@ -775,8 +775,8 @@ namespace KitLugia.Core
         }
         public static void ApplyLastClickTweak() => Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "LastActiveClick", 1, RegistryValueKind.DWord);
 
-        public static bool IsBingDisabled() => (int?)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 0) == 1;
-        public static void ApplyBingTweak() => Registry.SetValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 1, RegistryValueKind.DWord);
+        public static bool IsBingDisabled() => IsWebSearchDisabled();
+        public static void ApplyBingTweak() => DisableWebSearch();
         public static void ApplyWin10ContextTweak(bool enable)
         {
             try
@@ -815,6 +815,12 @@ namespace KitLugia.Core
 
         public static void ApplyAutoCacheTweak()
         {
+            _ = TryApplyAutoCacheTweak(out _);
+        }
+
+        public static bool TryApplyAutoCacheTweak(out int cacheSizeKb)
+        {
+            cacheSizeKb = 0;
             try
             {
                 using var searcher = new ManagementObjectSearcher("SELECT L2CacheSize FROM Win32_Processor");
@@ -825,13 +831,29 @@ namespace KitLugia.Core
                         var cacheSize = obj["L2CacheSize"];
                         if (cacheSize != null)
                         {
-                            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache", Convert.ToInt64(cacheSize), RegistryValueKind.DWord);
-                            break;
+                            cacheSizeKb = Convert.ToInt32(cacheSize);
+                            if (cacheSizeKb <= 0) return false;
+                            // Cria o caminho completo caso a chave ainda não exista.
+                            using (var memoryKey = Registry.LocalMachine.CreateSubKey(
+                                @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", true))
+                            {
+                                if (memoryKey == null) return false;
+                                memoryKey.SetValue("SecondLevelDataCache", cacheSizeKb, RegistryValueKind.DWord);
+                            }
+                            bool applied = IsSecondLevelDataCacheSet();
+                            if (!applied)
+                                RevertRegistryValue(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache");
+                            return applied;
                         }
                     }
                 }
+                return false;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex)
+            {
+                Logger.LogError("TryApplyAutoCacheTweak", ex.Message);
+                return false;
+            }
         }
 
         public static void ApplyExtremeVisuals()
@@ -894,37 +916,97 @@ namespace KitLugia.Core
         }
 
         public static bool IsVbsEnabled() => (int?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 0) == 1;
-        public static (bool Success, string Message) ToggleVbs()
+        public static (bool Success, string Message) SetVbsEnabled(bool enabled)
         {
             try
             {
-                string p = @"SYSTEM\CurrentControlSet\Control\DeviceGuard";
-                using var k = Registry.LocalMachine.CreateSubKey(p, true);
-                if (k == null) return (false, "Não foi possível acessar a chave do registro.");
-                int nv = (int)(k.GetValue("EnableVirtualizationBasedSecurity", 0) ?? 0) == 1 ? 0 : 1;
-                k.SetValue("EnableVirtualizationBasedSecurity", nv, RegistryValueKind.DWord);
-                return (true, "VBS Alternado. É necessário reiniciar para aplicar as alterações.");
+                const string path = @"SYSTEM\CurrentControlSet\Control\DeviceGuard";
+                using var key = Registry.LocalMachine.CreateSubKey(path, true);
+                if (key == null) return (false, "Não foi possível acessar a chave de VBS no Registro.");
+                key.SetValue("EnableVirtualizationBasedSecurity", enabled ? 1 : 0, RegistryValueKind.DWord);
+                bool actual = Convert.ToInt32(key.GetValue("EnableVirtualizationBasedSecurity", -1)) == 1;
+                if (actual != enabled) return (false, "O Registro não confirmou o estado solicitado para VBS.");
+                return (true, $"VBS {(enabled ? "ativado" : "desativado")}. É necessário reiniciar para aplicar.");
             }
             catch (Exception ex) { return (false, ex.Message); }
         }
 
+        public static (bool Success, string Message) ToggleVbs()
+        {
+            return SetVbsEnabled(!IsVbsEnabled());
+        }
 
-        public static bool IsFastShutdownEnabled() => (string?)Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", "0") == "1";
+
+        private const string ShutdownProfileOwnershipPath = @"Software\KitLugia\Tweaks\ProfileOwnership";
+
+        private static bool? GetShutdownProfileOwnership(string profile)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(ShutdownProfileOwnershipPath, false);
+                return key?.GetValue(profile) is int value ? value == 1 : null;
+            }
+            catch { return null; }
+        }
+
+        private static void SetShutdownProfileOwnership(string profile, bool enabled)
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(ShutdownProfileOwnershipPath);
+            if (key == null) throw new InvalidOperationException("Não foi possível persistir a propriedade do perfil de desligamento.");
+            key.SetValue(profile, enabled ? 1 : 0, RegistryValueKind.DWord);
+        }
+
+        private static bool IsFastShutdownRequested() => GetShutdownProfileOwnership("FastShutdown") == true;
+
+        public static bool IsFastShutdownEnabled()
+        {
+            bool? ownership = GetShutdownProfileOwnership("FastShutdown");
+            if (ownership == false) return false;
+            bool valuesMatch =
+                (string?)Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", null) == "1" &&
+                (string?)Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", null) == "2000" &&
+                (string?)Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", null) == "2000" &&
+                (string?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", null) == "2000";
+            return valuesMatch && ownership != false;
+        }
         public static void ToggleFastShutdown()
         {
             try
             {
                 bool enabled = IsFastShutdownEnabled();
-                string val = enabled ? "0" : "1";
-                string timeout = enabled ? "5000" : "2000"; // 5s standard vs 2s turbo
-
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", val, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", timeout, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", timeout, RegistryValueKind.String);
-
-                // Service Timeout (Aggressive)
-                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", true);
-                key?.SetValue("WaitToKillServiceTimeout", timeout, RegistryValueKind.String);
+                if (!enabled)
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", "1", RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", "2000", RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", "2000", RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", "2000", RegistryValueKind.String);
+                    SetShutdownProfileOwnership("FastShutdown", true);
+                }
+                else
+                {
+                    // Os perfis QuickAppKill e WaitToKillService compartilham estes
+                    // valores. Ao desligar Turbo Shutdown, preserve os campos que ainda
+                    // pertencem a um dos perfis independentes.
+                    bool preserveQuickAppKill = GetShutdownProfileOwnership("QuickAppKill") == true ||
+                        (GetShutdownProfileOwnership("QuickAppKill") == null && IsQuickAppKillApplied());
+                    if (!preserveQuickAppKill)
+                    {
+                        Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", "0", RegistryValueKind.String);
+                        Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", "5000", RegistryValueKind.String);
+                        Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", "5000", RegistryValueKind.String);
+                    }
+                    else
+                    {
+                        Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", "1", RegistryValueKind.String);
+                        Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", "1000", RegistryValueKind.String);
+                        Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", "2000", RegistryValueKind.String);
+                    }
+                    bool preserveWaitToKillService = GetShutdownProfileOwnership("WaitToKillService") == true ||
+                        (GetShutdownProfileOwnership("WaitToKillService") == null && IsWaitToKillServiceOptimized());
+                    if (!preserveWaitToKillService)
+                        Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", "5000", RegistryValueKind.String);
+                    SetShutdownProfileOwnership("FastShutdown", false);
+                }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -1016,48 +1098,134 @@ namespace KitLugia.Core
         }
 
         #region Latency & Timer Tweaks
+        private const string TimerResolutionTweakOwner = "Tweaks.TimerResolution";
+        private const uint TimerResolution1Ms = 1;
+        private const int ProcessPowerThrottling = 4;
+        private const uint ProcessPowerThrottlingIgnoreTimerResolution = 0x2;
+        private static readonly object _timerResolutionSync = new();
+        private static readonly HashSet<string> _timerResolutionOwners = new(StringComparer.Ordinal);
+        private static bool _timerResolutionBackgroundOverrideApplied;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessPowerThrottlingState
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessInformation(
+            IntPtr processHandle, int processInformationClass,
+            ref ProcessPowerThrottlingState processInformation, uint processInformationSize);
+
+        [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod", ExactSpelling = true)]
+        private static extern uint TimeBeginPeriod(uint period);
+
+        [DllImport("winmm.dll", EntryPoint = "timeEndPeriod", ExactSpelling = true)]
+        private static extern uint TimeEndPeriod(uint period);
+
         public static bool IsTimerResolutionOptimized()
         {
-            try
+            lock (_timerResolutionSync)
+                return _timerResolutionOwners.Contains(TimerResolutionTweakOwner);
+        }
+
+        /// <summary>
+        /// Mantem uma unica solicitacao timeBeginPeriod(1) para o processo KitLugia,
+        /// compartilhada por recursos independentes. Evita que GameBoost libere o
+        /// pedido enquanto o toggle da pagina Tweaks ainda depende dele (ou vice-versa).
+        /// </summary>
+        public static (bool Success, string Message) AcquireTimerResolution(string owner)
+        {
+            if (string.IsNullOrWhiteSpace(owner))
+                return (false, "Identificador da solicitação de timer inválido.");
+
+            lock (_timerResolutionSync)
             {
-                var val = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests", 0);
-                return val != null && Convert.ToInt32(val) == 1;
+                if (_timerResolutionOwners.Contains(owner))
+                    return (true, "Solicitação de timer de 1 ms já está ativa para este recurso.");
+
+                if (_timerResolutionOwners.Count == 0)
+                {
+                    uint result = TimeBeginPeriod(TimerResolution1Ms);
+                    if (result != 0)
+                        return (false, $"Windows recusou a solicitação de timer de 1 ms (código {result}).");
+
+                    // Windows 11 pode ignorar timeBeginPeriod quando um processo
+                    // proprietário de janela fica minimizado/ocluído. Opta explicitamente
+                    // por SEMPRE honrar os pedidos deste processo enquanto houver owner.
+                    var powerState = new ProcessPowerThrottlingState
+                    {
+                        Version = 1,
+                        ControlMask = ProcessPowerThrottlingIgnoreTimerResolution,
+                        StateMask = 0
+                    };
+                    _timerResolutionBackgroundOverrideApplied = SetProcessInformation(
+                        GetCurrentProcess(), ProcessPowerThrottling, ref powerState,
+                        (uint)Marshal.SizeOf<ProcessPowerThrottlingState>());
+                    if (!_timerResolutionBackgroundOverrideApplied)
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        Logger.LogWarning("TimerResolution", $"timeBeginPeriod(1) ativo, mas não foi possível desativar a limitação de timer em segundo plano (Win32 {error}).");
+                    }
+                }
+
+                _timerResolutionOwners.Add(owner);
+                return (true, _timerResolutionBackgroundOverrideApplied
+                    ? "Timer de 1 ms ativo no processo KitLugia; o Windows foi configurado para honrar o pedido mesmo com a janela minimizada. Não altera o timer de outros processos ou jogos."
+                    : "Solicitação de timer de 1 ms ativa no processo KitLugia, mas o Windows pode limitá-la quando o app estiver minimizado. Não altera o timer de outros processos ou jogos.");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
+        }
+
+        /// <summary>Libera a solicitação somente quando nenhum recurso do Kit ainda a utiliza.</summary>
+        public static (bool Success, string Message) ReleaseTimerResolution(string owner)
+        {
+            if (string.IsNullOrWhiteSpace(owner))
+                return (false, "Identificador da solicitação de timer inválido.");
+
+            lock (_timerResolutionSync)
+            {
+                if (!_timerResolutionOwners.Contains(owner))
+                    return (true, "Este recurso não mantinha uma solicitação de timer ativa.");
+
+                if (_timerResolutionOwners.Count == 1)
+                {
+                    uint result = TimeEndPeriod(TimerResolution1Ms);
+                    if (result != 0)
+                        return (false, $"Windows não liberou a solicitação de timer (código {result}).");
+
+                    if (_timerResolutionBackgroundOverrideApplied)
+                    {
+                        // Devolve o mecanismo ao comportamento gerenciado pelo Windows.
+                        var powerState = new ProcessPowerThrottlingState { Version = 1 };
+                        if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                            ref powerState, (uint)Marshal.SizeOf<ProcessPowerThrottlingState>()))
+                        {
+                            int error = Marshal.GetLastWin32Error();
+                            Logger.LogWarning("TimerResolution", $"Timer liberado, mas não foi possível restaurar o gerenciamento padrão de throttling (Win32 {error}).");
+                        }
+                        _timerResolutionBackgroundOverrideApplied = false;
+                    }
+                }
+
+                _timerResolutionOwners.Remove(owner);
+                return (true, "Solicitação de timer liberada para este recurso.");
+            }
         }
 
         public static (bool Success, string Message) ToggleTimerResolution()
         {
-            bool alreadyOptimized = IsTimerResolutionOptimized();
             try
             {
-                if (alreadyOptimized)
-                {
-                    // Reverter Registry
-                    using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", true))
-                    {
-                        key?.DeleteValue("GlobalTimerResolutionRequests", false);
-                    }
-                    
-                    // Reverter BCD
-                    SystemUtils.RunExternalProcess("bcdedit", "/deletevalue useplatformclock", true);
-                    SystemUtils.RunExternalProcess("bcdedit", "/deletevalue useplatformtick", true);
-                    SystemUtils.RunExternalProcess("bcdedit", "/deletevalue disabledynamictick", true);
-
-                    return (true, "Timer/Clock revertido para o padrão do Windows.");
-                }
-                else
-                {
-                    // Aplicar Registry
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests", 1, RegistryValueKind.DWord);
-                    
-                    // Aplicar BCD
-                    SystemUtils.RunExternalProcess("bcdedit", "/set useplatformclock no", true);
-                    SystemUtils.RunExternalProcess("bcdedit", "/set useplatformtick no", true);
-                    SystemUtils.RunExternalProcess("bcdedit", "/set disabledynamictick yes", true);
-
-                    return (true, "Otimizações de Baixa Latência (HPET/Timer) aplicadas.");
-                }
+                lock (_timerResolutionSync)
+                    return _timerResolutionOwners.Contains(TimerResolutionTweakOwner)
+                        ? ReleaseTimerResolution(TimerResolutionTweakOwner)
+                        : AcquireTimerResolution(TimerResolutionTweakOwner);
             }
             catch (Exception ex) { return (false, $"Erro ao alternar otimizações: {ex.Message}"); }
         }
@@ -1144,10 +1312,12 @@ namespace KitLugia.Core
             var result = new List<GpuInfo>();
             foreach (var (name, pnpId) in EnumerateRealVideoControllers())
             {
-                // PnP é a fonte primária. Se o slot do driver não expõe essa identidade
-                // (alguns drivers/OEMs), usa a descrição exata; isso também reencontra
-                // a chave criada pela opção CREATE da TweaksPage após o refresh.
-                string? regPath = FindGpuRegistryPathByPnpId(pnpId)
+                // Prioriza o GUID específico da GPU em Control\Video. O GUID só é
+                // aceito após validar DriverDesc/AdapterString em uma subchave existente;
+                // se o slot 0000 estiver ausente, ApplyGpuVramTweak pode recriá-lo com segurança.
+                // O caminho Class continua como fallback canônico via PnP/descrição.
+                string? regPath = FindGpuVideoGuidRegistryPath(name, pnpId)
+                    ?? FindGpuRegistryPathByPnpId(pnpId)
                     ?? FindGpuRegistryPathByDescription(name);
                 result.Add(new GpuInfo(name, regPath, pnpId));
             }
@@ -1277,43 +1447,100 @@ namespace KitLugia.Core
             return null;
         }
 
+        /// <summary>
+        /// Resolve a chave espelho Control\Video\{GUID}\0000. O GUID só é aceito
+        /// quando já existe no registro e pelo menos uma subchave numérica contém
+        /// a identificação exata desta GPU. Assim podemos recriar o slot de configuração
+        /// ausente sem inventar um GUID ou associar a chave a outro adaptador.
+        /// </summary>
+        private static string? FindGpuVideoGuidRegistryPath(string gpuDescription, string? pnpDeviceId)
+        {
+            if (string.IsNullOrWhiteSpace(gpuDescription)) return null;
+            try
+            {
+                const string videoRoot = @"SYSTEM\CurrentControlSet\Control\Video";
+                using var root = Registry.LocalMachine.OpenSubKey(videoRoot);
+                if (root == null) return null;
+
+                foreach (string guid in root.GetSubKeyNames())
+                {
+                    if (!Guid.TryParse(guid.Trim('{', '}'), out _)) continue;
+                    using var guidKey = root.OpenSubKey(guid);
+                    if (guidKey == null) continue;
+
+                    bool belongsToGpu = false;
+                    foreach (string slot in guidKey.GetSubKeyNames())
+                    {
+                        if (!Regex.IsMatch(slot, @"^\d{4}$")) continue;
+                        using var slotKey = guidKey.OpenSubKey(slot);
+                        if (slotKey == null) continue;
+
+                        string? deviceInstance = slotKey.GetValue("DeviceInstance")?.ToString();
+                        string? matchingId = slotKey.GetValue("MatchingDeviceId")?.ToString();
+                        if (!string.IsNullOrWhiteSpace(pnpDeviceId) &&
+                            ((!string.IsNullOrWhiteSpace(deviceInstance) && deviceInstance.Equals(pnpDeviceId, StringComparison.OrdinalIgnoreCase)) ||
+                             (!string.IsNullOrWhiteSpace(matchingId) && pnpDeviceId.StartsWith(matchingId, StringComparison.OrdinalIgnoreCase))))
+                        {
+                            belongsToGpu = true;
+                            break;
+                        }
+
+                        string? description = slotKey.GetValue("DriverDesc")?.ToString();
+                        string? adapter = slotKey.GetValue("HardwareInformation.AdapterString")?.ToString();
+                        if (string.Equals(description, gpuDescription, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(adapter, gpuDescription, StringComparison.OrdinalIgnoreCase))
+                        {
+                            belongsToGpu = true;
+                            break;
+                        }
+                    }
+
+                    // O GUID existente identifica o adaptador; o slot 0000 pode não existir
+                    // ainda. ApplyGpuVramTweak usa CreateSubKey para recriar esse slot sob
+                    // o GUID validado, sem inventar GUIDs ou usar uma chave global.
+                    if (belongsToGpu)
+                        return $@"HKEY_LOCAL_MACHINE\{videoRoot}\{guid}\0000";
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Falha ao resolver GUID de vídeo da GPU '{gpuDescription}': {ex.Message}");
+            }
+            return null;
+        }
+
         public static bool ApplyGpuVramTweak(string regPath, int sizeInMb)
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(regPath) || !regPath.StartsWith(
-                    @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\",
-                    StringComparison.OrdinalIgnoreCase))
+                const string classPrefix = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\";
+                const string videoPrefix = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Video\";
+                bool isClassPath = !string.IsNullOrWhiteSpace(regPath) && regPath.StartsWith(classPrefix, StringComparison.OrdinalIgnoreCase);
+                bool isVideoGuidPath = !string.IsNullOrWhiteSpace(regPath) && regPath.StartsWith(videoPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    Regex.IsMatch(regPath[videoPrefix.Length..], @"^\{[0-9a-fA-F-]{36}\}\\\d{4}$");
+                if (!isClassPath && !isVideoGuidPath)
                     return false;
-                // Extrai o caminho sem o HKEY_LOCAL_MACHINE para o CreateSubKey
+
+                // O caminho foi resolvido por PnP/descrição ou por um GUID Control\Video
+                // já existente e validado contra DriverDesc/AdapterString. CreateSubKey
+                // aqui recria somente o slot de configuração pertencente à GPU identificada.
                 string subPath = regPath.Replace(@"HKEY_LOCAL_MACHINE\", "");
+
+                using var key = sizeInMb > 0
+                    ? Registry.LocalMachine.CreateSubKey(subPath, writable: true)
+                    : Registry.LocalMachine.OpenSubKey(subPath, writable: true);
+                if (key == null) return false;
 
                 if (sizeInMb == -1 || sizeInMb == 0)
                 {
-                    using (var key = Registry.LocalMachine.OpenSubKey(subPath, true))
-                    {
-                        key?.DeleteValue("DedicatedSegmentSize", false);
-                    }
+                    key.DeleteValue("DedicatedSegmentSize", false);
                     Logger.Log($"VRAM Tweak removido em {regPath}");
                     return Registry.GetValue(regPath, "DedicatedSegmentSize", null) == null;
                 }
                 else
                 {
-                    // MUDANÇA AGRESSIVA: CreateSubKey garante que a chave exista se não estiver lá
-                    using (var key = Registry.LocalMachine.CreateSubKey(subPath, true))
-                    {
-                        if (key != null)
-                        {
-                            key.SetValue("DedicatedSegmentSize", sizeInMb, RegistryValueKind.DWord);
-                            Logger.Log($"VRAM Tweak aplicado (AGRESSIVO): {sizeInMb} MB em {regPath}");
-                        }
-                        else
-                        {
-                            // Fallback se o CreateSubKey falhar (ex: permissões, embora raro em admin)
-                            Registry.SetValue(regPath, "DedicatedSegmentSize", sizeInMb, RegistryValueKind.DWord);
-                            Logger.Log($"VRAM Tweak aplicado (SET): {sizeInMb} MB em {regPath}");
-                        }
-                    }
+                    key.SetValue("DedicatedSegmentSize", sizeInMb, RegistryValueKind.DWord);
+                    Logger.Log($"VRAM Tweak aplicado: {sizeInMb} MB em {regPath}");
                 }
 
                 object? written = Registry.GetValue(regPath, "DedicatedSegmentSize", null);
@@ -1337,78 +1564,173 @@ namespace KitLugia.Core
 
         public static void ApplyAutomaticVramTweak()
         {
-            using var primaryGpu = GetPrimaryGpu();
-            if (primaryGpu == null) return;
-
-            // Resolução PNP-first (DeviceInstance/MatchingDeviceId) — a MESMA usada pela
-            // TweaksPage (GetAllGpuInfo). Antes usava só o nome/DriverDesc (fuzzy), que
-            // podia resolver uma chave diferente da lida pela página → tweak "aplicado"
-            // mas mostrado como não aplicado. Fallback mantido para descrição.
-            string? regPath = null;
-            try { regPath = FindGpuRegistryPathByPnpId(primaryGpu["PNPDeviceID"]?.ToString()); }
-            catch { /* fallback abaixo */ }
-            regPath ??= FindGpuRegistryPath(primaryGpu);
-            regPath ??= FindGpuRegistryPathByDescription(primaryGpu["Name"]?.ToString() ?? "");
-            if (string.IsNullOrEmpty(regPath)) return;
-
-            double totalRamGB = SystemUtils.GetTotalSystemRamGB();
-            int sizeToSet = GetRecommendedVramMb(totalRamGB);
-
-            ApplyGpuVramTweak(regPath, sizeToSet);
-
             try
             {
-                string key = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
-                Registry.SetValue(key, "GDIProcessHandleQuota", 10000, RegistryValueKind.DWord);
-                Registry.SetValue(key, "USERProcessHandleQuota", 10000, RegistryValueKind.DWord);
+                var detected = GetAllGpuInfo();
+                double totalRamGB = SystemUtils.GetTotalSystemRamGB();
+                int sizeToSet = GetRecommendedVramMb(totalRamGB);
+                int applied = 0;
+                foreach (var gpu in detected.Where(x => !string.IsNullOrWhiteSpace(x.PnpDeviceId) && !string.IsNullOrWhiteSpace(x.RegPath)))
+                {
+                    if (!ApplyGpuVramTweak(gpu.RegPath!, sizeToSet)) continue;
+                    if (SetVramAdapterPreference(gpu.PnpDeviceId, true, sizeToSet)) applied++;
+                }
+                Logger.Log($"VRAM: ajuste automático aplicado por GUID/PnP em {applied}/{detected.Count} GPU(s).");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha na manutenção de VRAM por GPU: {ex.Message}"); }
+        }
+
+        public static void ApplyMaintainedVramTweaks()
+        {
+            try
+            {
+                var configured = GetConfiguredVramAdapters(migrateLegacy: true);
+                var detected = GetAllGpuInfo();
+                int recommended = GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
+                int applied = 0;
+                foreach (var adapter in configured.Where(x => x.Enabled))
+                {
+                    var gpu = detected.FirstOrDefault(x => x.PnpDeviceId.Equals(adapter.PnpDeviceId, StringComparison.OrdinalIgnoreCase));
+                    if (gpu?.RegPath == null) continue;
+                    if (ApplyGpuVramTweak(gpu.RegPath, adapter.SizeMb > 0 ? adapter.SizeMb : recommended)) applied++;
+                }
+                Logger.Log($"VRAM: manutenção por adaptador GUID/PnP: {applied}/{configured.Count(x => x.Enabled)} aplicados.");
+            }
+            catch (Exception ex) { Logger.Log($"Falha na manutenção de VRAM por GPU: {ex.Message}"); }
+        }
+
+        private const string VramAdaptersRegistryPath = @"Software\KitLugia\Tweaks\VramAdapters";
+
+        private sealed record VramAdapterState(string PnpDeviceId, bool Enabled, int SizeMb);
+
+        private static string GetVramAdapterRegistryName(string pnpDeviceId)
+            => Convert.ToBase64String(Encoding.UTF8.GetBytes(pnpDeviceId)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        private static List<VramAdapterState> GetConfiguredVramAdapters(bool migrateLegacy)
+        {
+            var states = new List<VramAdapterState>();
+            try
+            {
+                using var root = Registry.CurrentUser.OpenSubKey(VramAdaptersRegistryPath);
+                if (root != null)
+                {
+                    foreach (string name in root.GetSubKeyNames())
+                    {
+                        using var key = root.OpenSubKey(name);
+                        string pnp = key?.GetValue("PnpDeviceId")?.ToString() ?? "";
+                        if (string.IsNullOrWhiteSpace(pnp)) continue;
+                        states.Add(new VramAdapterState(pnp,
+                            Convert.ToInt32(key!.GetValue("Enabled", 0)) == 1,
+                            Convert.ToInt32(key.GetValue("SizeMb", 0))));
+                    }
+                }
+
+                // Migração compatível: versões antigas guardavam apenas Vram=1 e aplicavam
+                // em todos os adaptadores. Convertemos esse estado uma única vez para IDs PnP
+                // individuais; nunca substituímos preferências já gravadas por GPU.
+                if (migrateLegacy && states.Count == 0)
+                {
+                    using var legacy = Registry.CurrentUser.OpenSubKey(@"Software\KitLugia\Tweaks");
+                    if (Convert.ToInt32(legacy?.GetValue("Vram", 0) ?? 0) == 1)
+                    {
+                        int recommended = GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
+                        foreach (var gpu in GetAllGpuInfo().Where(x => !string.IsNullOrWhiteSpace(x.PnpDeviceId) && !string.IsNullOrWhiteSpace(x.RegPath)))
+                        {
+                            using var key = Registry.CurrentUser.CreateSubKey($"{VramAdaptersRegistryPath}\\{GetVramAdapterRegistryName(gpu.PnpDeviceId)}");
+                            if (key == null) continue;
+                            key.SetValue("PnpDeviceId", gpu.PnpDeviceId, RegistryValueKind.String);
+                            key.SetValue("Enabled", 1, RegistryValueKind.DWord);
+                            key.SetValue("SizeMb", recommended, RegistryValueKind.DWord);
+                            states.Add(new VramAdapterState(gpu.PnpDeviceId, true, recommended));
+                        }
+                        Logger.Log($"VRAM: estado legado migrado para {states.Count} adaptador(es) identificados por PnP/GUID.");
+                    }
+                }
+            }
+            catch (Exception ex) { Logger.Log($"Falha ao ler preferências de VRAM por GPU: {ex.Message}"); }
+            return states;
+        }
+
+        public static bool SetVramTweakForGpu(string pnpDeviceId, bool enabled, int sizeMb)
+        {
+            if (string.IsNullOrWhiteSpace(pnpDeviceId)) return false;
+            try
+            {
+                var gpu = GetAllGpuInfo().FirstOrDefault(x => x.PnpDeviceId.Equals(pnpDeviceId, StringComparison.OrdinalIgnoreCase));
+                if (gpu?.RegPath == null) return false;
+                int desired = enabled ? (sizeMb > 0 ? sizeMb : GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB())) : 0;
+                object? previousValue = Registry.GetValue(gpu.RegPath, "DedicatedSegmentSize", null);
+                bool registryOk = enabled
+                    ? ApplyGpuVramTweak(gpu.RegPath, desired)
+                    : previousValue == null || ApplyGpuVramTweak(gpu.RegPath, 0);
+                if (!registryOk) return false;
+
+                if (!SetVramAdapterPreference(pnpDeviceId, enabled, desired))
+                {
+                    RestoreVramRegistryValue(gpu.RegPath, previousValue);
+                    return false;
+                }
+
+                // Mantém a chave legada para versões anteriores e para o gate do AutoFix.
+                using var legacy = Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\Tweaks");
+                bool anyEnabled = GetConfiguredVramAdapters(migrateLegacy: false).Any(x => x.Enabled);
+                legacy?.SetValue("Vram", anyEnabled ? 1 : 0, RegistryValueKind.DWord);
+                return true;
+            }
+            catch (Exception ex) { Logger.Log($"Falha ao salvar estado de VRAM para {pnpDeviceId}: {ex.Message}"); return false; }
+        }
+
+        private static bool SetVramAdapterPreference(string pnpDeviceId, bool enabled, int sizeMb)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.CreateSubKey($"{VramAdaptersRegistryPath}\\{GetVramAdapterRegistryName(pnpDeviceId)}");
+                if (key == null) return false;
+                key.SetValue("PnpDeviceId", pnpDeviceId, RegistryValueKind.String);
+                key.SetValue("Enabled", enabled ? 1 : 0, RegistryValueKind.DWord);
+                key.SetValue("SizeMb", enabled ? sizeMb : 0, RegistryValueKind.DWord);
+                bool saved = Convert.ToInt32(key.GetValue("Enabled", -1)) == (enabled ? 1 : 0);
+                if (saved)
+                {
+                    bool anyEnabled = GetConfiguredVramAdapters(migrateLegacy: false).Any(x => x.Enabled);
+                    using var legacy = Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\Tweaks");
+                    legacy?.SetValue("Vram", anyEnabled ? 1 : 0, RegistryValueKind.DWord);
+                }
+                return saved;
+            }
+            catch (Exception ex) { Logger.Log($"Falha ao persistir preferência individual de VRAM: {ex.Message}"); return false; }
+        }
+
+        private static void RestoreVramRegistryValue(string regPath, object? previousValue)
+        {
+            try
+            {
+                if (previousValue == null) ApplyGpuVramTweak(regPath, 0);
+                else ApplyGpuVramTweak(regPath, Convert.ToInt32(previousValue));
+            }
+            catch (Exception ex) { Logger.Log($"Falha ao restaurar DedicatedSegmentSize após erro de persistência: {ex.Message}"); }
         }
 
         public static void RevertVramTweaks()
         {
             try
             {
-                // 1. Limpeza AGRESSIVA na Classe de Vídeo (limpa todas as subchaves 0000, 0001, etc.)
-                string videoClassGuid = "{4d36e968-e325-11ce-bfc1-08002be10318}";
-                string regBase = $@"SYSTEM\CurrentControlSet\Control\Class\{videoClassGuid}";
-                using (var baseKey = Registry.LocalMachine.OpenSubKey(regBase, true))
+                // Mantém o contrato legado de reversão: remove DedicatedSegmentSize de
+                // todos os adaptadores físicos detectados. As preferências por PnP também
+                // são desativadas para que a manutenção automática não volte a aplicá-las.
+                var configured = GetConfiguredVramAdapters(migrateLegacy: true);
+                var detected = GetAllGpuInfo();
+                foreach (var gpu in detected)
                 {
-                    if (baseKey != null)
-                    {
-                        foreach (var subKeyName in baseKey.GetSubKeyNames())
-                        {
-                            if (Regex.IsMatch(subKeyName, @"^\d{4}$"))
-                            {
-                                using (var subKey = baseKey.OpenSubKey(subKeyName, true))
-                                {
-                                    subKey?.DeleteValue("DedicatedSegmentSize", false);
-                                    // Limpa também outros possíveis tweaks antigos conhecidos
-                                    subKey?.DeleteValue("IntegratedGpuWddm", false); 
-                                }
-                            }
-                        }
-                    }
+                    if (!string.IsNullOrWhiteSpace(gpu.RegPath)) ApplyGpuVramTweak(gpu.RegPath, 0);
+                    if (!string.IsNullOrWhiteSpace(gpu.PnpDeviceId))
+                        SetVramAdapterPreference(gpu.PnpDeviceId, false, 0);
                 }
-
-                // 2. Limpeza do Intel GMM (caso tenha sido aplicado por versões antigas ou "quebradas")
-                try
-                {
-                    using (var intelKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Intel", true))
-                    {
-                        intelKey?.DeleteSubKeyTree("GMM", false);
-                    }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
-                // 3. Reverte Quotas (GDI/USER)
-                using (var winKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows", true))
-                {
-                    winKey?.DeleteValue("GDIProcessHandleQuota", false);
-                    winKey?.DeleteValue("USERProcessHandleQuota", false);
-                }
-
-                Logger.Log("Reversão AGRESSIVA de VRAM e Tweaks de GPU concluída.");
+                foreach (var adapter in configured.Where(x => x.Enabled && !detected.Any(g => g.PnpDeviceId.Equals(x.PnpDeviceId, StringComparison.OrdinalIgnoreCase))))
+                    SetVramAdapterPreference(adapter.PnpDeviceId, false, 0);
+                using (var legacy = Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\Tweaks"))
+                    legacy?.SetValue("Vram", 0, RegistryValueKind.DWord);
+                Logger.Log("Reversão VRAM concluída: somente DedicatedSegmentSize removido das chaves de GPU.");
             }
             catch (Exception ex)
             {
@@ -1473,7 +1795,9 @@ namespace KitLugia.Core
                     StartInfo = new ProcessStartInfo
                     {
                         FileName = "bcdedit",
-                        Arguments = "/enum {current}",
+                        // /timeout é uma configuração global do Windows Boot Manager,
+                        // não do carregador do Windows atualmente iniciado.
+                        Arguments = "/enum {bootmgr}",
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         CreateNoWindow = true
@@ -1569,87 +1893,100 @@ namespace KitLugia.Core
         private const string GpuPowerPath = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Power";
 
         // --- FrameQueueMode: 0 = Low Latency ---
-        public static bool IsFrameQueueModeSet() => (int?)Registry.GetValue(GpuSchedulerPath, "FrameQueueMode", 0) == 0;
-        public static void ApplyLowLatencyFrameQueue()
+        // Ausência do valor significa padrão do Windows, não Low Latency.
+        public static bool IsFrameQueueModeSet() => (int?)Registry.GetValue(GpuSchedulerPath, "FrameQueueMode", null) == 0;
+        public static bool ApplyLowLatencyFrameQueue()
         {
             try
             {
                 using var key = Registry.LocalMachine.CreateSubKey(GpuSchedulerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""));
-                key?.SetValue("FrameQueueMode", 0, RegistryValueKind.DWord);
+                if (key == null) return false;
+                key.SetValue("FrameQueueMode", 0, RegistryValueKind.DWord);
+                return IsFrameQueueModeSet();
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao aplicar FrameQueue: {ex.Message}"); return false; }
         }
-        public static void RevertFrameQueue()
+        public static bool RevertFrameQueue()
         {
             try
             {
                 using var key = Registry.LocalMachine.OpenSubKey(GpuSchedulerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""), true);
                 key?.DeleteValue("FrameQueueMode", false);
+                return Registry.GetValue(GpuSchedulerPath, "FrameQueueMode", null) == null;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao reverter FrameQueue: {ex.Message}"); return false; }
         }
 
         // --- EnablePreemption: 1 = Allow GPU preemption ---
         public static bool IsPreemptionEnabled() => (int?)Registry.GetValue(GpuSchedulerPath, "EnablePreemption", 0) == 1;
-        public static void EnableGpuPreemption()
+        public static bool EnableGpuPreemption()
         {
             try
             {
                 using var key = Registry.LocalMachine.CreateSubKey(GpuSchedulerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""));
-                key?.SetValue("EnablePreemption", 1, RegistryValueKind.DWord);
+                if (key == null) return false;
+                key.SetValue("EnablePreemption", 1, RegistryValueKind.DWord);
+                return IsPreemptionEnabled();
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao ativar Preemption: {ex.Message}"); return false; }
         }
-        public static void RevertGpuPreemption()
+        public static bool RevertGpuPreemption()
         {
             try
             {
                 using var key = Registry.LocalMachine.OpenSubKey(GpuSchedulerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""), true);
                 key?.DeleteValue("EnablePreemption", false);
+                return Registry.GetValue(GpuSchedulerPath, "EnablePreemption", null) == null;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao reverter Preemption: {ex.Message}"); return false; }
         }
 
         // --- DisableGpuIdle: 1 = GPU never idles ---
         public static bool IsGpuIdleDisabled() => (int?)Registry.GetValue(GpuSchedulerPath, "DisableGpuIdle", 0) == 1;
-        public static void DisableGpuIdleSchedule()
+        public static bool DisableGpuIdleSchedule()
         {
             try
             {
                 using var key = Registry.LocalMachine.CreateSubKey(GpuSchedulerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""));
-                key?.SetValue("DisableGpuIdle", 1, RegistryValueKind.DWord);
+                if (key == null) return false;
+                key.SetValue("DisableGpuIdle", 1, RegistryValueKind.DWord);
+                return IsGpuIdleDisabled();
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao desativar GPU Idle: {ex.Message}"); return false; }
         }
-        public static void RevertGpuIdleSchedule()
+        public static bool RevertGpuIdleSchedule()
         {
             try
             {
                 using var key = Registry.LocalMachine.OpenSubKey(GpuSchedulerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""), true);
                 key?.DeleteValue("DisableGpuIdle", false);
+                return Registry.GetValue(GpuSchedulerPath, "DisableGpuIdle", null) == null;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao reverter GPU Idle: {ex.Message}"); return false; }
         }
 
         // --- GPU Power Latency: 1 = Priority to latency ---
         public static bool IsGpuPowerLatencySet() => (int?)Registry.GetValue(GpuPowerPath, "Latency", 0) == 1;
-        public static void SetGpuPowerLatency()
+        public static bool SetGpuPowerLatency()
         {
             try
             {
                 using var key = Registry.LocalMachine.CreateSubKey(GpuPowerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""));
-                key?.SetValue("Latency", 1, RegistryValueKind.DWord);
+                if (key == null) return false;
+                key.SetValue("Latency", 1, RegistryValueKind.DWord);
+                return IsGpuPowerLatencySet();
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao aplicar GPU Power Latency: {ex.Message}"); return false; }
         }
-        public static void RevertGpuPowerLatency()
+        public static bool RevertGpuPowerLatency()
         {
             try
             {
                 using var key = Registry.LocalMachine.OpenSubKey(GpuPowerPath.Replace(@"HKEY_LOCAL_MACHINE\", ""), true);
                 key?.DeleteValue("Latency", false);
+                return Registry.GetValue(GpuPowerPath, "Latency", null) == null;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.Log($"Falha ao reverter GPU Power Latency: {ex.Message}"); return false; }
         }
 
         // ============================================================
@@ -1658,13 +1995,63 @@ namespace KitLugia.Core
         private const string GpuDriversPath = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 
         public static bool IsHagsEnabled() => (int?)Registry.GetValue(GpuDriversPath, "HwSchMode", 0) == 2;
-        public static void EnableHags()
+
+        public static (bool Supported, string Message) CheckHagsSupport()
         {
             try
             {
-                Registry.SetValue(GpuDriversPath, "HwSchMode", 2, RegistryValueKind.DWord);
+                if (Environment.OSVersion.Version.Build < 19041)
+                    return (false, "HAGS requer Windows 10 versão 2004 (build 19041) ou mais recente.");
+
+                string temp = Path.Combine(Path.GetTempPath(), $"kitlugia-dxdiag-{Guid.NewGuid():N}.txt");
+                try
+                {
+                    using var process = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = Path.Combine(Environment.SystemDirectory, "dxdiag.exe"),
+                        Arguments = $"/whql:off /t \"{temp}\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    });
+                    if (process == null)
+                        return (false, "Não foi possível consultar o modelo WDDM dos drivers de vídeo (dxdiag timeout).");
+                    if (!process.WaitForExit(45000))
+                    {
+                        try { process.Kill(true); } catch { }
+                        return (false, "A consulta do modelo WDDM excedeu 45 segundos; HAGS não será forçado.");
+                    }
+
+                    string report = File.Exists(temp) ? File.ReadAllText(temp) : string.Empty;
+                    var versions = Regex.Matches(report, @"(?:Driver Model|Modelo de driver):\s*WDDM\s*(\d+)\.(\d+)", RegexOptions.IgnoreCase)
+                        .Select(m => (Major: int.Parse(m.Groups[1].Value), Minor: int.Parse(m.Groups[2].Value)))
+                        .ToList();
+                    if (versions.Count == 0)
+                        return (false, "O dxdiag não informou a versão WDDM. HAGS não será forçado sem confirmar o requisito do driver.");
+                    var physicalGpus = GetAllGpuNames();
+                    if (physicalGpus.Count == 0 || versions.Count < physicalGpus.Count)
+                        return (false, "Não foi possível correlacionar todos os adaptadores físicos com os modelos WDDM do dxdiag. HAGS não será forçado sem validar todas as GPUs.");
+                    if (versions.Any(v => v.Major < 2 || (v.Major == 2 && v.Minor < 7)))
+                        return (false, $"Nem todos os adaptadores atendem ao requisito WDDM 2.7. Modelos encontrados: {string.Join(", ", versions.Select(v => $"{v.Major}.{v.Minor}").Distinct())}.");
+                    return (true, $"Todos os adaptadores físicos detectados atendem ao requisito mínimo WDDM 2.7. Modelos encontrados: {string.Join(", ", versions.Select(v => $"{v.Major}.{v.Minor}").Distinct())}. O suporte final ainda é confirmado pelo Windows/driver após reiniciar.");
+                }
+                finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.LogError("CheckHagsSupport", ex.Message); return (false, $"Falha ao verificar HAGS: {ex.Message}"); }
+        }
+
+        public static (bool Success, string Message) EnableHags()
+        {
+            var support = CheckHagsSupport();
+            if (!support.Supported) return (false, support.Message);
+            try
+            {
+                Registry.SetValue(GpuDriversPath, "HwSchMode", 2, RegistryValueKind.DWord);
+                bool applied = IsHagsEnabled();
+                return (applied, applied
+                    ? $"HAGS solicitado manualmente (HwSchMode=2). {support.Message} Reinicie o Windows para aplicar."
+                    : "O Windows não confirmou HwSchMode=2.");
+            }
+            catch (Exception ex) { Logger.LogError("EnableHags", ex.Message); return (false, ex.Message); }
         }
         public static void RevertHags()
         {
@@ -1734,7 +2121,7 @@ namespace KitLugia.Core
             {
                 int mouse = (int?)Registry.GetValue(MouclassPath, "MouseDataQueueSize", 0) ?? 0;
                 int kbd = (int?)Registry.GetValue(KbdclassPath, "KeyboardDataQueueSize", 0) ?? 0;
-                return mouse >= 200 || kbd >= 200;
+                return mouse >= 200 && kbd >= 200;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -1759,16 +2146,15 @@ namespace KitLugia.Core
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
-        public static bool IsGamingOptimized() => (int?)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "GPU Priority", 0) == 8;
+        public static bool IsGamingOptimized() =>
+            (int?)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\GameBar", "AllowAutoGameMode", 0) == 1 &&
+            (int?)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\GameBar", "AutoGameModeEnabled", 0) == 1;
         public static void ApplyGamingOptimizations()
         {
             try
             {
-                string p = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games";
-                Registry.SetValue(p, "GPU Priority", 8, RegistryValueKind.DWord);
-                Registry.SetValue(p, "Priority", 6, RegistryValueKind.DWord);
-                Registry.SetValue(p, "Scheduling Category", "High", RegistryValueKind.String);
-                Registry.SetValue(p, "SFIO Priority", "High", RegistryValueKind.String);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\GameBar", "AllowAutoGameMode", 1, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, RegistryValueKind.DWord);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -1777,11 +2163,8 @@ namespace KitLugia.Core
         {
             try
             {
-                string p = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games";
-                Registry.SetValue(p, "GPU Priority", 8, RegistryValueKind.DWord);
-                Registry.SetValue(p, "Priority", 2, RegistryValueKind.DWord);
-                Registry.SetValue(p, "Scheduling Category", "Medium", RegistryValueKind.String);
-                Registry.SetValue(p, "SFIO Priority", "Normal", RegistryValueKind.String);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\GameBar", "AllowAutoGameMode", 0, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\GameBar", "AutoGameModeEnabled", 0, RegistryValueKind.DWord);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -1856,17 +2239,23 @@ namespace KitLugia.Core
             try
             {
                 var val = Registry.GetValue(MemMgmtPath2, "ThirdLevelDataCache", 0);
-                return val != null && Convert.ToInt32(val) > 0;
+                int actual = GetCpuInfo().L3CacheKb;
+                return actual > 0 && val != null && Convert.ToInt32(val) == actual;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
 
         public static void ApplyThirdLevelCacheTweak()
         {
+            _ = TryApplyThirdLevelCacheTweak(out _);
+        }
+
+        public static bool TryApplyThirdLevelCacheTweak(out int cacheSizeKb)
+        {
+            cacheSizeKb = 0;
             try
             {
                 // Read actual L3 cache from CPU via WMI
-                int l3CacheKb = 0;
                 using var searcher = new ManagementObjectSearcher("SELECT L3CacheSize FROM Win32_Processor");
                 foreach (ManagementObject obj in searcher.Get().Cast<ManagementObject>())
                 {
@@ -1874,23 +2263,29 @@ namespace KitLugia.Core
                     {
                         if (obj["L3CacheSize"] != null)
                         {
-                            l3CacheKb = Convert.ToInt32(obj["L3CacheSize"]);
-                            break;
+                            cacheSizeKb = Convert.ToInt32(obj["L3CacheSize"]);
+                            if (cacheSizeKb <= 0) return false;
+                            using (var memoryKey = Registry.LocalMachine.CreateSubKey(
+                                MemMgmtPath2.Replace(@"HKEY_LOCAL_MACHINE\", ""), true))
+                            {
+                                if (memoryKey == null) return false;
+                                memoryKey.SetValue("ThirdLevelDataCache", cacheSizeKb, RegistryValueKind.DWord);
+                            }
+                            bool applied = IsThirdLevelCacheSet();
+                            if (!applied) RevertThirdLevelCacheTweak();
+                            if (applied) Logger.Log($"L3 Cache Tweak aplicado: {cacheSizeKb} KB (auto-detectado do CPU)");
+                            return applied;
                         }
                     }
                 }
-
-                if (l3CacheKb > 0)
-                {
-                    Registry.SetValue(MemMgmtPath2, "ThirdLevelDataCache", l3CacheKb, RegistryValueKind.DWord);
-                    Logger.Log($"L3 Cache Tweak aplicado: {l3CacheKb} KB (auto-detectado do CPU)");
-                }
-                else
-                {
-                    Logger.Log("L3 Cache: não detectado via WMI, pulando.");
-                }
+                Logger.Log("L3 Cache: não detectado via WMI, pulando.");
+                return false;
             }
-            catch (Exception ex) { Logger.LogError("ApplyThirdLevelCacheTweak", ex.Message); }
+            catch (Exception ex)
+            {
+                Logger.LogError("TryApplyThirdLevelCacheTweak", ex.Message);
+                return false;
+            }
         }
 
         public static void RevertThirdLevelCacheTweak()
@@ -1934,11 +2329,22 @@ namespace KitLugia.Core
         {
             try
             {
+                int found = 0;
                 foreach (var path in NvidiaPowerMizerPaths)
                 {
-                    var val = Registry.GetValue(path, "PerfLevelSrc", -1);
-                    if (val != null && Convert.ToInt32(val) == 0x2222) return true;
+                    string subPath = path.Replace("HKEY_LOCAL_MACHINE\\", "");
+                    using var key = Registry.LocalMachine.OpenSubKey(subPath, false);
+                    if (key == null || !(key.GetValue("ProviderName")?.ToString() ?? "").Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    found++;
+                    if (key.GetValue("PerfLevelSrc") is not int source || source != 0x2222 ||
+                        key.GetValue("PowerMizerEnable") is not int enabled || enabled != 1 ||
+                        key.GetValue("PowerMizerLevel") is not int level || level != 1 ||
+                        key.GetValue("PowerMizerDefault") is not int defaultLevel || defaultLevel != 1 ||
+                        key.GetValue("PowerMizerDefaultAC") is not int defaultAc || defaultAc != 1)
+                        return false;
                 }
+                return found > 0;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             return false;
@@ -2024,13 +2430,16 @@ namespace KitLugia.Core
         {
             try
             {
-                // Check D3Handoff for NVMe (enables fast resume from D3 power state)
+                int found = 0;
                 foreach (var path in NvMeServicePaths)
                 {
-                    var val = Registry.GetValue($"{path}", "D3Handoff", -1);
-                    if (val != null && Convert.ToInt32(val) == 1) return true;
+                    string subPath = path.Replace(@"HKEY_LOCAL_MACHINE\", "");
+                    using var key = Registry.LocalMachine.OpenSubKey(subPath, false);
+                    if (key == null) continue; // Driver/service ausente nesta versão do Windows.
+                    found++;
+                    if (key.GetValue("D3Handoff") is not int value || value != 1) return false;
                 }
-                return false;
+                return found > 0;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -2040,44 +2449,25 @@ namespace KitLugia.Core
             try
             {
                 // D3Handoff=1: Enable fast D3 power state transitions for NVMe drives
+                int applied = 0;
                 foreach (var path in NvMeServicePaths)
                 {
                     try
                     {
                         string subPath = path.Replace(@"HKEY_LOCAL_MACHINE\", "");
-                        using var key = Registry.LocalMachine.CreateSubKey(subPath, true);
-                        key?.SetValue("D3Handoff", 1, RegistryValueKind.DWord);
+                        using var key = Registry.LocalMachine.OpenSubKey(subPath, true);
+                        if (key == null) continue;
+                        key.SetValue("D3Handoff", 1, RegistryValueKind.DWord);
+                        applied++;
                     }
                     catch { }
                 }
 
-                // Also set device-specific NVMe power management via power settings
-                // NVMe devices use the StorNVMe power management
-                try
-                {
-                    // Set AllowIdle1InD3 for NVMe devices (prevents deep sleep latency)
-                    var pciKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum", true);
-                    if (pciKey != null)
-                    {
-                        foreach (var enumSub in pciKey.GetSubKeyNames())
-                        {
-                            if (!enumSub.StartsWith("PCI", StringComparison.OrdinalIgnoreCase)) continue;
-                            try
-                            {
-                                using var devKey = pciKey.OpenSubKey($@"{enumSub}\Device Parameters", true);
-                                if (devKey?.GetValue("AllowIdle1InD3") != null)
-                                {
-                                    devKey.SetValue("AllowIdle1InD3", 0, RegistryValueKind.DWord);
-                                    Logger.Log($"NVMe: AllowIdle1InD3=0 em {enumSub}");
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-                }
-                catch { }
-
-                Logger.Log("NVMe Latency Tweaks aplicados (D3Handoff=1, AllowIdle1InD3=0)");
+                // A tentativa histórica de escrever AllowIdle1InD3 examinava apenas
+                // Enum\PCI\Device Parameters (sem enumerar instâncias) e não tinha
+                // verificação/reversão. Foi removida por ser inoperante e potencialmente
+                // perigosa; o perfil mantido é exclusivamente D3Handoff.
+                Logger.Log($"NVMe Latency Tweaks aplicados (D3Handoff=1 em {applied} serviço(s) NVMe existente(s)).");
             }
             catch (Exception ex) { Logger.LogError("ApplyNvMeLatencyTweaks", ex.Message); }
         }
@@ -2160,8 +2550,10 @@ namespace KitLugia.Core
         {
             try
             {
-                var val = Registry.GetValue(MemMgmtPath2, "LargeSystemCache", 0);
-                return val != null && Convert.ToInt32(val) == 1;
+                var cache = Registry.GetValue(MemMgmtPath2, "LargeSystemCache", null);
+                var paging = Registry.GetValue(MemMgmtPath2, "DisablePagingExecutive", null);
+                return cache != null && Convert.ToInt32(cache) == 1 &&
+                       paging != null && Convert.ToInt32(paging) == 1;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -2737,7 +3129,9 @@ namespace KitLugia.Core
                 // 2. Otimizar QoS
                 try
                 {
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Psched", "BestEffortLimit", 0, RegistryValueKind.DWord);
+                    // Política QoS Packet Scheduler: "Limit reservable bandwidth".
+                    // A política precisa estar habilitada e o percentual configurado em 0.
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit", 0, RegistryValueKind.DWord);
                     optimizations.Add("QoS otimizado");
                 }
                 catch { optimizations.Add("Falha ao otimizar QoS (continue)"); }
@@ -3283,9 +3677,9 @@ namespace KitLugia.Core
         {
             try
             {
-                var value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", 
-                    "StartupDelayInMSec", 0);
-                return Convert.ToInt32(value) == 0;
+                var value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize",
+                    "StartupDelayInMSec", null);
+                return value != null && Convert.ToInt32(value) == 0;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -3320,18 +3714,22 @@ namespace KitLugia.Core
             {
                 // Keyboard & Mouse Thread Priority (kbdclass & mouclass -> 31)
                 using var kbdKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", true) ?? Registry.LocalMachine.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", true);
+                CaptureTweakOriginals("InputLatency", "Kbdclass", kbdKey, "ThreadPriority");
                 kbdKey.SetValue("ThreadPriority", 31, RegistryValueKind.DWord);
 
                 using var mouKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", true) ?? Registry.LocalMachine.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", true);
+                CaptureTweakOriginals("InputLatency", "Mouclass", mouKey, "ThreadPriority");
                 mouKey.SetValue("ThreadPriority", 31, RegistryValueKind.DWord);
 
                 // Keyboard Latency & Speed
                 using var cpKbdKey = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", true) ?? Registry.CurrentUser.CreateSubKey(@"Control Panel\Keyboard", true);
+                CaptureTweakOriginals("InputLatency", "Keyboard", cpKbdKey, "KeyboardDelay", "KeyboardSpeed");
                 cpKbdKey.SetValue("KeyboardDelay", "0", RegistryValueKind.String);
                 cpKbdKey.SetValue("KeyboardSpeed", "31", RegistryValueKind.String);
 
                 // Mouse Response
                 using var cpMouKey = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", true) ?? Registry.CurrentUser.CreateSubKey(@"Control Panel\Mouse", true);
+                CaptureTweakOriginals("InputLatency", "Mouse", cpMouKey, "MouseHoverTime", "MouseSpeed", "MouseThreshold1", "MouseThreshold2", "MouseTrails", "SnapToDefaultButton");
                 cpMouKey.SetValue("MouseHoverTime", "8", RegistryValueKind.String);
                 cpMouKey.SetValue("MouseSpeed", "0", RegistryValueKind.String);
                 cpMouKey.SetValue("MouseThreshold1", "0", RegistryValueKind.String);
@@ -3341,10 +3739,12 @@ namespace KitLugia.Core
 
                 // Controller Polling Rate
                 using var ctrlKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorSpeed", true) ?? Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorSpeed", true);
+                CaptureTweakOriginals("InputLatency", "CursorSpeed", ctrlKey, "CursorSensitivity", "CursorUpdateInterval");
                 ctrlKey.SetValue("CursorSensitivity", 10000, RegistryValueKind.DWord);
                 ctrlKey.SetValue("CursorUpdateInterval", 1, RegistryValueKind.DWord);
 
                 using var magKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorMagnetism", true) ?? Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorMagnetism", true);
+                CaptureTweakOriginals("InputLatency", "CursorMagnetism", magKey, "VelocityInDIPSPerSecond", "MagnetismUpdateIntervalInMilliseconds");
                 magKey.SetValue("VelocityInDIPSPerSecond", 360, RegistryValueKind.DWord);
                 magKey.SetValue("MagnetismUpdateIntervalInMilliseconds", 16, RegistryValueKind.DWord);
 
@@ -3384,6 +3784,10 @@ namespace KitLugia.Core
                                     using var devParamsKey = deviceKey.OpenSubKey($@"{instanceId}\Device Parameters", true);
                                     if (devParamsKey != null)
                                     {
+                                        string backupId = $"{mainBranch}\\{deviceId}\\{instanceId}\\Device Parameters";
+                                        CaptureTweakOriginals("UsbPower", backupId, devParamsKey,
+                                            "EnhancedPowerManagementEnabled", "AllowIdleIrpInD3", "DeviceSelectiveSuspended",
+                                            "SelectiveSuspendEnabled", "SelectiveSuspendOn", "fid_D1Latency", "fid_D2Latency", "fid_D3Latency");
                                         devParamsKey.SetValue("EnhancedPowerManagementEnabled", 0, RegistryValueKind.DWord);
                                         devParamsKey.SetValue("AllowIdleIrpInD3", 0, RegistryValueKind.DWord);
                                         devParamsKey.SetValue("DeviceSelectiveSuspended", 0, RegistryValueKind.DWord);
@@ -3394,7 +3798,11 @@ namespace KitLugia.Core
                                         devParamsKey.SetValue("fid_D3Latency", 0, RegistryValueKind.DWord);
 
                                         using var wdfKey = devParamsKey.OpenSubKey("WDF", true) ?? devParamsKey.CreateSubKey("WDF", true);
-                                        if (wdfKey != null) wdfKey.SetValue("IdleInWorkingState", 0, RegistryValueKind.DWord);
+                                        if (wdfKey != null)
+                                        {
+                                            CaptureTweakOriginals("UsbPower", backupId + "\\WDF", wdfKey, "IdleInWorkingState");
+                                            wdfKey.SetValue("IdleInWorkingState", 0, RegistryValueKind.DWord);
+                                        }
                                         
                                         modifiedCount++;
                                     }
@@ -3456,6 +3864,9 @@ namespace KitLugia.Core
                 using var dvrLMKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\GameDVR", true) ?? Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\GameDVR", true);
                 dvrLMKey.SetValue("AllowgameDVR", 0, RegistryValueKind.DWord);
 
+                if (!IsGamingLatencyOptimized())
+                    return (false, "A aplicação terminou, mas o Windows não confirmou todos os valores de Gaming Latency.");
+
                 Logger.Log("SLIDE: Parâmetros de Latência de Jogo (Nagle, GPU, GameDVR) aplicados.");
                 return (true, "Sistema ajustado para máxima prioridade de quadros (FPS).");
             }
@@ -3474,14 +3885,22 @@ namespace KitLugia.Core
         {
             try
             {
-                using var kbdKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", false);
-                if (kbdKey != null)
-                {
-                    var val = kbdKey.GetValue("ThreadPriority");
-                    return val != null && Convert.ToInt32(val) >= 30; // Considerando 31 como otimizado
-                }
+                return RegistryDwordEquals(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "ThreadPriority", 31) &&
+                       RegistryDwordEquals(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "ThreadPriority", 31) &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardDelay", "0") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardSpeed", "31") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseHoverTime", "8") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseSpeed", "0") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold1", "0") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold2", "0") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseTrails", "0") &&
+                       RegistryStringEquals(@"HKEY_CURRENT_USER\Control Panel\Mouse", "SnapToDefaultButton", "0") &&
+                       RegistryDwordEquals(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorSpeed", "CursorSensitivity", 10000) &&
+                       RegistryDwordEquals(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorSpeed", "CursorUpdateInterval", 1) &&
+                       RegistryDwordEquals(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorMagnetism", "VelocityInDIPSPerSecond", 360) &&
+                       RegistryDwordEquals(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorMagnetism", "MagnetismUpdateIntervalInMilliseconds", 16);
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.LogWarning("IsInputLatencyOptimized", ex.Message); }
             return false;
         }
 
@@ -3490,21 +3909,35 @@ namespace KitLugia.Core
             try
             {
                 using var kbdKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", true);
-                kbdKey?.SetValue("ThreadPriority", 16, RegistryValueKind.DWord);
+                bool hadBackup = RestoreTweakOriginals("InputLatency", "Kbdclass", kbdKey, "ThreadPriority");
+                if (!hadBackup) kbdKey?.SetValue("ThreadPriority", 16, RegistryValueKind.DWord);
 
                 using var mouKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", true);
-                mouKey?.SetValue("ThreadPriority", 16, RegistryValueKind.DWord);
+                hadBackup = RestoreTweakOriginals("InputLatency", "Mouclass", mouKey, "ThreadPriority");
+                if (!hadBackup) mouKey?.SetValue("ThreadPriority", 16, RegistryValueKind.DWord);
 
                 using var cpKbdKey = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", true);
-                cpKbdKey?.SetValue("KeyboardDelay", "1", RegistryValueKind.String);
-                cpKbdKey?.SetValue("KeyboardSpeed", "31", RegistryValueKind.String);
+                hadBackup = RestoreTweakOriginals("InputLatency", "Keyboard", cpKbdKey, "KeyboardDelay", "KeyboardSpeed");
+                if (!hadBackup)
+                {
+                    cpKbdKey?.SetValue("KeyboardDelay", "1", RegistryValueKind.String);
+                    cpKbdKey?.SetValue("KeyboardSpeed", "31", RegistryValueKind.String);
+                }
 
                 using var cpMouKey = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", true);
-                cpMouKey?.SetValue("MouseHoverTime", "400", RegistryValueKind.String);
-                cpMouKey?.SetValue("MouseSpeed", "1", RegistryValueKind.String);
+                hadBackup = RestoreTweakOriginals("InputLatency", "Mouse", cpMouKey, "MouseHoverTime", "MouseSpeed", "MouseThreshold1", "MouseThreshold2", "MouseTrails", "SnapToDefaultButton");
+                if (!hadBackup)
+                {
+                    cpMouKey?.SetValue("MouseHoverTime", "400", RegistryValueKind.String);
+                    cpMouKey?.SetValue("MouseSpeed", "1", RegistryValueKind.String);
+                }
 
                 using var ctrlKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorSpeed", true);
-                ctrlKey?.SetValue("CursorUpdateInterval", 10, RegistryValueKind.DWord);
+                hadBackup = RestoreTweakOriginals("InputLatency", "CursorSpeed", ctrlKey, "CursorSensitivity", "CursorUpdateInterval");
+                if (!hadBackup) ctrlKey?.SetValue("CursorUpdateInterval", 10, RegistryValueKind.DWord);
+
+                using var magKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Input\Settings\ControllerProcessor\CursorMagnetism", true);
+                RestoreTweakOriginals("InputLatency", "CursorMagnetism", magKey, "VelocityInDIPSPerSecond", "MagnetismUpdateIntervalInMilliseconds");
 
                 Logger.Log("SLIDE: Latência de entrada revertida aos padrões.");
                 return (true, "Latência de entrada restaurada para os padrões do Windows.");
@@ -3516,31 +3949,99 @@ namespace KitLugia.Core
             }
         }
 
+        private static string GetTweakOriginalsPath(string profile, string keyId)
+        {
+            string safeId = Convert.ToHexString(Encoding.UTF8.GetBytes(keyId));
+            return $@"Software\KitLugia\Tweaks\OriginalValues\{profile}\{safeId}";
+        }
+
+        private static void CaptureTweakOriginals(string profile, string keyId, RegistryKey? target, params string[] valueNames)
+        {
+            if (target == null) throw new InvalidOperationException($"Chave de Registro indisponível para backup: {profile}/{keyId}.");
+            using var backup = Registry.CurrentUser.CreateSubKey(GetTweakOriginalsPath(profile, keyId));
+            if (backup == null) throw new InvalidOperationException($"Não foi possível criar backup de {profile}/{keyId}.");
+            if (backup.GetValue("__Captured") is int captured && captured == 1) return;
+
+            foreach (string name in valueNames)
+            {
+                object? original = target.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                bool exists = original != null;
+                backup.SetValue(name + "__Exists", exists ? 1 : 0, RegistryValueKind.DWord);
+                if (!exists) continue;
+                backup.SetValue(name, original!, target.GetValueKind(name));
+                backup.SetValue(name + "__Kind", (int)target.GetValueKind(name), RegistryValueKind.DWord);
+            }
+            backup.SetValue("__Captured", 1, RegistryValueKind.DWord);
+        }
+
+        private static bool RestoreTweakOriginals(string profile, string keyId, RegistryKey? target, params string[] valueNames)
+        {
+            string backupPath = GetTweakOriginalsPath(profile, keyId);
+            using var backup = Registry.CurrentUser.OpenSubKey(backupPath, false);
+            if (backup?.GetValue("__Captured") is not int captured || captured != 1) return false;
+            if (target == null) throw new InvalidOperationException($"Chave de Registro indisponível para restauração: {profile}/{keyId}.");
+
+            foreach (string name in valueNames)
+            {
+                if (backup.GetValue(name + "__Exists") is not int exists) continue;
+                if (exists == 0)
+                {
+                    target.DeleteValue(name, false);
+                    continue;
+                }
+                object? original = backup.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (original == null) continue;
+                int kindValue = (int)(backup.GetValue(name + "__Kind", (int)RegistryValueKind.String) ?? (int)RegistryValueKind.String);
+                target.SetValue(name, original, (RegistryValueKind)kindValue);
+            }
+            backup.Close();
+            Registry.CurrentUser.DeleteSubKeyTree(backupPath, false);
+            return true;
+        }
+
         public static bool IsUsbPowerSavingDisabled()
         {
             try
             {
-                using var enumKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB", false);
-                if (enumKey != null)
+                using var enumKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum", false);
+                if (enumKey == null) return false;
+                int found = 0;
+                foreach (string mainBranch in enumKey.GetSubKeyNames())
                 {
-                    foreach (string deviceId in enumKey.GetSubKeyNames())
+                    using var branchKey = enumKey.OpenSubKey(mainBranch, false);
+                    if (branchKey == null) continue;
+                    foreach (string deviceId in branchKey.GetSubKeyNames())
                     {
-                        using var deviceKey = enumKey.OpenSubKey(deviceId, false);
+                        if (!deviceId.Contains("VID_", StringComparison.OrdinalIgnoreCase)) continue;
+                        using var deviceKey = branchKey.OpenSubKey(deviceId, false);
                         if (deviceKey == null) continue;
                         foreach (string instanceId in deviceKey.GetSubKeyNames())
                         {
                             using var devParamsKey = deviceKey.OpenSubKey($@"{instanceId}\Device Parameters", false);
-                            if (devParamsKey != null)
-                            {
-                                var val = devParamsKey.GetValue("EnhancedPowerManagementEnabled");
-                                if (val != null) return Convert.ToInt32(val) == 0;
-                            }
+                            if (devParamsKey == null) continue;
+                            found++;
+                            if (!UsbDevicePowerValuesMatch(devParamsKey)) return false;
                         }
                     }
                 }
+                return found > 0;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            return false; // Não modificado ou erro
+            catch (Exception ex) { Logger.LogWarning("IsUsbPowerSavingDisabled", ex.Message); return false; }
+        }
+
+        private static bool UsbDevicePowerValuesMatch(RegistryKey key)
+        {
+            try
+            {
+                bool Dword(string name) => key.GetValue(name) is int value && value == 0;
+                bool binary = key.GetValue("SelectiveSuspendEnabled") is byte[] bytes && bytes.Length == 1 && bytes[0] == 0;
+                using var wdf = key.OpenSubKey("WDF", false);
+                return Dword("EnhancedPowerManagementEnabled") && Dword("AllowIdleIrpInD3") &&
+                       Dword("DeviceSelectiveSuspended") && binary && Dword("SelectiveSuspendOn") &&
+                       Dword("fid_D1Latency") && Dword("fid_D2Latency") && Dword("fid_D3Latency") &&
+                       wdf?.GetValue("IdleInWorkingState") is int idle && idle == 0;
+            }
+            catch { return false; }
         }
 
         public static (bool Success, string Message) RevertUsbPowerSaving()
@@ -3566,9 +4067,19 @@ namespace KitLugia.Core
                                     using var devParamsKey = deviceKey.OpenSubKey($@"{instanceId}\Device Parameters", true);
                                     if (devParamsKey != null)
                                     {
-                                        devParamsKey.SetValue("EnhancedPowerManagementEnabled", 1, RegistryValueKind.DWord);
-                                        devParamsKey.SetValue("DeviceSelectiveSuspended", 1, RegistryValueKind.DWord);
-                                        devParamsKey.SetValue("SelectiveSuspendEnabled", new byte[] { 0x01 }, RegistryValueKind.Binary);
+                                        string backupId = $"{mainBranch}\\{deviceId}\\{instanceId}\\Device Parameters";
+                                        bool restored = RestoreTweakOriginals("UsbPower", backupId, devParamsKey,
+                                            "EnhancedPowerManagementEnabled", "AllowIdleIrpInD3", "DeviceSelectiveSuspended",
+                                            "SelectiveSuspendEnabled", "SelectiveSuspendOn", "fid_D1Latency", "fid_D2Latency", "fid_D3Latency");
+                                        if (!restored)
+                                        {
+                                            // Compatibilidade com ajustes antigos sem snapshot original.
+                                            devParamsKey.SetValue("EnhancedPowerManagementEnabled", 1, RegistryValueKind.DWord);
+                                            devParamsKey.SetValue("DeviceSelectiveSuspended", 1, RegistryValueKind.DWord);
+                                            devParamsKey.SetValue("SelectiveSuspendEnabled", new byte[] { 0x01 }, RegistryValueKind.Binary);
+                                        }
+                                        using var wdfKey = devParamsKey.OpenSubKey("WDF", true);
+                                        RestoreTweakOriginals("UsbPower", backupId + "\\WDF", wdfKey, "IdleInWorkingState");
                                         modifiedCount++;
                                     }
                                 }
@@ -4020,15 +4531,58 @@ namespace KitLugia.Core
         {
             try
             {
-                using var prioKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl", false);
-                if (prioKey != null)
-                {
-                    var val = prioKey.GetValue("Win32PrioritySeparation");
-                    return val != null && Convert.ToInt32(val) == 38;
-                }
+                // O perfil só está íntegro quando todos os grupos que existem nesta
+                // instalação refletem o ajuste. Tasks\Games é opcional em algumas
+                // imagens/edições do Windows; não reprovar máquinas sem essa chave.
+                const string priorityPath = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl";
+                const string profilePath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+                const string gamesPath = profilePath + @"\Tasks\Games";
+                const string dwmPath = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM";
+                const string gameConfigPath = @"HKEY_CURRENT_USER\System\GameConfigStore";
+                const string capturePath = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR";
+                const string gameDvrPolicyPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\GameDVR";
+
+                if (!RegistryDwordEquals(priorityPath, "Win32PrioritySeparation", 38) ||
+                    !RegistryDwordEquals(profilePath, "NetworkThrottlingIndex", -1) ||
+                    !RegistryDwordEquals(profilePath, "SystemResponsiveness", 0) ||
+                    !RegistryDwordEquals(dwmPath, "Composition", 1) ||
+                    !RegistryDwordEquals(dwmPath, "Animations", 0) ||
+                    !RegistryDwordEquals(dwmPath, "EnableAeroPeek", 0) ||
+                    !RegistryDwordEquals(dwmPath, "OverlayTestMode", 5) ||
+                    !RegistryDwordEquals(gameConfigPath, "GameDVR_Enabled", 0) ||
+                    !RegistryDwordEquals(capturePath, "AppCaptureEnabled", 0) ||
+                    !RegistryDwordEquals(gameDvrPolicyPath, "AllowgameDVR", 0))
+                    return false;
+
+                using var gamesKey = Registry.LocalMachine.OpenSubKey(gamesPath.Replace("HKEY_LOCAL_MACHINE\\", ""), false);
+                return gamesKey == null ||
+                    RegistryDwordEquals(gamesPath, "GPU Priority", 8) &&
+                    RegistryDwordEquals(gamesPath, "Priority", 6) &&
+                    RegistryStringEquals(gamesPath, "Scheduling Category", "High") &&
+                    RegistryStringEquals(gamesPath, "SFIO Priority", "High");
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.LogWarning("IsGamingLatencyOptimized", ex.Message); }
             return false;
+        }
+
+        private static bool RegistryDwordEquals(string fullKeyPath, string valueName, int expected)
+        {
+            try
+            {
+                object? value = Registry.GetValue(fullKeyPath, valueName, null);
+                return value != null && Convert.ToInt32(value) == expected;
+            }
+            catch { return false; }
+        }
+
+        private static bool RegistryStringEquals(string fullKeyPath, string valueName, string expected)
+        {
+            try
+            {
+                object? value = Registry.GetValue(fullKeyPath, valueName, null);
+                return value is string actual && string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
         }
 
         public static (bool Success, string Message) RevertGamingLatency()
@@ -4068,6 +4622,15 @@ namespace KitLugia.Core
                 using var appCapKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\GameDVR", true);
                 appCapKey?.SetValue("AppCaptureEnabled", 1, RegistryValueKind.DWord);
 
+                // Remove the machine policy created by OptimizeGamingLatency. Leaving
+                // AllowgameDVR=0 here made the apparent revert ineffective on managed
+                // Windows installations even though the per-user values were restored.
+                using var dvrPolicyKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\GameDVR", true);
+                dvrPolicyKey?.DeleteValue("AllowgameDVR", false);
+
+                if (!IsGamingLatencyReverted())
+                    return (false, "A reversão foi executada, mas o Windows não confirmou todos os valores padrão.");
+
                 Logger.Log("SLIDE: Latência de jogo e rede revertidos aos padrões.");
                 return (true, "Valores de rede, CPU e DWM restaurados (GameDVR ativado).");
             }
@@ -4076,6 +4639,37 @@ namespace KitLugia.Core
                 Logger.LogError("RevertGamingLatency", ex.Message);
                 return (false, "Falha ao reverter parâmetros de latência de jogo.");
             }
+        }
+
+        private static bool IsGamingLatencyReverted()
+        {
+            const string priorityPath = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl";
+            const string profilePath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+            const string gamesPath = profilePath + @"\Tasks\Games";
+            const string dwmPath = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM";
+            const string gameConfigPath = @"HKEY_CURRENT_USER\System\GameConfigStore";
+            const string capturePath = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR";
+            const string gameDvrPolicyPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\GameDVR";
+
+            if (!RegistryDwordEquals(priorityPath, "Win32PrioritySeparation", 2) ||
+                !RegistryDwordEquals(profilePath, "NetworkThrottlingIndex", 10) ||
+                !RegistryDwordEquals(profilePath, "SystemResponsiveness", 20) ||
+                !RegistryDwordEquals(dwmPath, "Animations", 1) ||
+                !RegistryDwordEquals(dwmPath, "EnableAeroPeek", 1) ||
+                !RegistryDwordEquals(gameConfigPath, "GameDVR_Enabled", 1) ||
+                !RegistryDwordEquals(capturePath, "AppCaptureEnabled", 1))
+                return false;
+
+            using var gamesKey = Registry.LocalMachine.OpenSubKey(gamesPath.Replace("HKEY_LOCAL_MACHINE\\", ""), false);
+            if (gamesKey != null &&
+                (!RegistryDwordEquals(gamesPath, "GPU Priority", 8) ||
+                 !RegistryDwordEquals(gamesPath, "Priority", 2) ||
+                 !RegistryStringEquals(gamesPath, "Scheduling Category", "Medium") ||
+                 !RegistryStringEquals(gamesPath, "SFIO Priority", "Normal")))
+                return false;
+
+            using var policyKey = Registry.LocalMachine.OpenSubKey(gameDvrPolicyPath.Replace("HKEY_LOCAL_MACHINE\\", ""), false);
+            return policyKey == null || policyKey.GetValue("AllowgameDVR") == null;
         }
 
         #region Gaming Latency Profile - Khorvie Style Optimizations
@@ -4647,18 +5241,17 @@ namespace KitLugia.Core
         {
             try
             {
-                // Verificar se pelo menos alguns serviços estão em Manual (3)
-                int manualCount = 0;
+                using var originals = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\KitLugia\Tweaks\ServiceStartupOriginals");
+                if (originals == null) return false;
+                int trackedCount = 0;
                 foreach (var service in _manualStartupServices)
                 {
+                    if (originals.GetValue(service) is not int) continue;
+                    trackedCount++;
                     var value = Registry.GetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{service}", "Start", 2);
-                    if (value is int intVal && intVal == 3)
-                    {
-                        manualCount++;
-                    }
+                    if (value is not int intVal || intVal != 3) return false;
                 }
-                // Considerar otimizado se pelo menos 50% dos serviços estão em Manual
-                return manualCount >= _manualStartupServices.Length / 2;
+                return trackedCount > 0;
             }
             catch (Exception ex)
             {
@@ -4672,6 +5265,7 @@ namespace KitLugia.Core
             try
             {
                 int modifiedCount = 0;
+                using var originals = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\KitLugia\Tweaks\ServiceStartupOriginals");
                 foreach (var service in _manualStartupServices)
                 {
                     try
@@ -4680,6 +5274,8 @@ namespace KitLugia.Core
                         // Se estiver em Automatic (2), mudar para Manual (3)
                         if (value is int intVal && intVal == 2)
                         {
+                            if (originals?.GetValue(service) == null)
+                                originals?.SetValue(service, intVal, RegistryValueKind.DWord);
                             Registry.SetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{service}", "Start", 3, RegistryValueKind.DWord);
                             modifiedCount++;
                         }
@@ -4702,16 +5298,20 @@ namespace KitLugia.Core
             try
             {
                 int modifiedCount = 0;
+                using var originals = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\KitLugia\Tweaks\ServiceStartupOriginals");
                 foreach (var service in _manualStartupServices)
                 {
                     try
                     {
-                        var value = Registry.GetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{service}", "Start", 3);
-                        // Se estiver em Manual (3), mudar para Automatic (2)
-                        if (value is int intVal && intVal == 3)
+                        if (originals?.GetValue(service) is int originalStart)
                         {
-                            Registry.SetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{service}", "Start", 2, RegistryValueKind.DWord);
-                            modifiedCount++;
+                            string servicePath = $@"SYSTEM\CurrentControlSet\Services\{service}";
+                            var current = Registry.GetValue($@"HKEY_LOCAL_MACHINE\{servicePath}", "Start", null);
+                            if (current is int currentStart && currentStart == 3)
+                            {
+                                Registry.SetValue($@"HKEY_LOCAL_MACHINE\{servicePath}", "Start", originalStart, RegistryValueKind.DWord);
+                                modifiedCount++;
+                            }
                         }
                     }
                     catch
@@ -4719,7 +5319,9 @@ namespace KitLugia.Core
                         // Ignora serviços que não existem ou não podem ser modificados
                     }
                 }
-                Logger.Log($"Startup de serviços revertido: {modifiedCount} serviços definidos para Automatic");
+                originals?.Close();
+                Registry.CurrentUser.DeleteSubKeyTree(@"SOFTWARE\KitLugia\Tweaks\ServiceStartupOriginals", false);
+                Logger.Log($"Startup de serviços revertido: {modifiedCount} serviços restaurados ao Start original salvo.");
             }
             catch (Exception ex)
             {
@@ -5805,7 +6407,11 @@ namespace KitLugia.Core
         {
             try
             {
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb", 0, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch", 1, RegistryValueKind.DWord);
                 Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "AddSearchInternetLinkInStartMenu", 0, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "NoSearchEverywhereLinkInStartMenu", 1, RegistryValueKind.DWord);
                 Logger.Log("WinTune: WebSearch desativado");
             }
             catch (Exception ex)
@@ -5817,7 +6423,18 @@ namespace KitLugia.Core
         {
             try
             {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 1, RegistryValueKind.DWord);
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Search", true))
+                {
+                    key?.DeleteValue("ConnectedSearchUseWeb", false);
+                    key?.DeleteValue("DisableWebSearch", false);
+                }
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Policies\Microsoft\Windows\Explorer", true))
+                {
+                    key?.DeleteValue("AddSearchInternetLinkInStartMenu", false);
+                    key?.DeleteValue("NoSearchEverywhereLinkInStartMenu", false);
+                }
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Search", true))
+                    key?.DeleteValue("BingSearchEnabled", false);
                 Logger.Log("WinTune: WebSearch ativado");
             }
             catch (Exception ex)
@@ -5829,8 +6446,12 @@ namespace KitLugia.Core
         {
             try
             {
-                var value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 1);
-                return value != null && Convert.ToInt32(value) == 0;
+                var value = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb", null);
+                return value is int policy && policy == 0
+                    && Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch", null) is int disable && disable == 1
+                    && Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", null) is int bing && bing == 0
+                    && Registry.GetValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "AddSearchInternetLinkInStartMenu", null) is int link && link == 0
+                    && Registry.GetValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "NoSearchEverywhereLinkInStartMenu", null) is int everywhere && everywhere == 1;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -7933,7 +8554,7 @@ namespace KitLugia.Core
                 Logger.Log($"WinTune: Erro ao desativar MSDefender - {ex.Message}");
             }
         }
-        public static void EnableMSDefender()
+        public static (bool Success, string Message) EnableMSDefender()
         {
             try
             {
@@ -7941,11 +8562,18 @@ namespace KitLugia.Core
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", 0, RegistryValueKind.DWord);
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableBehaviorMonitoring", 0, RegistryValueKind.DWord);
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableScanOnRealtimeEnable", 0, RegistryValueKind.DWord);
-                Logger.Log("WinTune: MSDefender ativado");
+                bool verified = Convert.ToInt32(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", -1)) == 0 &&
+                    Convert.ToInt32(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", -1)) == 0 &&
+                    Convert.ToInt32(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableBehaviorMonitoring", -1)) == 0 &&
+                    Convert.ToInt32(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableScanOnRealtimeEnable", -1)) == 0;
+                if (!verified) return (false, "As políticas do Defender não foram confirmadas no Registro.");
+                Logger.Log("WinTune: políticas de habilitação do MSDefender confirmadas");
+                return (true, "Políticas de habilitação confirmadas. O Windows ainda pode manter o Defender em modo passivo quando outro antivírus está registrado.");
             }
             catch (Exception ex)
             {
                 Logger.Log($"WinTune: Erro ao ativar MSDefender - {ex.Message}");
+                return (false, ex.Message);
             }
         }
         public static bool IsMSDefenderDisabled()
@@ -7991,7 +8619,8 @@ namespace KitLugia.Core
             try
             {
                 var val = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache", 0);
-                return val != null && Convert.ToInt64(val) > 0;
+                int actual = GetCpuInfo().L2CacheKb;
+                return actual > 0 && val != null && Convert.ToInt64(val) == actual;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -8000,15 +8629,15 @@ namespace KitLugia.Core
         {
             try
             {
-                // Usa a mesma lista/cadeia de resolução da TweaksPage: PnP primeiro,
-                // DriverDesc exato como fallback para chaves sintéticas criadas pelo Kit.
-                foreach (var gpu in GetAllGpuInfo())
+                var configured = GetConfiguredVramAdapters(migrateLegacy: true).Where(x => x.Enabled).ToList();
+                if (configured.Count == 0) return false;
+                var detected = GetAllGpuInfo();
+                return configured.All(adapter =>
                 {
-                    if (string.IsNullOrEmpty(gpu.RegPath)) continue;
-                    var val = Registry.GetValue(gpu.RegPath, "DedicatedSegmentSize", null);
-                    if (val != null && Convert.ToInt32(val) > 0) return true;
-                }
-                return false;
+                    var gpu = detected.FirstOrDefault(x => x.PnpDeviceId.Equals(adapter.PnpDeviceId, StringComparison.OrdinalIgnoreCase));
+                    var val = gpu?.RegPath == null ? null : Registry.GetValue(gpu.RegPath, "DedicatedSegmentSize", null);
+                    return val != null && Convert.ToInt32(val) > 0;
+                });
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -8039,13 +8668,14 @@ namespace KitLugia.Core
             if (IsSecondLevelDataCacheSet())
             {
                 RevertRegistryValue(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache");
-                return (true, "Cache L2/L3 restaurado para padrão.");
+                bool reverted = !IsSecondLevelDataCacheSet();
+                return (reverted, reverted ? "Cache L2 restaurado para padrão." : "O Windows não confirmou a remoção do valor L2.");
             }
-            else
-            {
-                ApplyAutoCacheTweak();
-                return (true, "Cache L2/L3 configurado conforme CPU.");
-            }
+
+            bool applied = TryApplyAutoCacheTweak(out int cacheSizeKb);
+            return (applied, applied
+                ? $"Cache L2 configurado conforme CPU: {cacheSizeKb} KB."
+                : "Não foi possível detectar ou gravar o cache L2 da CPU.");
         }
 
         public static (bool Success, string Message) ToggleVramTweak()
@@ -8053,12 +8683,20 @@ namespace KitLugia.Core
             if (IsVramTweakApplied())
             {
                 RevertVramTweaks();
-                return (true, "VRAM restaurada para padrão.");
+                var targets = GetAllGpuInfo().Where(g => !string.IsNullOrWhiteSpace(g.RegPath)).ToList();
+                bool reverted = targets.Count > 0 && targets.All(g =>
+                    Registry.GetValue(g.RegPath!, "DedicatedSegmentSize", null) == null);
+                return (reverted, reverted
+                    ? "VRAM restaurada para padrão."
+                    : "O Windows não confirmou a remoção de DedicatedSegmentSize em todas as GPUs.");
             }
             else
             {
                 ApplyAutomaticVramTweak();
-                return (true, "VRAM ajustada automaticamente.");
+                bool applied = IsVramTweakApplied();
+                return (applied, applied
+                    ? "VRAM ajustada nas chaves de driver encontradas."
+                    : "Não foi possível aplicar em todas as GPUs. Verifique se cada driver possui uma chave de registro válida.");
             }
         }
 
@@ -8191,11 +8829,14 @@ namespace KitLugia.Core
         {
             try
             {
-                foreach (var path in FindNvidiaAdapterRegPaths())
+                var paths = FindNvidiaAdapterRegPaths();
+                if (paths.Count == 0) return false;
+                foreach (var path in paths)
                 {
-                    var val = Registry.GetValue(path, "RmCacheLoc", 0);
-                    if (val != null && Convert.ToInt32(val) > 0) return true;
+                    var val = Registry.GetValue(path, "RmCacheLoc", null);
+                    if (val == null || Convert.ToInt32(val) != Environment.ProcessorCount) return false;
                 }
+                return true;
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             return false;
@@ -8267,6 +8908,7 @@ namespace KitLugia.Core
         {
             try
             {
+                if (GetShutdownProfileOwnership("WaitToKillService") == false) return false;
                 var val = Registry.GetValue(ControlPath, "WaitToKillServiceTimeout", null) as string;
                 return val != null && int.TryParse(val, out var ms) && ms <= 2000;
             }
@@ -8274,15 +8916,23 @@ namespace KitLugia.Core
         }
         public static void OptimizeWaitToKillService()
         {
-            try { Registry.SetValue(ControlPath, "WaitToKillServiceTimeout", "2000", RegistryValueKind.String); }
+            try
+            {
+                Registry.SetValue(ControlPath, "WaitToKillServiceTimeout", "2000", RegistryValueKind.String);
+                SetShutdownProfileOwnership("WaitToKillService", true);
+            }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
         public static void RevertWaitToKillService()
         {
             try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(ControlPath.Replace(@"HKEY_LOCAL_MACHINE\", ""), true);
-                key?.DeleteValue("WaitToKillServiceTimeout", false);
+                SetShutdownProfileOwnership("WaitToKillService", false);
+                if (!IsFastShutdownRequested())
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(ControlPath.Replace(@"HKEY_LOCAL_MACHINE\", ""), true);
+                    key?.DeleteValue("WaitToKillServiceTimeout", false);
+                }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -8354,10 +9004,14 @@ namespace KitLugia.Core
         {
             try
             {
+                bool? ownership = GetShutdownProfileOwnership("QuickAppKill");
+                if (ownership == false) return false;
                 var wtk = Registry.GetValue(DesktopPath, "WaitToKillAppTimeout", null) as string;
                 var hung = Registry.GetValue(DesktopPath, "HungAppTimeout", null) as string;
                 var auto = Registry.GetValue(DesktopPath, "AutoEndTasks", null) as string;
-                return wtk == "2000" && hung == "1000" && auto == "1";
+                if (IsFastShutdownRequested())
+                    return ownership != false && wtk == "2000" && hung == "2000" && auto == "1";
+                return ownership != false && wtk == "2000" && hung == "1000" && auto == "1";
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -8365,9 +9019,13 @@ namespace KitLugia.Core
         {
             try
             {
-                Registry.SetValue(DesktopPath, "WaitToKillAppTimeout", "2000", RegistryValueKind.String);
-                Registry.SetValue(DesktopPath, "HungAppTimeout", "1000", RegistryValueKind.String);
-                Registry.SetValue(DesktopPath, "AutoEndTasks", "1", RegistryValueKind.String);
+                if (!IsFastShutdownRequested())
+                {
+                    Registry.SetValue(DesktopPath, "WaitToKillAppTimeout", "2000", RegistryValueKind.String);
+                    Registry.SetValue(DesktopPath, "HungAppTimeout", "1000", RegistryValueKind.String);
+                    Registry.SetValue(DesktopPath, "AutoEndTasks", "1", RegistryValueKind.String);
+                }
+                SetShutdownProfileOwnership("QuickAppKill", true);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -8375,10 +9033,14 @@ namespace KitLugia.Core
         {
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(DesktopPath.Replace(@"HKEY_CURRENT_USER\", ""), true);
-                key?.DeleteValue("WaitToKillAppTimeout", false);
-                key?.DeleteValue("HungAppTimeout", false);
-                key?.DeleteValue("AutoEndTasks", false);
+                SetShutdownProfileOwnership("QuickAppKill", false);
+                if (!IsFastShutdownRequested())
+                {
+                    using var key = Registry.CurrentUser.OpenSubKey(DesktopPath.Replace(@"HKEY_CURRENT_USER\", ""), true);
+                    key?.DeleteValue("WaitToKillAppTimeout", false);
+                    key?.DeleteValue("HungAppTimeout", false);
+                    key?.DeleteValue("AutoEndTasks", false);
+                }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -9614,13 +10276,13 @@ namespace KitLugia.Core
         #region Telemetria e Relatorios (servicos + tarefas agendadas)
 
         /// <summary>
-        /// Servicos de telemetria/reportes seguros de desativar. DefaultStart: 2=demand, 3=auto.
+        /// Servicos de telemetria/reportes. Start=2 significa Automatic; Start=3 significa Manual/Demand.
         /// </summary>
         public static readonly (string Service, string Display, int DefaultStart)[] TelemetryServices =
         {
-            ("DiagTrack", "Telemetria (Connected User Experiences)", 3),
-            ("dmwappushservice", "WAP Push Message Routing", 2),
-            ("WerSvc", "Relatorio de Erros do Windows", 2),
+            ("DiagTrack", "Telemetria (Connected User Experiences)", 2),
+            ("dmwappushservice", "WAP Push Message Routing", 3),
+            ("WerSvc", "Relatorio de Erros do Windows", 3),
             ("PcaSvc", "Assistente de Compatibilidade de Programas", 3),
         };
 
@@ -9629,9 +10291,13 @@ namespace KitLugia.Core
         /// </summary>
         public static readonly string[] TelemetryTaskFolders =
         {
-            @"\Microsoft\Windows\Application Experience\",
-            @"\Microsoft\Windows\Customer Experience Improvement Program\",
+            @"\Microsoft\Windows\Application Experience",
+            @"\Microsoft\Windows\Customer Experience Improvement Program",
         };
+
+        // Task Scheduler COM objects are not safe to mutate/query concurrently.
+        // Startup has both the legacy community preference and TweakRegistry maintenance.
+        private static readonly object TelemetryTaskSync = new();
 
         private static void RunSc(string args)
         {
@@ -9666,7 +10332,7 @@ namespace KitLugia.Core
             {
                 using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{service}");
                 return key?.GetValue("Start") is int s
-                    ? s switch { 0 => "boot", 1 => "system", 2 => "demand", 3 => "auto", 4 => "disabled", _ => "demand" }
+                    ? s switch { 0 => "boot", 1 => "system", 2 => "auto", 3 => "demand", 4 => "disabled", _ => "demand" }
                     : "demand";
             }
             catch { return "demand"; }
@@ -9684,7 +10350,8 @@ namespace KitLugia.Core
                 if (disable)
                 {
                     using var save = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\KitLugia\Tweaks\ServiceOriginals");
-                    save?.SetValue(service, GetServiceStartMode(service), RegistryValueKind.String);
+                    if (save?.GetValue(service) == null)
+                        save?.SetValue(service, GetServiceStartMode(service), RegistryValueKind.String);
                     start = "disabled";
                     RunSc($"config {service} start= disabled");
                     RunSc($"stop {service}");
@@ -9699,7 +10366,7 @@ namespace KitLugia.Core
                     else
                     {
                         var def = TelemetryServices.FirstOrDefault(t => t.Service == service);
-                        original = def.DefaultStart == 3 ? "auto" : "demand";
+                        original = def.DefaultStart == 2 ? "auto" : "demand";
                     }
                     start = original;
                     RunSc($"config {service} start= {original}");
@@ -9717,37 +10384,61 @@ namespace KitLugia.Core
         /// </summary>
         public static int ApplyTelemetryScheduledTasks(bool disable)
         {
-            int changed = 0;
-            try
+            lock (TelemetryTaskSync)
             {
-                using (var ts = new Microsoft.Win32.TaskScheduler.TaskService())
+                int changed = 0;
+                int failed = 0;
+                try
                 {
-                    foreach (var folderPath in TelemetryTaskFolders)
+                    using (var ts = new Microsoft.Win32.TaskScheduler.TaskService())
                     {
-                        var folder = ts.GetFolder(folderPath);
-                        if (folder == null) continue;
-                        foreach (var task in folder.Tasks)
+                        foreach (var folderPath in TelemetryTaskFolders)
                         {
+                            Microsoft.Win32.TaskScheduler.TaskFolder? folder;
+                            try { folder = ts.GetFolder(folderPath); }
+                            catch (Exception ex)
+                            {
+                                failed++;
+                                Logger.LogWarning("TelemetryTasks", $"Falha ao enumerar {folderPath}: {ex.Message}");
+                                continue;
+                            }
+
+                            if (folder == null) continue; // Pasta ausente nesta versão/SKU.
                             try
                             {
-                                if (task.Enabled == disable) continue;
-                                task.Enabled = disable;
-                                changed++;
-                                Logger.Log($"Tarefa {(disable ? "desativada" : "ativada")}: {task.Path}");
+                                foreach (var task in folder.Tasks)
+                                {
+                                    try
+                                    {
+                                        bool targetEnabled = !disable;
+                                        if (task.Enabled == targetEnabled) continue;
+                                        task.Enabled = targetEnabled;
+                                        changed++;
+                                        Logger.Log($"Tarefa {(disable ? "desativada" : "ativada")}: {task.Path}");
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        failed++;
+                                        Logger.LogWarning("TelemetryTasks", $"Tarefa inacessível: {task.Path} - {ex.Message}");
+                                    }
+                                }
                             }
                             catch (Exception ex)
                             {
-                                Logger.Log($"Tarefa inacessivel: {task.Path} - {ex.Message}");
+                                failed++;
+                                Logger.LogWarning("TelemetryTasks", $"Falha ao percorrer tarefas de {folderPath}: {ex.Message}");
                             }
                         }
                     }
                 }
+                catch (Exception ex)
+                {
+                    failed++;
+                    Logger.LogError("ApplyTelemetryScheduledTasks", ex.Message);
+                }
+                Logger.Log($"[TWEAKS] Telemetry Scheduled Tasks: {(disable ? "desativação" : "reativação")} — {changed} alteração(ões), {failed} falha(s).");
+                return changed;
             }
-            catch (Exception ex)
-            {
-                Logger.Log($"Erro ao alterar tarefas de telemetria: {ex.Message}");
-            }
-            return changed;
         }
 
         /// <summary>
@@ -9755,21 +10446,41 @@ namespace KitLugia.Core
         /// </summary>
         public static bool AreTelemetryTasksDisabled()
         {
-            try
+            lock (TelemetryTaskSync)
             {
-                using (var ts = new Microsoft.Win32.TaskScheduler.TaskService())
+                try
                 {
-                    foreach (var folderPath in TelemetryTaskFolders)
+                    using (var ts = new Microsoft.Win32.TaskScheduler.TaskService())
                     {
-                        var folder = ts.GetFolder(folderPath);
-                        if (folder == null) continue;
-                        foreach (var task in folder.Tasks)
-                            if (task.Enabled) return false;
+                        foreach (var folderPath in TelemetryTaskFolders)
+                        {
+                            Microsoft.Win32.TaskScheduler.TaskFolder? folder;
+                            try { folder = ts.GetFolder(folderPath); }
+                            catch (Exception ex)
+                            {
+                                Logger.LogWarning("AreTelemetryTasksDisabled", $"Falha ao enumerar {folderPath}: {ex.Message}");
+                                return false;
+                            }
+                            if (folder == null) continue;
+                            try
+                            {
+                                foreach (var task in folder.Tasks)
+                                    if (task.Enabled) return false;
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.LogWarning("AreTelemetryTasksDisabled", $"Falha ao percorrer tarefas de {folderPath}: {ex.Message}");
+                                return false;
+                            }
+                        }
+                        // A versão/SKU pode não instalar essas pastas/tarefas. Se todas
+                        // as pastas existentes foram enumeradas sem erro e não há tarefa
+                        // alvo habilitada, o perfil é um no-op válido, não uma falha.
+                        return true;
                     }
                 }
-                return true;
+                catch (Exception ex) { Logger.LogError("AreTelemetryTasksDisabled", ex.Message); return false; }
             }
-            catch { return true; }
         }
 
 
@@ -9805,10 +10516,45 @@ namespace KitLugia.Core
             try
             {
                 var output = SystemUtils.RunExternalProcess("wevtutil", $"get-log \"{logName}\"", hidden: true);
-                return !output.Contains("enabled: true", StringComparison.OrdinalIgnoreCase) &&
-                       !output.Contains("/e:true", StringComparison.OrdinalIgnoreCase);
+                if (string.IsNullOrWhiteSpace(output)) return false;
+                return output.Contains("enabled: false", StringComparison.OrdinalIgnoreCase) ||
+                       output.Contains("enabled: desabilitado", StringComparison.OrdinalIgnoreCase) ||
+                       output.Contains("/e:false", StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
+        }
+
+        private static bool RunWevtutilEnabledQuery(string logName)
+        {
+            try
+            {
+                var output = SystemUtils.RunExternalProcess("wevtutil", $"get-log \"{logName}\"", hidden: true);
+                return !string.IsNullOrWhiteSpace(output) &&
+                       output.Contains("enabled: true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        private static bool IsScheduledTaskDisabledOutput(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output)) return false;
+            return output.Contains("Status:", StringComparison.OrdinalIgnoreCase) &&
+                   (output.Contains("Disabled", StringComparison.OrdinalIgnoreCase) ||
+                    output.Contains("Desabilitado", StringComparison.OrdinalIgnoreCase) ||
+                    output.Contains("Desabilitada", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsScheduledTaskEnabledOutput(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output) || !output.Contains("Status:", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (output.Contains("Disabled", StringComparison.OrdinalIgnoreCase) ||
+                output.Contains("Desabilitado", StringComparison.OrdinalIgnoreCase) ||
+                output.Contains("Desabilitada", StringComparison.OrdinalIgnoreCase)) return false;
+            return output.Contains("Ready", StringComparison.OrdinalIgnoreCase) ||
+                   output.Contains("Pronto", StringComparison.OrdinalIgnoreCase) ||
+                   output.Contains("Running", StringComparison.OrdinalIgnoreCase) ||
+                   output.Contains("Em execução", StringComparison.OrdinalIgnoreCase);
         }
 
         // ───────────────────────── 1. Sleep Study ─────────────────────────
@@ -9820,7 +10566,9 @@ namespace KitLugia.Core
             SystemUtils.RunExternalProcess("wevtutil", "set-log \"Microsoft-Windows-Kernel-Processor-Power/Diagnostic\" /e:false", hidden: true);
             SystemUtils.RunExternalProcess("wevtutil", "set-log \"Microsoft-Windows-UserModePowerService/Diagnostic\" /e:false", hidden: true);
             SystemUtils.RunExternalProcess("schtasks", "/Change /TN \"\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem\" /Disable", hidden: true);
-            Logger.Log("[TWEAKS] Sleep Study desativado");
+            Logger.Log(IsSleepStudyDisabled()
+                ? "[TWEAKS] Sleep Study desativado e estado completo confirmado."
+                : "[TWEAKS] Sleep Study: comandos enviados, mas o estado completo não foi confirmado.");
         }
 
         public static void EnableSleepStudy()
@@ -9829,19 +10577,42 @@ namespace KitLugia.Core
             SystemUtils.RunExternalProcess("wevtutil", "set-log \"Microsoft-Windows-Kernel-Processor-Power/Diagnostic\" /e:true", hidden: true);
             SystemUtils.RunExternalProcess("wevtutil", "set-log \"Microsoft-Windows-UserModePowerService/Diagnostic\" /e:true", hidden: true);
             SystemUtils.RunExternalProcess("schtasks", "/Change /TN \"\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem\" /Enable", hidden: true);
-            Logger.Log("[TWEAKS] Sleep Study reativado");
+            Logger.Log(IsSleepStudyEnabled()
+                ? "[TWEAKS] Sleep Study reativado e estado completo confirmado."
+                : "[TWEAKS] Sleep Study: reativação solicitada, mas o estado completo não foi confirmado.");
+        }
+
+        public static bool IsSleepStudyEnabled()
+        {
+            try
+            {
+                var taskOutput = SystemUtils.RunExternalProcess("schtasks", "/Query /TN \"\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem\" /FO LIST", hidden: true);
+                return IsScheduledTaskEnabledOutput(taskOutput) &&
+                       RunWevtutilEnabledQuery("Microsoft-Windows-SleepStudy/Diagnostic") &&
+                       RunWevtutilEnabledQuery("Microsoft-Windows-Kernel-Processor-Power/Diagnostic") &&
+                       RunWevtutilEnabledQuery("Microsoft-Windows-UserModePowerService/Diagnostic");
+            }
+            catch (Exception ex) { Logger.LogError("IsSleepStudyEnabled", ex.Message); return false; }
         }
 
         public static bool IsSleepStudyDisabled()
         {
-            // Considera desativado se a task AnalyzeSystem estiver desabilitada OU o log SleepStudy off
             try
             {
                 var taskOutput = SystemUtils.RunExternalProcess("schtasks", "/Query /TN \"\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem\" /FO LIST", hidden: true);
-                if (taskOutput.Contains("Desabilitada") || taskOutput.Contains("Disabled")) return true;
+                bool taskMissing = taskOutput.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
+                                   taskOutput.Contains("não foi possível localizar", StringComparison.OrdinalIgnoreCase) ||
+                                   taskOutput.Contains("não existe", StringComparison.OrdinalIgnoreCase);
+                bool taskDisabled = IsScheduledTaskDisabledOutput(taskOutput);
+                if (!taskMissing && !taskDisabled) return false;
+
+                // Apply desativa os três canais. Um único canal desligado não
+                // comprova a integridade do perfil inteiro.
+                return RunWevtutilQuery("Microsoft-Windows-SleepStudy/Diagnostic") &&
+                       RunWevtutilQuery("Microsoft-Windows-Kernel-Processor-Power/Diagnostic") &&
+                       RunWevtutilQuery("Microsoft-Windows-UserModePowerService/Diagnostic");
             }
-            catch { }
-            return RunWevtutilQuery("Microsoft-Windows-SleepStudy/Diagnostic");
+            catch (Exception ex) { Logger.LogError("IsSleepStudyDisabled", ex.Message); return false; }
         }
 
         // ───────────────────────── 2. NTFS lastaccess + 8dot3 ─────────────────────────
@@ -9916,28 +10687,86 @@ namespace KitLugia.Core
         }
 
         public static bool IsWindowsAIAnalysisDisabled()
-            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\WindowsAI", "DisableAIDataAnalysis", 0) == 1;
+        {
+            const string path = @"SOFTWARE\Policies\Microsoft\Windows\WindowsAI";
+            try
+            {
+                using var machine = Registry.LocalMachine.OpenSubKey(path, false);
+                using var user = Registry.CurrentUser.OpenSubKey(path, false);
+                return machine?.GetValue("DisableAIDataAnalysis") is int machineDisabled && machineDisabled == 1 &&
+                       machine.GetValue("AllowRecallEnablement") is int machineRecall && machineRecall == 0 &&
+                       user?.GetValue("DisableAIDataAnalysis") is int userDisabled && userDisabled == 1 &&
+                       user.GetValue("AllowRecallEnablement") is int userRecall && userRecall == 0;
+            }
+            catch (Exception ex) { Logger.LogWarning("IsWindowsAIAnalysisDisabled", ex.Message); return false; }
+        }
 
         // ───────────────────────── 5. Delivery Optimization ─────────────────────────
 
         public static void RestrictDeliveryOptimization()
         {
-            // DODownloadMode: 0 = HTTP sem P2P (mais restrito), 1 = LAN apenas
-            RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 1);
-            // Cap de banda: 10 Mbps down / 5 Mbps up para background
-            RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DOMaxBackgroundDownloadBandwidth", 1250000);   // bytes/s = 10Mbps
-            RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DOMaxUploadBandwidth", 625000);                 // bytes/s = 5Mbps
-            Logger.Log("[TWEAKS] Delivery Optimization restrito (LAN + caps)");
+            const string path = @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization";
+            string backupPath = @"SOFTWARE\KitLugia\Tweaks\DeliveryOptimizationOriginals";
+            string[] names = { "DODownloadMode", "DOMaxBackgroundDownloadBandwidth", "DOMaxForegroundDownloadBandwidth", "DOMaxUploadBandwidth" };
+            using (var current = Registry.LocalMachine.OpenSubKey(path))
+            using (var backup = Registry.CurrentUser.CreateSubKey(backupPath))
+            {
+                foreach (string name in names)
+                {
+                    if (backup?.GetValue(name + "__Saved") != null) continue;
+                    object? value = current?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    backup?.SetValue(name + "__Saved", value == null ? 0 : 1, RegistryValueKind.DWord);
+                    if (value != null)
+                    {
+                        RegistryValueKind originalKind = current!.GetValueKind(name);
+                        backup?.SetValue(name, value, originalKind);
+                        backup?.SetValue(name + "__Kind", (int)originalKind, RegistryValueKind.DWord);
+                    }
+                }
+            }
+            // Mode 0 = HTTP only (sem P2P). As políticas modernas limitam downloads
+            // em primeiro e segundo plano, em KB/s (10 Mbps ~= 1.250 KB/s).
+            RegSetDword(path, "DODownloadMode", 0);
+            RegSetDword(path, "DOMaxBackgroundDownloadBandwidth", 1250);
+            RegSetDword(path, "DOMaxForegroundDownloadBandwidth", 1250);
+            using (var key = Registry.LocalMachine.OpenSubKey(path, true))
+                key?.DeleteValue("DOMaxUploadBandwidth", false); // política antiga/depreciada; sem P2P não há upload de pares.
+            Logger.Log("[TWEAKS] Delivery Optimization: HTTP sem P2P; limites de download foreground/background em 1250 KB/s.");
         }
 
         public static void RevertDeliveryOptimization()
         {
-            try { Microsoft.Win32.Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", false); }
-            catch { }
+            const string path = @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization";
+            const string backupPath = @"SOFTWARE\KitLugia\Tweaks\DeliveryOptimizationOriginals";
+            string[] names = { "DODownloadMode", "DOMaxBackgroundDownloadBandwidth", "DOMaxForegroundDownloadBandwidth", "DOMaxUploadBandwidth" };
+            try
+            {
+                using var backup = Registry.CurrentUser.OpenSubKey(backupPath);
+                using var current = Registry.LocalMachine.CreateSubKey(path);
+                foreach (string name in names)
+                {
+                    if (backup == null || backup.GetValue(name + "__Saved") is not int saved)
+                        continue; // política preexistente/legada sem backup: não presumir que pertence ao Kit.
+                    if (saved == 0)
+                    {
+                        current?.DeleteValue(name, false);
+                        continue;
+                    }
+                    int kindValue = (int)(backup.GetValue(name + "__Kind", (int)RegistryValueKind.String) ?? (int)RegistryValueKind.String);
+                    object? originalValue = backup.GetValue(name);
+                    if (originalValue != null) current?.SetValue(name, originalValue, (RegistryValueKind)kindValue);
+                    else current?.DeleteValue(name, false);
+                }
+                backup?.Close();
+                Registry.CurrentUser.DeleteSubKeyTree(backupPath, false);
+            }
+            catch (Exception ex) { Logger.LogError("RevertDeliveryOptimization", ex.Message); }
         }
 
         public static bool IsDeliveryOptimizationRestricted()
-            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", -1) == 1;
+            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", -1) == 0 &&
+               RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DOMaxBackgroundDownloadBandwidth", -1) == 1250 &&
+               RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DOMaxForegroundDownloadBandwidth", -1) == 1250;
 
         // ───────────────────────── 6. Activity Feed / Timeline ─────────────────────────
 
@@ -9951,12 +10780,25 @@ namespace KitLugia.Core
 
         public static void EnableActivityFeed()
         {
-            try { Microsoft.Win32.Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Policies\Microsoft\Windows\System", false); }
-            catch { }
+            const string path = @"SOFTWARE\Policies\Microsoft\Windows\System";
+            try
+            {
+                // Chave compartilhada com SmartScreen, RSoP e políticas de terceiros:
+                // remover apenas os valores pertencentes ao Activity Feed.
+                using var key = Registry.LocalMachine.OpenSubKey(path, writable: true);
+                if (key == null) return;
+                key.DeleteValue("EnableActivityFeed", false);
+                key.DeleteValue("PublishUserActivities", false);
+                key.DeleteValue("UploadUserActivities", false);
+                Logger.Log("[TWEAKS] Activity Feed restaurado sem remover outras políticas Windows\\System.");
+            }
+            catch (Exception ex) { Logger.Log($"Falha ao restaurar Activity Feed: {ex.Message}"); }
         }
 
         public static bool IsActivityFeedDisabled()
-            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed", 1) == 0;
+            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed", 1) == 0 &&
+               RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities", 1) == 0 &&
+               RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "UploadUserActivities", 1) == 0;
 
         // ───────────────────────── 7. App Launch Tracking ─────────────────────────
 
@@ -9988,7 +10830,8 @@ namespace KitLugia.Core
             try
             {
                 using var adv = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
-                return adv?.GetValue("Start_TrackProgs") is int v && v == 0;
+                return adv?.GetValue("Start_TrackProgs") is int programs && programs == 0 &&
+                       adv.GetValue("Start_TrackEnabled") is int enabled && enabled == 0;
             }
             catch { return false; }
         }
@@ -10023,7 +10866,9 @@ namespace KitLugia.Core
             try
             {
                 using var s = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy");
-                return s?.GetValue("HasAccepted") is int v && v == 0;
+                using var input = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\InputPersonalization");
+                return s?.GetValue("HasAccepted") is int accepted && accepted == 0 &&
+                       input?.GetValue("RestrictImplicitInputCollection") is int restricted && restricted == 1;
             }
             catch { return false; }
         }
@@ -10068,28 +10913,38 @@ namespace KitLugia.Core
         {
             try
             {
-                Microsoft.Win32.Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\Microsoft\PolicyManager\current\device\System", false);
-                using var pol = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer");
-                if ((int?)pol.GetValue("AllowExperimentation") == 0) pol.DeleteValue("AllowExperimentation");
+                // PolicyManager\System é compartilhada por diversas políticas do Windows.
+                // Remover somente AllowExperimentation preserva valores de outros recursos.
+                using (var policyManager = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\PolicyManager\current\device\System", writable: true))
+                    policyManager?.DeleteValue("AllowExperimentation", false);
+                using (var explorer = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", writable: true))
+                    explorer?.DeleteValue("AllowExperimentation", false);
+                using (var messaging = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Policies\Microsoft\Windows\Messaging", writable: true))
+                    messaging?.DeleteValue("AllowMessageExperiments", false);
             }
-            catch { }
+            catch (Exception ex) { Logger.Log($"Falha ao restaurar Experimentação MS: {ex.Message}"); }
         }
 
         public static bool IsExperimentationDisabled()
-            => RegGetDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "AllowExperimentation", 1) == 0;
+            => RegGetDword(@"SOFTWARE\Microsoft\PolicyManager\current\device\System", "AllowExperimentation", 1) == 0 &&
+               RegGetDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "AllowExperimentation", 1) == 0 &&
+               RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\Messaging", "AllowMessageExperiments", 1) == 0;
 
         // ───────────────────────── 12. RSOP Logging ─────────────────────────
 
         public static void DisableRsopLogging()
         {
-            RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "RsopLoggingEnabled", 0);
+            RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "RSoPLogging", 0);
             Logger.Log("[TWEAKS] RSOP logging desativado");
         }
 
-        public static void EnableRsopLogging() => RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "RsopLoggingEnabled", 1);
+        public static void EnableRsopLogging() => RegSetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "RSoPLogging", 1);
 
         public static bool IsRsopLoggingDisabled()
-            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "RsopLoggingEnabled", 1) == 0;
+            => RegGetDword(@"SOFTWARE\Policies\Microsoft\Windows\System", "RSoPLogging", 1) == 0;
 
         // ───────────────────────── 13. Windows Media Player telemetry ─────────────────────────
 
@@ -10111,6 +10966,7 @@ namespace KitLugia.Core
             {
                 using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\MediaPlayer\Preferences");
                 k.SetValue("SendUserGUID", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                k.SetValue("UsageTracking", 1, Microsoft.Win32.RegistryValueKind.DWord);
             }
             catch { }
         }
@@ -10120,7 +10976,8 @@ namespace KitLugia.Core
             try
             {
                 using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\MediaPlayer\Preferences");
-                return k?.GetValue("SendUserGUID") is int v && v == 0;
+                return k?.GetValue("SendUserGUID") is int sendGuid && sendGuid == 0 &&
+                       k?.GetValue("UsageTracking") is int usageTracking && usageTracking == 0;
             }
             catch { return false; }
         }
@@ -10151,7 +11008,12 @@ namespace KitLugia.Core
         }
 
         public static bool IsAutomaticMaintenanceConfigured()
-            => RegGetDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance", "WakeUp", 1) == 0;
+        {
+            const string path = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance";
+            return RegGetDword(path, "WakeUp", 1) == 0 &&
+                   RegGetDword(path, "RandomDelay", -1) == 60 &&
+                   RegGetDword(path, "Activation Border", -1) == 120;
+        }
 
         // ───────────────────────── 15. Storage Sense ─────────────────────────
 

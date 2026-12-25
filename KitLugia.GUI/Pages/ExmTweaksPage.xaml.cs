@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -86,7 +86,7 @@ namespace KitLugia.GUI.Pages
             var toggles = new (System.Windows.Controls.CheckBox CheckBox, TextBlock Status, Func<bool> Read)[]
             {
                 (ChkTcpInitialRto, StatusTcpInitialRto, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto") == 2000),
-                (ChkTcpNonBestEffort, StatusTcpNonBestEffort, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "NonBestEffortLimit") == 0),
+                (ChkTcpNonBestEffort, StatusTcpNonBestEffort, () => ReadRegDword(@"SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit", -1) == 0),
                 (ChkTcpDefaultTtl, StatusTcpDefaultTtl, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "DefaultTTL") == 64),
                 (ChkTcp1323, StatusTcp1323, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP1323Opts") == 1),
                 (ChkTcpMaxDupAcks, StatusTcpMaxDupAcks, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "MaxDupAcks") == 2),
@@ -94,7 +94,8 @@ namespace KitLugia.GUI.Pages
                 (ChkDisableMdns, StatusDisableMdns, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\mDNS", "Start", 3) == 4),
                 (ChkDisableLltd, StatusDisableLltd, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\lltdsvc", "Start", 3) == 4),
                 (ChkDisableBandwidthThrottle, StatusDisableBandwidthThrottle, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "DisableBandwidthThrottle") == 1),
-                (ChkIncreaseUserVa, StatusIncreaseUserVa, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SessionViewSize") == 0x20),
+                (ChkIncreaseUserVa, StatusIncreaseUserVa, () => ReadBcdedit("increaseuserva") == "3072"),
+                (ChkX2Apic, StatusX2Apic, () => ReadBcdedit("x2apicpolicy") == "Enable"),
                 (ChkDisableDynamicTick, StatusDisableDynamicTick, () => ReadBcdedit("disabledynamictick") == "Yes"),
                 (ChkTpmBootEntropy, StatusTpmBootEntropy, () => ReadBcdedit("tpmbootentropy") == "No"),
                 (ChkUsePhysicalDest, StatusUsePhysicalDest, () => ReadBcdedit("usephysicaldestination") == "No"),
@@ -314,7 +315,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkTcpInitialRto_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkTcpInitialRto.IsChecked == true;
             if (active)
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto", 2000, RegistryValueKind.DWord);
@@ -326,22 +331,30 @@ namespace KitLugia.GUI.Pages
 
         private void ChkTcpNonBestEffort_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkTcpNonBestEffort.IsChecked == true;
             if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "NonBestEffortLimit", 0, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit", 0, RegistryValueKind.DWord);
             else
             {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
+                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Psched", true);
                 key?.DeleteValue("NonBestEffortLimit", false);
             }
             UpdateLabel(StatusTcpNonBestEffort, active);
-            ShowInfo("QoS", active ? "NonBestEffortLimit=0 (QoS desligado)." : "Restaurado.");
+            ShowInfo("QoS", active ? "Política Limit reservable bandwidth habilitada com limite de reserva em 0%." : "Política removida; o Windows volta ao padrão (80% de reserva máxima para solicitações QoS).");
         }
 
         private void ChkTcpDefaultTtl_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkTcpDefaultTtl.IsChecked == true;
             if (active)
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "DefaultTTL", 64, RegistryValueKind.DWord);
@@ -356,7 +369,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkTcp1323_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkTcp1323.IsChecked == true;
             if (active)
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP1323Opts", 1, RegistryValueKind.DWord);
@@ -371,7 +388,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkTcpMaxDupAcks_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkTcpMaxDupAcks.IsChecked == true;
             if (active)
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "MaxDupAcks", 2, RegistryValueKind.DWord);
@@ -386,7 +407,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableWsd_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableWsd.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableWsd", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableWsd, active);
@@ -395,7 +420,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableMdns_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableMdns.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mDNS", "Start", active ? 4 : 3, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableMdns, active);
@@ -404,7 +433,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableLltd_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableLltd.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\lltdsvc", "Start", active ? 4 : 3, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableLltd, active);
@@ -413,7 +446,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableBandwidthThrottle_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableBandwidthThrottle.IsChecked == true;
             if (active)
                 Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "DisableBandwidthThrottle", 1, RegistryValueKind.DWord);
@@ -428,7 +465,11 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnFlushNetworkCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             var btn = (System.Windows.Controls.Button)sender;
             btn.IsEnabled = false;
             btn.Content = "Limpando...";
@@ -460,63 +501,202 @@ namespace KitLugia.GUI.Pages
             });
             UpdateLabel(StatusFlushNetworkCache, true, "Cache Limpo!");
             btn.Content = "Feito!";
+            btn.IsEnabled = true;
             ShowSuccess("Rede", "ARP, DNS, Route, Destination e Neighbors limpos com sucesso.");
         }
 
         // --- BCDEDIT ---
 
-        private void ChkX2Apic_Click(object sender, RoutedEventArgs e)
+        private async void ChkX2Apic_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
             bool active = ChkX2Apic.IsChecked == true;
-            RunBcdedit($"x2apicpolicy {(active ? "Enable" : "Default")}");
-            UpdateLabel(StatusX2Apic, active);
-            ShowInfo("BCDEDIT", active ? "x2APIC habilitado (requer reinicialização)." : "x2APIC restaurado.");
+            if (_isLoading)
+            {
+                ChkX2Apic.IsChecked = !active;
+                return;
+            }
+            ChkX2Apic.IsEnabled = false;
+            try
+            {
+                // bcdedit e' um processo externo (1-4s): fora da thread de UI para o clique nao travar a pagina.
+                await Task.Run(() => RunBcdedit(active ? "x2apicpolicy Enable" : "x2apicpolicy Default"));
+                bool actual = await Task.Run(() => active ? ReadBcdedit("x2apicpolicy") == "Enable" : ReadBcdedit("x2apicpolicy") != "Enable");
+                ChkX2Apic.IsChecked = actual;
+                UpdateLabel(StatusX2Apic, actual);
+                ShowInfo("BCDEDIT", actual == active
+                    ? (active ? "x2APIC habilitado (requer reinicialização)." : "x2APIC restaurado.")
+                    : "O Windows não confirmou a alteração no BCD. O controle foi sincronizado com o estado real.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BCDEDIT", ex.Message);
+                ChkX2Apic.IsChecked = !active;
+                ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
+            }
+            finally
+            {
+                ChkX2Apic.IsEnabled = true;
+            }
         }
 
-        private void ChkIncreaseUserVa_Click(object sender, RoutedEventArgs e)
+        private async void ChkIncreaseUserVa_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
             bool active = ChkIncreaseUserVa.IsChecked == true;
-            RunBcdedit(active ? "increaseuserva 3072" : "deletevalue increaseuserva");
-            UpdateLabel(StatusIncreaseUserVa, active);
-            ShowInfo("BCDEDIT", active ? "User VA aumentado para 3072 MB." : "User VA restaurado.");
+            if (_isLoading)
+            {
+                ChkIncreaseUserVa.IsChecked = !active;
+                return;
+            }
+            ChkIncreaseUserVa.IsEnabled = false;
+            try
+            {
+                // bcdedit e' um processo externo (1-4s): fora da thread de UI para o clique nao travar a pagina.
+                await Task.Run(() => RunBcdedit(active ? "increaseuserva 3072" : "deletevalue increaseuserva"));
+                bool actual = await Task.Run(() => active ? ReadBcdedit("increaseuserva") == "3072" : ReadBcdedit("increaseuserva") != "3072");
+                ChkIncreaseUserVa.IsChecked = actual;
+                UpdateLabel(StatusIncreaseUserVa, actual);
+                ShowInfo("BCDEDIT", actual == active
+                    ? (active ? "User VA aumentado para 3072 MB." : "User VA restaurado.")
+                    : "O Windows não confirmou a alteração no BCD. O controle foi sincronizado com o estado real.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BCDEDIT", ex.Message);
+                ChkIncreaseUserVa.IsChecked = !active;
+                ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
+            }
+            finally
+            {
+                ChkIncreaseUserVa.IsEnabled = true;
+            }
         }
 
-        private void ChkDisableDynamicTick_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableDynamicTick_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
             bool active = ChkDisableDynamicTick.IsChecked == true;
-            RunBcdedit(active ? "disabledynamictick Yes" : "deletevalue disabledynamictick");
-            UpdateLabel(StatusDisableDynamicTick, active);
-            ShowInfo("BCDEDIT", active ? "Dynamic Tick desligado." : "Dynamic Tick restaurado.");
+            if (_isLoading)
+            {
+                ChkDisableDynamicTick.IsChecked = !active;
+                return;
+            }
+            ChkDisableDynamicTick.IsEnabled = false;
+            try
+            {
+                // bcdedit e' um processo externo (1-4s): fora da thread de UI para o clique nao travar a pagina.
+                await Task.Run(() => RunBcdedit(active ? "disabledynamictick Yes" : "deletevalue disabledynamictick"));
+                bool actual = await Task.Run(() => ReadBcdedit("disabledynamictick") == "Yes");
+                ChkDisableDynamicTick.IsChecked = actual;
+                UpdateLabel(StatusDisableDynamicTick, actual);
+                ShowInfo("BCDEDIT", actual == active
+                    ? (active ? "Dynamic Tick desligado." : "Dynamic Tick restaurado.")
+                    : "O Windows não confirmou a alteração no BCD. O controle foi sincronizado com o estado real.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BCDEDIT", ex.Message);
+                ChkDisableDynamicTick.IsChecked = !active;
+                ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
+            }
+            finally
+            {
+                ChkDisableDynamicTick.IsEnabled = true;
+            }
         }
 
-        private void ChkTpmBootEntropy_Click(object sender, RoutedEventArgs e)
+        private async void ChkTpmBootEntropy_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
             bool active = ChkTpmBootEntropy.IsChecked == true;
-            RunBcdedit(active ? "tpmbootentropy No" : "deletevalue tpmbootentropy");
-            UpdateLabel(StatusTpmBootEntropy, active);
-            ShowInfo("BCDEDIT", active ? "TPM boot entropy desligado." : "TPM boot entropy restaurado.");
+            if (_isLoading)
+            {
+                ChkTpmBootEntropy.IsChecked = !active;
+                return;
+            }
+            ChkTpmBootEntropy.IsEnabled = false;
+            try
+            {
+                // bcdedit e' um processo externo (1-4s): fora da thread de UI para o clique nao travar a pagina.
+                await Task.Run(() => RunBcdedit(active ? "tpmbootentropy No" : "deletevalue tpmbootentropy"));
+                bool actual = await Task.Run(() => ReadBcdedit("tpmbootentropy") == "No");
+                ChkTpmBootEntropy.IsChecked = actual;
+                UpdateLabel(StatusTpmBootEntropy, actual);
+                ShowInfo("BCDEDIT", actual == active
+                    ? (active ? "TPM boot entropy desligado." : "TPM boot entropy restaurado.")
+                    : "O Windows não confirmou a alteração no BCD. O controle foi sincronizado com o estado real.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BCDEDIT", ex.Message);
+                ChkTpmBootEntropy.IsChecked = !active;
+                ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
+            }
+            finally
+            {
+                ChkTpmBootEntropy.IsEnabled = true;
+            }
         }
 
-        private void ChkUsePhysicalDest_Click(object sender, RoutedEventArgs e)
+        private async void ChkUsePhysicalDest_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
             bool active = ChkUsePhysicalDest.IsChecked == true;
-            RunBcdedit(active ? "usephysicaldestination No" : "deletevalue usephysicaldestination");
-            UpdateLabel(StatusUsePhysicalDest, active);
-            ShowInfo("BCDEDIT", active ? "Physical Destination=No." : "Restaurado.");
+            if (_isLoading)
+            {
+                ChkUsePhysicalDest.IsChecked = !active;
+                return;
+            }
+            ChkUsePhysicalDest.IsEnabled = false;
+            try
+            {
+                // bcdedit e' um processo externo (1-4s): fora da thread de UI para o clique nao travar a pagina.
+                await Task.Run(() => RunBcdedit(active ? "usephysicaldestination No" : "deletevalue usephysicaldestination"));
+                bool actual = await Task.Run(() => ReadBcdedit("usephysicaldestination") == "No");
+                ChkUsePhysicalDest.IsChecked = actual;
+                UpdateLabel(StatusUsePhysicalDest, actual);
+                ShowInfo("BCDEDIT", actual == active
+                    ? (active ? "Physical Destination=No." : "Restaurado.")
+                    : "O Windows não confirmou a alteração no BCD. O controle foi sincronizado com o estado real.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BCDEDIT", ex.Message);
+                ChkUsePhysicalDest.IsChecked = !active;
+                ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
+            }
+            finally
+            {
+                ChkUsePhysicalDest.IsEnabled = true;
+            }
         }
 
-        private void ChkUseLegacyApic_Click(object sender, RoutedEventArgs e)
+        private async void ChkUseLegacyApic_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
             bool active = ChkUseLegacyApic.IsChecked == true;
-            RunBcdedit(active ? "uselegacyapic No" : "deletevalue uselegacyapic");
-            UpdateLabel(StatusUseLegacyApic, active);
-            ShowInfo("BCDEDIT", active ? "APIC moderno forçado." : "Restaurado.");
+            if (_isLoading)
+            {
+                ChkUseLegacyApic.IsChecked = !active;
+                return;
+            }
+            ChkUseLegacyApic.IsEnabled = false;
+            try
+            {
+                // bcdedit e' um processo externo (1-4s): fora da thread de UI para o clique nao travar a pagina.
+                await Task.Run(() => RunBcdedit(active ? "uselegacyapic No" : "deletevalue uselegacyapic"));
+                bool actual = await Task.Run(() => ReadBcdedit("uselegacyapic") == "No");
+                ChkUseLegacyApic.IsChecked = actual;
+                UpdateLabel(StatusUseLegacyApic, actual);
+                ShowInfo("BCDEDIT", actual == active
+                    ? (active ? "APIC moderno forçado." : "Restaurado.")
+                    : "O Windows não confirmou a alteração no BCD. O controle foi sincronizado com o estado real.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BCDEDIT", ex.Message);
+                ChkUseLegacyApic.IsChecked = !active;
+                ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
+            }
+            finally
+            {
+                ChkUseLegacyApic.IsEnabled = true;
+            }
         }
 
         private static void RunBcdedit(string arguments)
@@ -544,7 +724,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableLicenseManager_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableLicenseManager.IsChecked == true;
             SetServiceStart("LicenseManager", active ? 4 : 3);
             UpdateLabel(StatusDisableLicenseManager, active);
@@ -553,7 +737,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableWlidsvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableWlidsvc.IsChecked == true;
             SetServiceStart("wlidsvc", active ? 4 : 3);
             UpdateLabel(StatusDisableWlidsvc, active);
@@ -562,7 +750,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableShpamsvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableShpamsvc.IsChecked == true;
             SetServiceStart("shpamsvc", active ? 4 : 3);
             UpdateLabel(StatusDisableShpamsvc, active);
@@ -571,7 +763,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableTablet_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableTablet.IsChecked == true;
             SetServiceStart("TabletInputService", active ? 4 : 3);
             SetServiceStart("TouchKeyboard", active ? 4 : 3);
@@ -583,7 +779,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableLockScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableLockScreen.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Personalization");
             if (key != null && active)
@@ -596,7 +796,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableToast_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableToast.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
             if (key != null && active)
@@ -609,7 +813,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableClipboard_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableClipboard.IsChecked == true;
             Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Clipboard", "EnableClipboardHistory", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableClipboard, active);
@@ -618,7 +826,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableAutoInstall_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableAutoInstall.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate", "AutoDownload", active ? 2 : 0, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableAutoInstall, active);
@@ -627,7 +839,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableBiometrics_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableBiometrics.IsChecked == true;
             SetServiceStart("WbioSrvc", active ? 4 : 3);
             UpdateLabel(StatusDisableBiometrics, active);
@@ -636,7 +852,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableSensors_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableSensors.IsChecked == true;
             SetServiceStart("SensorService", active ? 4 : 3);
             UpdateLabel(StatusDisableSensors, active);
@@ -645,7 +865,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableVisualAnimations_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableVisualAnimations.IsChecked == true;
             Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", active ? 2 : 0, RegistryValueKind.DWord);
             Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "DragFullWindows", active ? 0 : 1, RegistryValueKind.String);
@@ -656,7 +880,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkKillMenu_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkKillMenu.IsChecked == true;
             if (active)
             {
@@ -680,7 +908,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkHideTaskView_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkHideTaskView.IsChecked == true;
             Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusHideTaskView, active);
@@ -689,7 +921,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableMica_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableMica.IsChecked == true;
             Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\Dwm", "MicaEnabled", active ? 0 : 1, RegistryValueKind.DWord);
             Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", active ? 0 : 1, RegistryValueKind.DWord);
@@ -699,7 +935,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableSnapAssist_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableSnapAssist.IsChecked == true;
             Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssist", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableSnapAssist, active);
@@ -710,7 +950,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkMouseAccel_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkMouseAccel.IsChecked == true;
             if (active)
             {
@@ -730,7 +974,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkKeyboard_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkKeyboard.IsChecked == true;
             if (active)
             {
@@ -748,7 +996,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkCursorSuppression_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkCursorSuppression.IsChecked == true;
             if (active)
             {
@@ -774,7 +1026,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableMinidumps_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableMinidumps.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableMinidumps, active);
@@ -783,7 +1039,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableAutoRebootCrash_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableAutoRebootCrash.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableAutoRebootCrash, active);
@@ -792,7 +1052,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkZeroStartupDelay_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkZeroStartupDelay.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", active ? 0 : 100, RegistryValueKind.DWord);
             UpdateLabel(StatusZeroStartupDelay, active);
@@ -801,7 +1065,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableBootAnimation_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableBootAnimation.IsChecked == true;
             Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\DWM", "EnableMachineBootAnimation", active ? 0 : 1, RegistryValueKind.DWord);
             UpdateLabel(StatusDisableBootAnimation, active);
@@ -818,7 +1086,11 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnCleanWuCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             var btn = (System.Windows.Controls.Button)sender;
             btn.IsEnabled = false;
             btn.Content = "Limpando...";
@@ -838,12 +1110,17 @@ namespace KitLugia.GUI.Pages
             });
             UpdateTransientLabel(StatusCleanWuCache, true, "Cache Limpo!");
             btn.Content = "Feito!";
+            btn.IsEnabled = true;
             ShowSuccess("Windows Update", "Cache de updates limpo com sucesso.");
         }
 
         private async void BtnCleanRecent_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             var btn = (System.Windows.Controls.Button)sender;
             btn.IsEnabled = false;
             btn.Content = "Limpando...";
@@ -863,12 +1140,17 @@ namespace KitLugia.GUI.Pages
             });
             UpdateTransientLabel(StatusCleanRecent, true, "Itens Limpos!");
             btn.Content = "Feito!";
+            btn.IsEnabled = true;
             ShowSuccess("Recent Items", "Lista de arquivos recentes limpa.");
         }
 
         private async void BtnCleanIeCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             var btn = (System.Windows.Controls.Button)sender;
             btn.IsEnabled = false;
             btn.Content = "Limpando...";
@@ -890,12 +1172,17 @@ namespace KitLugia.GUI.Pages
             });
             UpdateTransientLabel(StatusCleanIeCache, true, "Cache Limpo!");
             btn.Content = "Feito!";
+            btn.IsEnabled = true;
             ShowSuccess("IE/Edge Cache", "Cache do Internet Explorer/Edge limpo.");
         }
 
         private async void BtnCleanDumpsLogs_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             var btn = (System.Windows.Controls.Button)sender;
             btn.IsEnabled = false;
             btn.Content = "Limpando...";
@@ -920,6 +1207,7 @@ namespace KitLugia.GUI.Pages
             });
             UpdateTransientLabel(StatusCleanDumpsLogs, true, "Limpos!");
             btn.Content = "Feito!";
+            btn.IsEnabled = true;
             ShowSuccess("Limpeza", "Minidumps, Logs e WER reports removidos.");
         }
 
@@ -1216,7 +1504,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisablePrefetch_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisablePrefetch.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
             Registry.SetValue(path, "EnablePrefetcher", active ? 0 : 3, RegistryValueKind.DWord);
@@ -1227,7 +1519,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkLargeSystemCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkLargeSystemCache.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
             Registry.SetValue(path, "LargeSystemCache", active ? 1 : 0, RegistryValueKind.DWord);
@@ -1237,7 +1533,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisablePagingExecutive_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisablePagingExecutive.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
             Registry.SetValue(path, "DisablePagingExecutive", active ? 1 : 0, RegistryValueKind.DWord);
@@ -1247,7 +1547,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableExceptionChain_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableExceptionChain.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
             if (active)
@@ -1263,7 +1567,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableCfg_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableCfg.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
             Registry.SetValue(path, "EnableCfg", active ? 0 : 1, RegistryValueKind.DWord);
@@ -1273,7 +1581,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDistributeTimers_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDistributeTimers.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
             Registry.SetValue(path, "DistributeTimers", active ? 1 : 0, RegistryValueKind.DWord);
@@ -1285,7 +1597,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkBlockCortana_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkBlockCortana.IsChecked == true;
             using var search = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Search");
             if (search != null && active)
@@ -1295,7 +1611,7 @@ namespace KitLugia.GUI.Pages
                 search.SetValue("AllowCortanaAboveLock", 0, RegistryValueKind.DWord);
                 search.SetValue("AllowSearchToUseLocation", 0, RegistryValueKind.DWord);
                 search.SetValue("ConnectedSearchUseWeb", 0, RegistryValueKind.DWord);
-                search.SetValue("DisableWebSearch", 0, RegistryValueKind.DWord);
+                search.SetValue("DisableWebSearch", 1, RegistryValueKind.DWord);
             }
             else if (search != null)
             {
@@ -1312,7 +1628,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableActivityFeed_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableActivityFeed.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\System");
             if (key != null && active)
@@ -1325,7 +1645,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableWindowsFeeds_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableWindowsFeeds.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds");
             if (key != null && active)
@@ -1338,7 +1662,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkBlockAdvertisingId_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkBlockAdvertisingId.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"Software\Policies\Microsoft\Windows\AdvertisingInfo");
             if (key != null && active)
@@ -1351,7 +1679,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableConsumerFeatures_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableConsumerFeatures.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\CloudContent");
             if (key != null && active)
@@ -1370,7 +1702,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableErrorReporting_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableErrorReporting.IsChecked == true;
             using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting");
             if (key != null && active)
@@ -1393,7 +1729,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkNetworkThrottlingIndex_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkNetworkThrottlingIndex.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
             if (active)
@@ -1414,7 +1754,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableSpooler_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableSpooler.IsChecked == true;
             SetServiceStart("Spooler", active ? 4 : 3);
             UpdateLabel(StatusDisableSpooler, active);
@@ -1423,7 +1767,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableBluetooth_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableBluetooth.IsChecked == true;
             int val = active ? 4 : 3;
             SetServiceStart("BTAGService", val);
@@ -1436,7 +1784,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableMapsBroker_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableMapsBroker.IsChecked == true;
             SetServiceStart("MapsBroker", active ? 4 : 3);
             UpdateLabel(StatusDisableMapsBroker, active);
@@ -1445,7 +1797,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkDisableSysMain_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkDisableSysMain.IsChecked == true;
             SetServiceStart("SysMain", active ? 4 : 3);
             UpdateLabel(StatusDisableSysMain, active);
@@ -1456,7 +1812,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkKeyboardDataQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkKeyboardDataQueue.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters";
             if (active)
@@ -1472,7 +1832,11 @@ namespace KitLugia.GUI.Pages
 
         private void ChkMouseDataQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                return;
+            }
             bool active = ChkMouseDataQueue.IsChecked == true;
             var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters";
             if (active)

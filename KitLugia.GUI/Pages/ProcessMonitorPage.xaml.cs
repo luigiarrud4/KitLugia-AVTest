@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -29,8 +30,15 @@ namespace KitLugia.GUI.Pages
         private bool _refreshInProgress;
         private CancellationTokenSource? _lifetimeCts;
         private int _autoOptimizationInProgress;
+        private Task? _autoOptimizationTask;
+        private Task? _customOptimizationTask;
+        private readonly SemaphoreSlim _customOptimizationGate = new(1, 1);
+        private readonly ConcurrentDictionary<Task, byte> _customOptimizationTasks = new();
         private long _lastNetworkBytes;
         private DateTime _lastNetworkSampleUtc;
+        // CPU é calculada por delta entre amostras, nunca pelo tempo acumulado desde
+        // que o processo iniciou. A identidade evita reutilizar baseline de PID reciclado.
+        private readonly ConcurrentDictionary<int, (TimeSpan CpuTime, DateTime SampledAtUtc, long StartTimeUtcTicks)> _cpuSamples = new();
 
         // Nomes de processos do Windows / sistema que ficam embaixo
         private static readonly HashSet<string> _windowsProcessNames = new(StringComparer.OrdinalIgnoreCase)
@@ -107,9 +115,14 @@ namespace KitLugia.GUI.Pages
             if (_updateTimer != null)
                 _updateTimer.Tick -= UpdateTimer_Tick;
             _updateTimer = null!;
-            if (_optimizationManager != null)
-                _optimizationManager.StatusChanged -= OnOptimizationStatusChanged;
+            var optimizationManager = _optimizationManager;
+            if (optimizationManager != null)
+            {
+                optimizationManager.StatusChanged -= OnOptimizationStatusChanged;
+                RestoreProcessOptimizationsWhenIdle(optimizationManager);
+            }
             _optimizationManager = null!;
+            _cpuSamples.Clear();
             _processes?.Clear();
             _processes = null!;
             this.Loaded -= ProcessMonitorPage_Loaded;
@@ -153,7 +166,7 @@ namespace KitLugia.GUI.Pages
         /// Safely enumerates processes without throwing Win32Exception.
         /// Each property is accessed individually with its own try-catch.
         /// </summary>
-        private static ProcessMonitorInfo? SafeEnumerateProcess(Process proc)
+        private ProcessMonitorInfo? SafeEnumerateProcess(Process proc)
         {
             if (proc == null) return null;
 
@@ -175,10 +188,25 @@ namespace KitLugia.GUI.Pages
                 Name = name
             };
 
-            // CPU usage - can throw Win32Exception for system processes
+            // CPU percentual real: delta de CPU / tempo decorrido / processadores lógicos.
             try
             {
-                info.CpuUsage = Math.Round(proc.TotalProcessorTime.TotalMilliseconds / 1000.0, 2);
+                var now = DateTime.UtcNow;
+                var cpuTime = proc.TotalProcessorTime;
+                long startTicks = 0;
+                try { startTicks = proc.StartTime.ToUniversalTime().Ticks; } catch { }
+                if (startTicks != 0 && _cpuSamples.TryGetValue(id, out var previous) &&
+                    previous.StartTimeUtcTicks == startTicks)
+                {
+                    double elapsed = (now - previous.SampledAtUtc).TotalSeconds;
+                    double cpuDelta = (cpuTime - previous.CpuTime).TotalSeconds;
+                    if (elapsed > 0 && cpuDelta >= 0)
+                        info.CpuUsage = Math.Clamp(cpuDelta / (Environment.ProcessorCount * elapsed) * 100.0, 0.0, 100.0);
+                }
+                if (startTicks != 0)
+                    _cpuSamples[id] = (cpuTime, now, startTicks);
+                else
+                    _cpuSamples.TryRemove(id, out _);
             }
             catch { info.CpuUsage = 0; }
 
@@ -304,25 +332,28 @@ namespace KitLugia.GUI.Pages
             bool autoEpic = AutoDetectEpic.IsChecked == true;
             var optimizationManager = _optimizationManager;
 
-            Task.Run(() =>
+            var lifetimeToken = _lifetimeCts?.Token ?? CancellationToken.None;
+            _autoOptimizationTask = Task.Run(() =>
             {
                 try
                 {
                     if (!_isLoaded || optimizationManager == null)
                         return;
 
+                    lifetimeToken.ThrowIfCancellationRequested();
                     var networkActivity = GetNetworkActivity();
                     if (autoNetwork && networkActivity > 10)
-                        ActivateUltraPerformanceMode(optimizationManager, processSnapshot);
+                        ActivateUltraPerformanceMode(optimizationManager, processSnapshot, lifetimeToken);
 
-                    if (!_isLoaded) return;
+                    if (!_isLoaded || lifetimeToken.IsCancellationRequested) return;
                     if (autoSteam && steamProcesses.Count > 0)
-                        OptimizeGamingProcesses(optimizationManager, steamProcesses, "Steam");
+                        OptimizeGamingProcesses(optimizationManager, steamProcesses, "Steam", lifetimeToken);
 
-                    if (!_isLoaded) return;
+                    if (!_isLoaded || lifetimeToken.IsCancellationRequested) return;
                     if (autoEpic && epicProcesses.Count > 0)
-                        OptimizeGamingProcesses(optimizationManager, epicProcesses, "Epic Games");
+                        OptimizeGamingProcesses(optimizationManager, epicProcesses, "Epic Games", lifetimeToken);
                 }
+                catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"Erro na auto-otimizacao de processos: {ex.Message}");
@@ -366,7 +397,7 @@ namespace KitLugia.GUI.Pages
             catch { return 0; }
         }
 
-        private void ActivateUltraPerformanceMode(ProcessOptimizationManager optimizationManager, List<ProcessMonitorInfo> processes)
+        private void ActivateUltraPerformanceMode(ProcessOptimizationManager optimizationManager, List<ProcessMonitorInfo> processes, CancellationToken cancellationToken)
         {
             UpdateStatus("🚀 Ativando Ultra Desempenho (alta atividade de rede)", "#00FF88");
 
@@ -377,23 +408,24 @@ namespace KitLugia.GUI.Pages
 
             foreach (var process in networkProcesses)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 optimizationManager.SetProcessPriority(process.Id, ProcessPriorityClass.High);
             }
 
-            optimizationManager.OptimizeNetworkForHighSpeed();
+            // Não altera o Registro TCP global automaticamente. O modo de rede
+            // explícito abaixo continua disponível no botão Aplicar customização.
         }
 
-        private void OptimizeGamingProcesses(ProcessOptimizationManager optimizationManager, List<ProcessMonitorInfo> processes, string platform)
+        private void OptimizeGamingProcesses(ProcessOptimizationManager optimizationManager, List<ProcessMonitorInfo> processes, string platform, CancellationToken cancellationToken)
         {
             UpdateStatus($"🎮 Otimizando processos {platform}", "#00FF88");
 
             foreach (var process in processes)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     optimizationManager.SetProcessPriority(process.Id, ProcessPriorityClass.High);
-                    optimizationManager.OptimizeProcessMemory(process.Id);
-                    optimizationManager.SetProcessAffinity(process.Id, (IntPtr)0xF);
                 }
                 catch (Exception ex)
                 {
@@ -414,7 +446,7 @@ namespace KitLugia.GUI.Pages
 
         private void OptimizeButton_Click(object sender, RoutedEventArgs e)
         {
-            ApplyCustomOptimizations();
+            _ = ApplyCustomOptimizationsAsync();
         }
 
         private void KillSelectedButton_Click(object sender, RoutedEventArgs e)
@@ -444,6 +476,30 @@ namespace KitLugia.GUI.Pages
         private void NetworkOptimization_Checked(object sender, RoutedEventArgs e) { }
         private void MemoryOptimization_Checked(object sender, RoutedEventArgs e) { }
         private void AutoDetection_Checked(object sender, RoutedEventArgs e) { }
+        private void AutoDetection_Unchecked(object sender, RoutedEventArgs e)
+        {
+            // Retira imediatamente as prioridades temporárias antigas.
+            // Os detectores que permanecerem ligados reaplicam somente seus próprios
+            // alvos no próximo tick de 3 segundos.
+            if (_optimizationManager != null)
+                RestoreProcessOptimizationsWhenIdle(_optimizationManager);
+        }
+
+        private void RestoreProcessOptimizationsWhenIdle(ProcessOptimizationManager manager)
+        {
+            var pending = new[] { _autoOptimizationTask }
+                .Where(task => task != null && !task.IsCompleted).Cast<Task>()
+                .Concat(_customOptimizationTasks.Keys.Where(task => !task.IsCompleted))
+                .Distinct().ToArray();
+            if (pending.Length == 0)
+            {
+                manager.RestoreAll();
+                return;
+            }
+            _ = Task.WhenAll(pending).ContinueWith(
+                _ => manager.RestoreAll(), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
 
         private void CmbFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -453,20 +509,16 @@ namespace KitLugia.GUI.Pages
 
         private async void ApplyCustomizationButton_Click(object sender, RoutedEventArgs e)
         {
-            UpdateStatus("⚙️ Aplicando customizações avançadas...", "#FFA500");
-            await Task.Run(() => ApplyCustomOptimizations());
-            UpdateStatus("✅ Customizações aplicadas com sucesso!", "#00FF88");
+            await ApplyCustomOptimizationsAsync();
         }
 
         #endregion
 
         #region Custom Optimization Logic
 
-        private void ApplyCustomOptimizations()
+        private OptimizationSettings CaptureOptimizationSettings()
         {
-            UpdateStatus("⚙️ Aplicando customizações avançadas...", "#FFA500");
-
-            var optimizations = new OptimizationSettings
+            return new OptimizationSettings
             {
                 SteamEnabled = SteamProfile.IsChecked == true,
                 EpicEnabled = EpicProfile.IsChecked == true,
@@ -485,10 +537,32 @@ namespace KitLugia.GUI.Pages
                 AutoDetectEpic = AutoDetectEpic.IsChecked == true,
                 AutoDetectHighNetwork = AutoDetectHighNetwork.IsChecked == true
             };
+        }
 
-            _optimizationManager.ApplyOptimizations(optimizations);
+        private async Task ApplyCustomOptimizationsAsync()
+        {
+            if (!_isLoaded || _optimizationManager == null) return;
+            var cancellationToken = _lifetimeCts?.Token ?? CancellationToken.None;
+            try { await _customOptimizationGate.WaitAsync(cancellationToken); }
+            catch (OperationCanceledException) { return; }
+            try
+            {
+                if (!_isLoaded || _optimizationManager == null || cancellationToken.IsCancellationRequested) return;
+                var settings = CaptureOptimizationSettings(); // WPF controls lidos somente na UI thread
+                var manager = _optimizationManager;
+                UpdateStatus("⚙️ Aplicando customizações avançadas...", "#FFA500");
+                var customTask = Task.Run(() => manager.ApplyOptimizations(settings), cancellationToken);
+                _customOptimizationTask = customTask;
+                _customOptimizationTasks.TryAdd(customTask, 0);
+                _ = customTask.ContinueWith(completed =>
+                    _customOptimizationTasks.TryRemove(completed, out _),
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                await customTask;
 
-            UpdateStatus("✅ Customizações aplicadas com sucesso!", "#00FF88");
+                if (_isLoaded)
+                    UpdateStatus("✅ Customizações aplicadas. Prioridades automáticas serão restauradas ao sair; ajustes globais de rede/Windows permanecem aplicados.", "#00FF88");
+            }
+            finally { _customOptimizationGate.Release(); }
         }
 
         private async Task RefreshProcessesAsync()
@@ -529,6 +603,10 @@ namespace KitLugia.GUI.Pages
                             try { proc.Dispose(); } catch { }
                         }
                     }
+
+                    var livePids = new HashSet<int>(result.Select(p => p.Id));
+                    foreach (var pid in _cpuSamples.Keys.ToArray())
+                        if (!livePids.Contains(pid)) _cpuSamples.TryRemove(pid, out _);
 
                     if (filterIndex == 1)
                         result = result.Where(p => p.Category == ProcessCategory.UserApp).ToList();
@@ -753,6 +831,88 @@ namespace KitLugia.GUI.Pages
     public class ProcessOptimizationManager
     {
         public event Action<string, string>? StatusChanged;
+        private readonly ConcurrentDictionary<int, ProcessOriginalState> _originalProcessStates = new();
+        private readonly object _stateLock = new();
+
+        private sealed class ProcessOriginalState
+        {
+            public long StartTimeUtcTicks { get; init; }
+            public ProcessPriorityClass? OriginalPriority { get; init; }
+            public IntPtr? OriginalAffinity { get; init; }
+            public ProcessPriorityClass? AppliedPriority { get; set; }
+            public IntPtr? AppliedAffinity { get; set; }
+        }
+
+        private void CaptureOriginalState(Process process)
+        {
+            lock (_stateLock)
+            {
+                try
+                {
+                    long startTicks = process.StartTime.ToUniversalTime().Ticks;
+                    if (startTicks <= 0) return;
+                    if (_originalProcessStates.TryGetValue(process.Id, out var existing))
+                    {
+                        if (existing.StartTimeUtcTicks == startTicks) return;
+                        TryRemoveOriginalStateExact(process.Id, existing); // PID reciclado
+                    }
+                    ProcessPriorityClass? priority = null;
+                    IntPtr? affinity = null;
+                    try { priority = process.PriorityClass; } catch { }
+                    try { affinity = process.ProcessorAffinity; } catch { }
+                    if (!priority.HasValue && !affinity.HasValue) return;
+                    _originalProcessStates[process.Id] = new ProcessOriginalState
+                    {
+                        StartTimeUtcTicks = startTicks,
+                        OriginalPriority = priority,
+                        OriginalAffinity = affinity
+                    };
+                }
+                catch { /* processos protegidos não recebem estado de restauração incompleto */ }
+            }
+        }
+
+        public void RestoreAll()
+        {
+            lock (_stateLock)
+            {
+                foreach (var pair in _originalProcessStates.ToArray())
+                {
+                    bool remove = false;
+                    try
+                    {
+                        using var process = Process.GetProcessById(pair.Key);
+                        var state = pair.Value;
+                        if (process.StartTime.ToUniversalTime().Ticks != state.StartTimeUtcTicks)
+                        { remove = true; continue; } // PID reciclado: nunca tocar na nova instância.
+
+                        bool restorePending = false;
+                        if (state.AppliedAffinity.HasValue && state.OriginalAffinity.HasValue)
+                        {
+                            try
+                            {
+                                if (process.ProcessorAffinity == state.AppliedAffinity.Value)
+                                    process.ProcessorAffinity = state.OriginalAffinity.Value;
+                            }
+                            catch { restorePending = true; }
+                        }
+                        if (state.AppliedPriority.HasValue && state.OriginalPriority.HasValue)
+                        {
+                            try
+                            {
+                                if (process.PriorityClass == state.AppliedPriority.Value)
+                                    process.PriorityClass = state.OriginalPriority.Value;
+                            }
+                            catch { restorePending = true; }
+                        }
+                        remove = !restorePending;
+                    }
+                    catch (ArgumentException) { remove = true; } // processo encerrou
+                    catch { remove = false; } // acesso transitório: mantém baseline para retry
+                    finally { if (remove) TryRemoveOriginalStateExact(pair.Key, pair.Value); }
+                }
+            }
+        }
 
         public void ApplyOptimizations(OptimizationSettings settings)
         {
@@ -779,42 +939,39 @@ namespace KitLugia.GUI.Pages
 
         public void SetProcessPriority(int processId, ProcessPriorityClass priority)
         {
-            try
+            lock (_stateLock)
             {
-                using var process = Process.GetProcessById(processId);
-                process.PriorityClass = priority;
-            }
-            catch (Exception ex)
-            {
-                StatusChanged?.Invoke($"⚠️ Erro ao definir prioridade: {ex.Message}", "#FF6B00");
-            }
-        }
-
-        public void OptimizeProcessMemory(int processId)
-        {
-            try
-            {
-                using var process = Process.GetProcessById(processId);
-                process.MinWorkingSet = (nint)process.WorkingSet64;
-            }
-            catch (Exception ex)
-            {
-                StatusChanged?.Invoke($"⚠️ Erro ao otimizar memória: {ex.Message}", "#FF6B00");
+                try
+                {
+                    using var process = Process.GetProcessById(processId);
+                    CaptureOriginalState(process);
+                    if (!_originalProcessStates.TryGetValue(processId, out var state) || !state.OriginalPriority.HasValue) return;
+                    process.PriorityClass = priority;
+                    state.AppliedPriority = priority;
+                }
+                catch (Exception ex) { StatusChanged?.Invoke($"⚠️ Erro ao definir prioridade: {ex.Message}", "#FF6B00"); }
             }
         }
 
         public void SetProcessAffinity(int processId, IntPtr affinity)
         {
-            try
+            lock (_stateLock)
             {
-                using var process = Process.GetProcessById(processId);
-                process.ProcessorAffinity = affinity;
-            }
-            catch (Exception ex)
-            {
-                StatusChanged?.Invoke($"⚠️ Erro ao definir afinidade: {ex.Message}", "#FF6B00");
+                try
+                {
+                    using var process = Process.GetProcessById(processId);
+                    CaptureOriginalState(process);
+                    if (!_originalProcessStates.TryGetValue(processId, out var state) || !state.OriginalAffinity.HasValue) return;
+                    process.ProcessorAffinity = affinity;
+                    state.AppliedAffinity = affinity;
+                }
+                catch (Exception ex) { StatusChanged?.Invoke($"⚠️ Erro ao definir afinidade: {ex.Message}", "#FF6B00"); }
             }
         }
+
+        private bool TryRemoveOriginalStateExact(int pid, ProcessOriginalState state) =>
+            ((ICollection<KeyValuePair<int, ProcessOriginalState>>)_originalProcessStates)
+                .Remove(new KeyValuePair<int, ProcessOriginalState>(pid, state));
 
         public void OptimizeNetworkForHighSpeed()
         {
@@ -885,14 +1042,10 @@ namespace KitLugia.GUI.Pages
         {
             try
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = "-Command \"rundll32.exe powrprof.dll,SetSuspendState 0,1,0\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                StatusChanged?.Invoke("💤 Lista de standby otimizada", "#00FF88");
+                if (MemoryOptimizer.TryPurgeStandbyList(out int ntStatus))
+                    StatusChanged?.Invoke("💤 Standby List purgada pelo Windows", "#00FF88");
+                else
+                    StatusChanged?.Invoke($"⚠️ O Windows recusou a purga da Standby List (NTSTATUS 0x{unchecked((uint)ntStatus):X8}).", "#FF6B00");
             }
             catch (Exception ex) { StatusChanged?.Invoke($"⚠️ Erro: {ex.Message}", "#FF6B00"); }
         }

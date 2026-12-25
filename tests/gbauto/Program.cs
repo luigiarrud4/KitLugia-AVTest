@@ -218,8 +218,8 @@ internal static class Program
             if (l.Contains("GameBoost AUTO", StringComparison.OrdinalIgnoreCase) || l.Contains("boost aplicado", StringComparison.OrdinalIgnoreCase))
                 Console.WriteLine("    log: " + l.Trim());
 
-        // 2. Perder o foco: histerese (faixa Sustentado), nao reverte na hora
-        Console.WriteLine("\n--- 2. Foco muda para a JANELA DO HARNESS -> histerese (faixa Sustentado) ---");
+        // 2. Perder o foco: restaura a prioridade original na hora (sem faixa em segundo plano)
+        Console.WriteLine("\n--- 2. Foco muda para a JANELA DO HARNESS -> prioridade original restaurada ---");
         var w = new Window { Width = 240, Height = 120, Topmost = true, Left = 60, Top = 60, Title = "gbauto-harness", WindowStyle = WindowStyle.ToolWindow, ShowInTaskbar = false };
         w.Show();
         w.Activate();
@@ -231,11 +231,12 @@ internal static class Program
         var prio2 = Prio(npPid);
         string log2 = ReadNew(off2);
         Check("chamada de foreground executada", fgOk, $"GetForegroundWindow pid={FgPid()}");
-        Check($"{npName} rebaixado para AboveNormal (Sustentado)", prio2 == ProcessPriorityClass.AboveNormal, $"prioridade={prio2}");
-        bool logSust = log2.Contains("SUSTENTADA", StringComparison.OrdinalIgnoreCase);
-        Check("log explica a faixa Sustentado", logSust, logSust ? "'faixa SUSTENTADA' no log" : "linha ausente");
+        // Processo em segundo plano no maximo volta ao Normal (nunca AboveNormal/High).
+        Check($"{npName} voltou a Normal ao perder o foco", prio2 == ProcessPriorityClass.Normal, $"prioridade={prio2}");
+        bool logSust = log2.Contains("prioridade original restaurada", StringComparison.OrdinalIgnoreCase);
+        Check("log explica a restauracao ao perder o foco", logSust, logSust ? "'prioridade original restaurada' no log" : "linha ausente");
         foreach (var l in log2.Split('\n'))
-            if (l.Contains("SUSTENTADA", StringComparison.OrdinalIgnoreCase)) Console.WriteLine("    log: " + l.Trim());
+            if (l.Contains("prioridade original restaurada", StringComparison.OrdinalIgnoreCase)) Console.WriteLine("    log: " + l.Trim());
 
         // 3. Revert: volta a prioridade ORIGINAL
         Console.WriteLine("\n--- 3. RevertCurrentBoost -> prioridade original ---");

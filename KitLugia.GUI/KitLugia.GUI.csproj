@@ -41,6 +41,7 @@
   <!-- Script auxiliar independente; não faz parte do executável WPF. -->
   <ItemGroup>
     <Compile Remove="Resources\FilterCommands.cs" />
+    <Compile Remove="artifacts\**\*.cs" />
   </ItemGroup>
 
 	<ItemGroup>

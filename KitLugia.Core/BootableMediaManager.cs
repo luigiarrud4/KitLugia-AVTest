@@ -465,7 +465,8 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
             uint diskNumber, long partitionOffset, long partitionLength, long expectedDiskSize,
             bool allowFileBackedVirtualForTests = false,
             IProgress<(double Percent, string Status)>? progress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? expectedModel = null, string? expectedSerialNumber = null)
         {
             if (partitionOffset < 0 || partitionLength < UefiNtfsImageBytes || expectedDiskSize <= 0 ||
                 partitionOffset > expectedDiskSize - UefiNtfsImageBytes ||
@@ -481,8 +482,10 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
                 using SafeFileHandle handle = NativeDiskIo.OpenDisk(diskNumber, write: true);
                 if (handle.IsInvalid ||
                     !NativeDiskIo.GetDeviceNumber(handle, out var deviceNumber) || deviceNumber.DeviceNumber != diskNumber ||
-                    !NativeDiskIo.GetStorageProperties(handle, out _, out _, out string bus) ||
+                    !NativeDiskIo.GetStorageProperties(handle, out string actualModel, out string actualSerial, out string bus) ||
                     !NativeDiskIo.GetDiskSize(handle, out long actualDiskSize) || actualDiskSize != expectedDiskSize ||
+                    (!string.IsNullOrWhiteSpace(expectedModel) && !string.Equals(actualModel, expectedModel, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(expectedSerialNumber) && !string.Equals(actualSerial, expectedSerialNumber, StringComparison.OrdinalIgnoreCase)) ||
                     !(bus.Equals("USB", StringComparison.OrdinalIgnoreCase) ||
                       (allowFileBackedVirtualForTests && bus.Equals("File Backed", StringComparison.OrdinalIgnoreCase))))
                     return (false, "Identidade, barramento ou capacidade do disco mudou antes da gravação UEFI:NTFS.");
@@ -508,6 +511,7 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
 
         private static async Task<(bool Success, string Message)> FormatDriveWithUefiNtfs(
             string driveLetter, BootableMediaOptions options, uint diskNumber, ulong diskSize,
+            string? expectedModel, string? expectedSerialNumber,
             IProgress<(double Percent, string Status)>? progress, CancellationToken cancellationToken)
         {
             string letter = (driveLetter ?? "").Trim().TrimEnd(':', '\\', '/').ToUpperInvariant();
@@ -518,6 +522,8 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
             var disk = PartitionManager.GetAllDisks().FirstOrDefault(d => d.Index == diskNumber);
             if (disk == null || disk.IsSystemDisk || disk.IsBootDisk ||
                 !disk.Interface.Equals("USB", StringComparison.OrdinalIgnoreCase) || disk.Size != diskSize ||
+                (!string.IsNullOrWhiteSpace(expectedModel) && !string.Equals(disk.Model, expectedModel, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(expectedSerialNumber) && !string.Equals(disk.SerialNumber, expectedSerialNumber, StringComparison.OrdinalIgnoreCase)) ||
                 !disk.Partitions.Any(p => string.Equals(p.DriveLetter?.TrimEnd('\\'), letter + ":", StringComparison.OrdinalIgnoreCase)))
                 return (false, "O disco USB mudou ou não pôde ser validado antes do particionamento UEFI:NTFS.");
 
@@ -533,6 +539,17 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
             try
             {
                 await File.WriteAllTextAsync(scriptPath, script, cancellationToken).ConfigureAwait(false);
+                using (var identityHandle = NativeDiskIo.OpenDisk(diskNumber, write: true))
+                {
+                    if (identityHandle.IsInvalid ||
+                        !NativeDiskIo.GetDeviceNumber(identityHandle, out var deviceNumber) || deviceNumber.DeviceNumber != diskNumber ||
+                        !NativeDiskIo.GetStorageProperties(identityHandle, out string currentModel, out string currentSerial, out string currentBus) ||
+                        !NativeDiskIo.GetDiskSize(identityHandle, out long currentSize) || currentSize != checked((long)diskSize) ||
+                        !currentBus.Equals("USB", StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrWhiteSpace(expectedModel) && !string.Equals(currentModel, expectedModel, StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrWhiteSpace(expectedSerialNumber) && !string.Equals(currentSerial, expectedSerialNumber, StringComparison.OrdinalIgnoreCase)))
+                        return (false, "A identidade física do USB mudou antes do DiskPart. Nenhuma partição foi criada.");
+                }
                 var (exitCode, output, error) = await Task.Run(() =>
                     ProcessRunner.Run("diskpart", $"/s \"{scriptPath}\"", 120000)).ConfigureAwait(false);
                 if (exitCode != 0)
@@ -574,7 +591,8 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
                 progress?.Report((18.0, "Gravando a partição auxiliar UEFI:NTFS..."));
                 var write = await WriteUefiNtfsImageToDiskAsync(diskNumber, expectedAuxOffset,
                     partitions[1].Size, checked((long)diskSize), progress: null,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken, expectedModel: expectedModel,
+                    expectedSerialNumber: expectedSerialNumber).ConfigureAwait(false);
                 if (!write.Success)
                     return (false, write.Message);
                 progress?.Report((20.0, "Partição auxiliar UEFI:NTFS gravada e verificada."));
@@ -649,16 +667,30 @@ Get-Partition -DiskNumber {diskNumber} -ErrorAction Stop | Sort-Object Offset | 
                 if (options.AllocationUnitSize != 0 && options.AllocationUnitSize is not (4096 or 8192 or 16384 or 32768 or 65536))
                     return (false, "Tamanho de cluster inválido. Use padrão, 4, 8, 16, 32 ou 64 KiB.");
 
-                // A letra precisa pertencer a um disco reconhecido como USB; nunca
-                // permita que esta rotina de limpeza receba um volume interno por engano.
+                // Valida a letra diretamente nas partições do disco físico. GetUsbDrives
+                // expõe só a primeira letra por disco e rejeitava partições USB adicionais.
                 int diskNumber = GetPhysicalDiskNumber(letter + ":");
-                if (diskNumber < 0 || !GetUsbDrives().Any(d => d.DiskNumber == (uint)diskNumber &&
-                    (d.DriveLetter ?? "").Trim().TrimEnd(':').Equals(letter, StringComparison.OrdinalIgnoreCase)))
+                if (diskNumber < 0)
                     return (false, $"A unidade {letter}: não foi identificada como volume de um dispositivo USB.");
 
                 var diskInfo = PartitionManager.GetAllDisks().FirstOrDefault(d => d.Index == (uint)diskNumber);
-                if (diskInfo == null || diskInfo.IsSystemDisk || diskInfo.IsBootDisk)
+                bool selectedVolumeBelongsToUsb = diskInfo != null && diskInfo.Partitions.Any(p =>
+                    string.Equals((p.DriveLetter ?? "").Trim().TrimEnd(':', '\\'), letter, StringComparison.OrdinalIgnoreCase));
+                if (diskInfo == null || diskInfo.IsSystemDisk || diskInfo.IsBootDisk ||
+                    !string.Equals(diskInfo.Interface, "USB", StringComparison.OrdinalIgnoreCase) || !selectedVolumeBelongsToUsb)
                     return (false, $"O disco {diskNumber} não pôde ser validado como não-sistema/não-boot.");
+
+                // Revalida letra -> número, tamanho e identidade física imediatamente
+                // antes de enviar o comando destrutivo `clean` ao DiskPart.
+                int currentDiskNumber = GetPhysicalDiskNumber(letter + ":");
+                var currentDiskInfo = PartitionManager.GetAllDisks().FirstOrDefault(d => d.Index == (uint)diskNumber);
+                if (currentDiskNumber != diskNumber || currentDiskInfo == null || currentDiskInfo.IsSystemDisk ||
+                    currentDiskInfo.IsBootDisk || currentDiskInfo.Size != diskInfo.Size ||
+                    !string.Equals(currentDiskInfo.Interface, "USB", StringComparison.OrdinalIgnoreCase) ||
+                    !currentDiskInfo.Partitions.Any(p => string.Equals((p.DriveLetter ?? "").Trim().TrimEnd(':', '\\'), letter, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(diskInfo.SerialNumber) &&
+                     !string.Equals(currentDiskInfo.SerialNumber, diskInfo.SerialNumber, StringComparison.OrdinalIgnoreCase)))
+                    return (false, "A unidade USB mudou antes da formatação. Nenhum comando DiskPart foi executado.");
 
                 string formatArgs = $"format fs={fileSystem} label=\"{label}\"" +
                     (options.AllocationUnitSize > 0 ? $" unit={options.AllocationUnitSize}" : "") +
@@ -1429,7 +1461,8 @@ exit";
 
                 progress?.Report((10.0, "Formatando o dispositivo USB..."));
                 var formatResult = fileSystem == "NTFS"
-                    ? await FormatDriveWithUefiNtfs(letter, options, (uint)diskNumber, targetDisk.Size, progress, CancellationToken.None)
+                    ? await FormatDriveWithUefiNtfs(letter, options, (uint)diskNumber, targetDisk.Size,
+                        targetDisk.Model, targetDisk.SerialNumber, progress, CancellationToken.None)
                     : await FormatDrive(letter, options);
                 if (!formatResult.Success)
                     return formatResult;

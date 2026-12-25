@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
@@ -1821,7 +1822,12 @@ namespace KitLugia.GUI.Pages
                     program.RegistryPath,
                     errors,
                     candidatesFiles,
-                    candidatesReg);
+                    candidatesReg,
+                    onForceRemoved: () =>
+                    {
+                        FilteredProgramsCollection?.Remove(program);
+                        ProgramsCollection?.Remove(program);
+                    });
                 wnd.Owner = Window.GetWindow(this);
                 wnd.ShowDialog();
             }
@@ -4002,6 +4008,34 @@ private void ShowReviewPanel(string appName, DeepUninstaller.UninstallResult sca
             {
                 MessageBox.Show($"Não foi possível localizar o executável principal de \"{p.DisplayName}\".", "Executável não encontrado", MessageBoxButton.OK, MessageBoxImage.Information);
             }
+        }
+
+        private void ProgramsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton != MouseButton.Left || e.ClickCount != 2 ||
+                e.OriginalSource is not DependencyObject source)
+                return;
+
+            // Duplo clique nos controles da linha (checkbox/REMOVER) mantém a ação deles.
+            for (DependencyObject? current = source; current != null && current != ProgramsList;)
+            {
+                if (current is System.Windows.Controls.Primitives.ButtonBase)
+                    return;
+
+                current = current is Visual || current is System.Windows.Media.Media3D.Visual3D
+                    ? VisualTreeHelper.GetParent(current)
+                    : current is FrameworkContentElement contentElement
+                        ? contentElement.Parent
+                        : current is ContentElement content
+                            ? ContentOperations.GetParent(content)
+                            : LogicalTreeHelper.GetParent(current);
+            }
+
+            if (ProgramsList.SelectedItem is not ProgramViewModel)
+                return;
+
+            MenuProgramRun_Click(ProgramsList, new RoutedEventArgs());
+            e.Handled = true;
         }
 
         private void MenuProgramOpenRegedit_Click(object sender, RoutedEventArgs e)

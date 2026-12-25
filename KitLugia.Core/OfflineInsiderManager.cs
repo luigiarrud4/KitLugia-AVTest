@@ -22,6 +22,7 @@ namespace KitLugia.Core
         public string? CurrentRing { get; set; }
         public string? CurrentBranch { get; set; }
         public bool FlightSigningEnabled { get; set; }
+        public bool FlightSigningStatusKnown { get; set; }
         public bool IsServer { get; set; }
         public bool IsCanary26H1Supported { get; set; }
         public bool IsFlightingServiceRunning { get; set; }
@@ -78,18 +79,27 @@ namespace KitLugia.Core
                 };
             }
 
-            using var proc = Process.Start(new ProcessStartInfo("bcdedit", "/enum {current}")
-            { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true });
-            if (proc != null)
+            var bcdResult = ProcessRunner.Run("bcdedit", "/enum {current}", 10000);
+            if (bcdResult.ExitCode == 0)
             {
-                var output = proc.StandardOutput.ReadToEnd();
+                var output = bcdResult.Output;
+                status.FlightSigningStatusKnown = true;
                 status.FlightSigningEnabled = System.Text.RegularExpressions.Regex.IsMatch(output,
                     @"^flightsigning\s+Yes$", System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                proc.WaitForExit();
             }
+            else Logger.LogWarning("Insider", $"Não foi possível consultar Flight Signing: {bcdResult.Error}");
 
-            status.IsServer = System.IO.File.Exists(
-                $"{Environment.GetFolderPath(Environment.SpecialFolder.SystemX86)}\\Servicing\\Packages\\Microsoft-Windows-Server*Edition~*.mum");
+            // File.Exists não expande curingas. A consulta antiga sempre retornava
+            // false e oferecia canais Insider de cliente em Windows Server.
+            try
+            {
+                var packagesPath = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Servicing", "Packages");
+                status.IsServer = System.IO.Directory.Exists(packagesPath) &&
+                    System.IO.Directory.EnumerateFiles(packagesPath, "Microsoft-Windows-Server*Edition~*.mum",
+                        System.IO.SearchOption.TopDirectoryOnly).Any();
+            }
+            catch { status.IsServer = false; }
 
             int bld = status.BuildNumber;
             status.IsCanary26H1Supported = bld >= 19041 && bld < 27000;
@@ -230,11 +240,13 @@ namespace KitLugia.Core
             return list;
         }
 
-        public static void Enroll(InsiderChannel channel)
+        public static (bool Success, string Message) Enroll(InsiderChannel channel)
         {
-            EnsureElevated();
-            string ring, branch, uiChannel, uiBranch;
-            int ringId = 11, uiVersion = 0;
+            try
+            {
+                EnsureElevated();
+                string ring, branch, uiChannel, uiBranch;
+                int ringId = 11, uiVersion = 0;
 
             switch (channel)
             {
@@ -267,44 +279,100 @@ namespace KitLugia.Core
                     break;
             }
 
-            ResetInsiderConfig(resetAll: false);
-            ApplyInsiderConfig(ring, branch, uiChannel, uiBranch, ringId, uiVersion);
-            EnableFlightSigning();
+                ResetInsiderConfig(resetAll: false);
+                bool configApplied = ApplyInsiderConfig(ring, branch, uiChannel, uiBranch, ringId, uiVersion);
+                bool flightSigning = EnableFlightSigning();
+                var status = GetStatus();
+                bool verified = status.IsInsiderEnrolled && string.Equals(status.CurrentRing, ring, StringComparison.OrdinalIgnoreCase) &&
+                    status.FlightSigningStatusKnown && status.FlightSigningEnabled;
+                if (!configApplied || !flightSigning || !verified)
+                    return (false, $"Inscrição parcial. Registro={configApplied}; Flight Signing={flightSigning}; validação final={verified}. Consulte o log e reinicie somente após corrigir as falhas.");
+                return (true, $"Canal {channel} configurado e verificado. Reinicie o PC para aplicar.");
+            }
+            catch (Exception ex) { return (false, $"Falha na inscrição Insider: {ex.Message}"); }
         }
 
-        public static void Unenroll(bool fullCleanup)
+        public static (bool Success, string Message) Unenroll(bool fullCleanup)
         {
-            EnsureElevated();
-            if (fullCleanup)
+            try
             {
-                ResetInsiderConfig(resetAll: true);
-                RunProcess("bcdedit", "/deletevalue {current} flightsigning");
-                SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\ClientState", "UserDidOptOut", 1);
-                SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\UI\Selection", "OptOutState", 25);
-            }
-            else
-            {
+                EnsureElevated();
+                if (fullCleanup)
+                {
+                    ResetInsiderConfig(resetAll: true);
+                    _ = RunProcess("bcdedit", "/deletevalue {current} flightsigning");
+                    SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\ClientState", "UserDidOptOut", 1);
+                    SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\UI\Selection", "OptOutState", 25);
+                    var status = GetStatus();
+                    bool verified = !status.IsInsiderEnrolled && status.FlightSigningStatusKnown && !status.FlightSigningEnabled &&
+                        ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\ClientState", "UserDidOptOut") == 1 &&
+                        ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\UI\Selection", "OptOutState") == 25;
+                    return verified ? (true, "Desinscrição e limpeza completa verificadas.")
+                        : (false, "A desinscrição foi parcial. Verifique o estado Insider e Flight Signing.");
+                }
                 SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "TestFlags", 0x100);
                 SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\ClientState", "UserDidOptOut", 0);
                 SetRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\UI\Selection", "OptOutState", 0);
+                bool partialVerified = ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "TestFlags") == 0x100 &&
+                    ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\ClientState", "UserDidOptOut") == 0 &&
+                    ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\UI\Selection", "OptOutState") == 0;
+                return partialVerified ? (true, "Preferências de desinscrição verificadas.")
+                    : (false, "Não foi possível confirmar todas as preferências de desinscrição.");
             }
+            catch (Exception ex) { return (false, $"Falha ao desinscrever: {ex.Message}"); }
         }
 
-        public static void ResetConfig()
+        public static (bool Success, string Message) ResetConfig()
         {
-            EnsureElevated();
-            ResetInsiderConfig(resetAll: true);
-        }
-
-        public static void RefreshWUScan()
-        {
-            EnsureElevated();
-            RunProcess("net", "stop wisvc /y");
-            RunProcess("net", "stop usosvc /y");
-            RunProcess("net", "stop wuauserv /y");
-
             try
             {
+                EnsureElevated();
+                ResetInsiderConfig(resetAll: true);
+                bool verified = ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "IsBuildFlightingEnabled") != 1 &&
+                    ReadRegDWord(Registry.LocalMachine, SetupLab, "BypassRAMCheck") == -1 &&
+                    ReadRegDWord(Registry.LocalMachine, SetupLab, "BypassSecureBootCheck") == -1 &&
+                    ReadRegDWord(Registry.LocalMachine, SetupLab, "BypassTPMCheck") == -1;
+                return verified ? (true, "Configuração Insider e bypasses de instalação removidos e verificados.")
+                    : (false, "Reset Insider parcial; algumas chaves permaneceram. Consulte o log.");
+            }
+            catch (Exception ex) { return (false, $"Falha ao resetar Insider: {ex.Message}"); }
+        }
+
+        public static (bool Success, string Message) RefreshWUScan()
+        {
+            EnsureElevated();
+            string[] serviceNames = { "wisvc", "usosvc", "wuauserv" };
+            var servicesToRestart = new List<string>();
+            var failures = new List<string>();
+            try
+            {
+                foreach (string name in serviceNames)
+                {
+                    try
+                    {
+                        using var service = new ServiceController(name);
+                        if (service.Status == ServiceControllerStatus.Running)
+                        {
+                            servicesToRestart.Add(name);
+                            service.Stop();
+                            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                        }
+                        else if (service.Status == ServiceControllerStatus.StopPending)
+                        {
+                            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                        }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        // wisvc não existe em algumas edições/compilações; os demais são necessários.
+                        if (name != "wisvc") failures.Add($"{name}: {ex.Message}");
+                    }
+                    catch (Exception ex) { failures.Add($"{name}: {ex.Message}"); }
+                    if (failures.Count > 0) break;
+                }
+
+                if (failures.Count == 0)
+                {
                 var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
                 var updateStore = System.IO.Path.Combine(programData, "USOPrivate", "UpdateStore");
                 if (System.IO.Directory.Exists(updateStore))
@@ -312,22 +380,37 @@ namespace KitLugia.Core
                     foreach (var f in System.IO.Directory.GetFiles(updateStore))
                         System.IO.File.Delete(f);
                 }
-
-                var usoLogs = System.IO.Path.Combine(programData, "USOShared", "Logs");
-                if (System.IO.Directory.Exists(usoLogs))
-                {
-                    foreach (var f in System.IO.Directory.GetFiles(usoLogs))
-                        System.IO.File.Delete(f);
-                    foreach (var d in System.IO.Directory.GetDirectories(usoLogs))
-                        System.IO.Directory.Delete(d, recursive: true);
                 }
             }
-            catch { }
+            catch (Exception ex) { failures.Add($"Cache: {ex.Message}"); }
+            finally
+            {
+                // Reinicia somente serviços que estavam Running antes da operação.
+                // Não liga serviços que o usuário/Windows já mantinha parados.
+                foreach (string name in servicesToRestart)
+                {
+                    try
+                    {
+                        using var service = new ServiceController(name);
+                        if (service.Status != ServiceControllerStatus.Running)
+                        {
+                            service.Start();
+                            service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+                        }
+                    }
+                    catch (Exception ex) { failures.Add($"Reinício de {name}: {ex.Message}"); }
+                }
+            }
 
-            RunProcess("net", "start wuauserv /y");
-            RunProcess("net", "start usosvc /y");
-            RunProcess("net", "start wisvc /y");
-            RunProcess("UsoClient", "RefreshSettings");
+            if (failures.Count == 0)
+            {
+                var refresh = RunProcessChecked("UsoClient", "RefreshSettings", 30000);
+                if (!refresh.Success) failures.Add(refresh.Message);
+            }
+
+            return failures.Count == 0
+                ? (true, "Cache de atualização pendente limpo; serviços que estavam ativos foram restaurados. Logs de diagnóstico foram preservados.")
+                : (false, "A atualização não foi concluída integralmente: " + string.Join(" | ", failures));
         }
 
         private static void ResetInsiderConfig(bool resetAll)
@@ -374,10 +457,10 @@ namespace KitLugia.Core
             DeleteRegTree(cu, @"SOFTWARE\Microsoft\PCHC");
         }
 
-        private static void ApplyInsiderConfig(string ring, string branch, string uiChannel, string uiBranch, int ringId, int uiVersion)
+        private static bool ApplyInsiderConfig(string ring, string branch, string uiChannel, string uiBranch, int ringId, int uiVersion)
         {
-            RunProcess("sc", "config DiagTrack start= auto");
-            RunProcess("sc", "config wisvc start= demand");
+            bool diagTrackConfigured = RunProcess("sc", "config DiagTrack start= auto");
+            bool wisvcConfigured = RunProcess("sc", "config wisvc start= demand");
 
             string[] flightTasks = {
                 @"\Microsoft\Windows\Flighting\OneSettings\RefreshCache",
@@ -389,7 +472,10 @@ namespace KitLugia.Core
                 @"\Microsoft\Windows\Flighting\FeatureConfig\UsageDataFlushing"
             };
             foreach (var task in flightTasks)
-                RunProcess("schtasks", $"/Change /ENABLE /TN \"{task}\"");
+            {
+                if (!RunProcess("schtasks", $"/Change /ENABLE /TN \"{task}\""))
+                    Logger.LogWarning("Insider", $"Tarefa opcional ausente/indisponível: {task}");
+            }
 
             SetRegDWord(Registry.LocalMachine, CurrentPoliciesDC, "AllowTelemetry", 3);
             SetRegDWord(Registry.LocalMachine,
@@ -480,11 +566,17 @@ namespace KitLugia.Core
 
             using var cu = Registry.CurrentUser;
             SetRegDWord(cu, @"SOFTWARE\Microsoft\PCHC", "UpgradeEligibility", 1);
+
+            bool registryVerified = ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "IsBuildFlightingEnabled") == 1 &&
+                ReadRegDWord(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "RingId") == ringId &&
+                string.Equals(ReadRegString(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "Ring"), ring, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(ReadRegString(Registry.LocalMachine, $@"{SelfHostPath}\Applicability", "BranchName"), branch, StringComparison.OrdinalIgnoreCase);
+            return diagTrackConfigured && wisvcConfigured && registryVerified;
         }
 
-        private static void EnableFlightSigning()
+        private static bool EnableFlightSigning()
         {
-            RunProcess("bcdedit", "/set {current} flightsigning yes");
+            return RunProcess("bcdedit", "/set {current} flightsigning yes");
         }
 
         private static int GetCurrentBuild()
@@ -495,15 +587,31 @@ namespace KitLugia.Core
             return 0;
         }
 
-        private static void RunProcess(string file, string args)
+        private static bool RunProcess(string file, string args)
         {
-            try
-            {
-                using var proc = Process.Start(new ProcessStartInfo(file, args)
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
-                proc?.WaitForExit(30000);
-            }
-            catch { }
+            var result = RunProcessChecked(file, args, 30000);
+            if (!result.Success) Logger.LogWarning("Insider", result.Message);
+            return result.Success;
+        }
+
+        private static int ReadRegDWord(RegistryKey hive, string path, string name)
+        {
+            try { using var key = hive.OpenSubKey(path); return key?.GetValue(name) is int value ? value : -1; }
+            catch { return -1; }
+        }
+
+        private static string? ReadRegString(RegistryKey hive, string path, string name)
+        {
+            try { using var key = hive.OpenSubKey(path); return key?.GetValue(name) as string; }
+            catch { return null; }
+        }
+
+        private static (bool Success, string Message) RunProcessChecked(string file, string args, int timeoutMs)
+        {
+            var (exitCode, output, error) = ProcessRunner.Run(file, args, timeoutMs);
+            return exitCode == 0
+                ? (true, string.IsNullOrWhiteSpace(output) ? $"{file} concluído." : output.Trim())
+                : (false, $"{file} {args} falhou (código {exitCode}): {error} {output}".Trim());
         }
     }
 }

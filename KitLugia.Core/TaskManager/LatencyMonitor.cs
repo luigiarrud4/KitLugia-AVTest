@@ -88,6 +88,7 @@ namespace KitLugia.Core.TaskManager
         public sealed class ProcessHardFault
         {
             public int Pid;
+            public long CreationTimeFiletime;
             public string Name = "";
             public ulong Total;         // falhas duras acumuladas na sessão
             public double PerSec;       // taxa atual (falhas que foram ao DISCO por segundo)
@@ -167,6 +168,7 @@ namespace KitLugia.Core.TaskManager
         private bool _running;
         private long _totalHardFaults;
         private double _hardFaultsPerSec;
+        private DateTime _prevHardFaultSampleUtc = DateTime.MinValue;
         private double _maxCoreDpcPct;
         private double _maxCoreDpcPct1Min;
         private int _lastDpcIsrCores;
@@ -189,7 +191,7 @@ namespace KitLugia.Core.TaskManager
         // amostras anteriores (deltas)
         private NativeMetricsHelper.KernelModule[] _kernelMods = Array.Empty<NativeMetricsHelper.KernelModule>();
         private DateTime _modsStamp = DateTime.MinValue;
-        private Dictionary<int, ulong> _prevHardFaults = new();
+        private Dictionary<int, (long CreationTimeFiletime, ulong HardFaults)> _prevHardFaults = new();
         private Dictionary<int, (string Name, long Ticks)> _dpcPairByCore = new(); // pareamento p/ duração
 
         public event Action? Updated; // UI assina; dispara no contexto capturado no Start
@@ -206,6 +208,12 @@ namespace KitLugia.Core.TaskManager
                 _running = true;
                 _startedUtc = DateTime.UtcNow;
                 _uiCtx = SynchronizationContext.Current;
+                // Não conte o intervalo em que o monitor ficou parado como uma rajada
+                // de hard faults ao reiniciar. Totais acumulados permanecem disponíveis.
+                _prevHardFaults.Clear();
+                _hardFaultsPerSec = 0;
+                _prevHardFaultSampleUtc = DateTime.MinValue;
+                foreach (var process in _hfByProc.Values) process.PerSec = 0;
                 _cts = new CancellationTokenSource();
                 _loopTask = Task.Run(() => LoopAsync(_cts.Token));
             }
@@ -242,7 +250,9 @@ namespace KitLugia.Core.TaskManager
                 _freezes.Clear();
                 _dpc1Min.Clear();
                 _totalHardFaults = 0;
+                _hardFaultsPerSec = 0;
                 _prevHardFaults.Clear();
+                _prevHardFaultSampleUtc = DateTime.MinValue;
                 _dpcPairByCore.Clear();
                 _perCore.Clear();
                 _hfByProc.Clear();
@@ -458,44 +468,70 @@ namespace KitLugia.Core.TaskManager
                         var procs = NativeMetricsHelper.EnumerateProcesses();
                         if (procs != null)
                         {
-                            var curHf = new Dictionary<int, ulong>(procs.Count);
+                            var curHf = new Dictionary<int, (long CreationTimeFiletime, ulong HardFaults)>(procs.Count);
+                            var rateByPid = new Dictionary<int, double>(procs.Count);
+                            var deltaByPid = new Dictionary<int, ulong>(procs.Count);
+                            DateTime sampleNowUtc = DateTime.UtcNow;
                             double dTotal = 0;
                             var perProc = new List<(int pid, string name, double rate)>(procs.Count);
-                            foreach (var p in procs)
-                            {
-                                curHf[p.Pid] = p.HardFaults;
-                                if (!primed && tick == 2) { }
-                                if (_prevHardFaults.TryGetValue(p.Pid, out ulong prev) && p.HardFaults >= prev)
-                                {
-                                    double d = p.HardFaults - prev; // janela = 2 ticks ≈ 2s
-                                    if (d > 0)
-                                    {
-                                        dTotal += d;
-                                        perProc.Add((p.Pid, string.IsNullOrEmpty(p.Name) ? $"({p.Pid})" : p.Name, d / 2.0));
-                                    }
-                                }
-                            }
-                            _prevHardFaults = curHf;
-                            _hardFaultsPerSec = dTotal / 2.0;
-                            _totalHardFaults += (long)dTotal;
-
                             lock (_lock)
                             {
+                                double sampleElapsedSeconds = _prevHardFaultSampleUtc == DateTime.MinValue
+                                    ? 2.0
+                                    : Math.Max(0.001, (sampleNowUtc - _prevHardFaultSampleUtc).TotalSeconds);
                                 foreach (var p in procs)
                                 {
-                                    if (!_hfByProc.TryGetValue(p.Pid, out var hf))
+                                    curHf[p.Pid] = (p.CreationTimeFiletime, p.HardFaults);
+                                    if (_prevHardFaults.TryGetValue(p.Pid, out var prev) &&
+                                        (prev.CreationTimeFiletime == 0 || p.CreationTimeFiletime == 0 ||
+                                         prev.CreationTimeFiletime == p.CreationTimeFiletime) &&
+                                        p.HardFaults >= prev.HardFaults)
                                     {
-                                        hf = new ProcessHardFault { Pid = p.Pid, Name = string.IsNullOrEmpty(p.Name) ? "(" + p.Pid + ")" : p.Name };
+                                        ulong delta = p.HardFaults - prev.HardFaults;
+                                        double rate = delta / sampleElapsedSeconds;
+                                        rateByPid[p.Pid] = rate;
+                                        deltaByPid[p.Pid] = delta;
+                                        if (delta > 0)
+                                        {
+                                            dTotal += delta;
+                                            perProc.Add((p.Pid, string.IsNullOrEmpty(p.Name) ? $"({p.Pid})" : p.Name, rate));
+                                        }
+                                    }
+                                }
+                                _prevHardFaults = curHf;
+                                _prevHardFaultSampleUtc = sampleNowUtc;
+                                _hardFaultsPerSec = dTotal / sampleElapsedSeconds;
+                                _totalHardFaults += (long)dTotal;
+
+                                foreach (var p in procs)
+                                {
+                                    if (!_hfByProc.TryGetValue(p.Pid, out var hf) ||
+                                        (hf.CreationTimeFiletime != 0 && p.CreationTimeFiletime != 0 &&
+                                         hf.CreationTimeFiletime != p.CreationTimeFiletime))
+                                    {
+                                        hf = new ProcessHardFault
+                                        {
+                                            Pid = p.Pid,
+                                            CreationTimeFiletime = p.CreationTimeFiletime,
+                                            Name = string.IsNullOrEmpty(p.Name) ? "(" + p.Pid + ")" : p.Name
+                                        };
                                         _hfByProc[p.Pid] = hf;
                                     }
+                                    hf.CreationTimeFiletime = p.CreationTimeFiletime;
                                     hf.Name = string.IsNullOrEmpty(p.Name) ? hf.Name : p.Name;
                                     hf.WorkingSetMB = p.WorkingSetBytes / 1048576.0;
                                     hf.SoftFaults = p.PageFaults;
-                                    double rate = 0;
-                                    if (_prevHardFaults.TryGetValue(p.Pid, out ulong pr) && p.HardFaults >= pr) rate = (p.HardFaults - pr) / 2.0;
-                                    hf.PerSec = rate;
-                                    hf.Total += (ulong)rate * 2;
-                                    if (hf.Total == 0 && p.HardFaults > 0) hf.Total = p.HardFaults; // 1ª amostra: valor absoluto
+                                    hf.PerSec = rateByPid.TryGetValue(p.Pid, out double rate) ? rate : 0;
+                                    if (deltaByPid.TryGetValue(p.Pid, out ulong delta)) hf.Total += delta;
+                                }
+
+                                // Mantém o histórico de processos encerrados limitado; o painel
+                                // só apresenta os 60 maiores acumulados da sessão.
+                                if (_hfByProc.Count > 512)
+                                {
+                                    foreach (int pid in _hfByProc.Values.OrderBy(p => p.Total)
+                                        .Take(_hfByProc.Count - 512).Select(p => p.Pid).ToArray())
+                                        _hfByProc.Remove(pid);
                                 }
                             }
                             var top = perProc.Where(x => x.rate >= 25).OrderByDescending(x => x.rate).Take(3).ToList();

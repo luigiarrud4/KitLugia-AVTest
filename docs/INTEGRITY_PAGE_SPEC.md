@@ -95,3 +95,27 @@ reconstrói as contagens do ComboBox via `BuildFilterOptions()` antes de
 (Protegido/Modificado/Opcional/Segurança) atualizam na hora, sem precisar sair
 e voltar na página. A seleção atual é preservada e `_rebuildingFilters` evita
 reentrância no `CategoryFilter_SelectionChanged`.
+
+## 10. Estados não verificáveis e segurança das ações (11/12/2026)
+
+- `ERROR` e `NOT_FOUND` nunca podem executar `ToggleTweak`; somente `OK` e
+  `MODIFIED` são estados elegíveis. A regra existe tanto na UI quanto no Core.
+- O score fica `—` quando existe algum check crítico `ERROR`/`NOT_FOUND` ou
+  quando não há checks verificáveis. `PENDING` continua fora do cálculo.
+- O banner informa checks não verificáveis; o ComboBox oferece filtros
+  `PENDING` e `NAO_VERIFICAVEL` além das seis facetas principais.
+- `RESTAURAR TODOS` usa uma operação explícita de restauração segura e o Core
+  serializa scans e mutações pelo mesmo gate. Um estado alterado entre a exibição
+  e o clique individual é rejeitado e pede novo scan.
+- Duplicatas exatas de serviço (mesmo ServiceName, DefaultStartMode e
+  HarmfulStartMode) permanecem no catálogo, mas não recebem peso duplicado no score.
+- A leitura de Mouse aceita os valores `REG_SZ` escritos pelo próprio toggle.
+- Secure Boot em BIOS/Legacy é não verificável (erro Win32 1 =
+  `ERROR_INVALID_FUNCTION`), não uma vulnerabilidade confirmada.
+- BCD com `ExitCode != 0` é `ERROR`, mesmo quando stderr vier vazio.
+- O check de senha ao acordar usa as políticas oficiais `ACSettingIndex` e
+  `DCSettingIndex`; não confunde `DisableLockScreen` com autenticação após sleep.
+- PATH do sistema vazio é considerado modificado. Entradas UNC e volumes de rede
+  ou removíveis indisponíveis são preservados em vez de removidos do PATH.
+- `RepairAllPathsOnce` distingue alteração de falha e informa resultado parcial;
+  também reconstrói PATH vazio.

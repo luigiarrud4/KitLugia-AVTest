@@ -23,7 +23,7 @@
                     <controls:InfoButton Grid.Column="0" ToolTipText="Quando ativado, o KitLugia verifica todos os tweaks desta pagina a cada inicializacao e reaplica automaticamente qualquer um que o Windows Update ou outro processo tenha revertido. A verificação e executada em background e não atrasa a inicializacao do app."/>
                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,0,0">
                         <TextBlock Text="&#x1F6E1;&#xFE0F; Manter Tweaks Ativos Ap&#xF3;s Reboot" FontSize="16" FontWeight="SemiBold" Foreground="White"/>
-                        <TextBlock Text="Verifica e reaplica tweaks revertidos pelo Windows a cada inicializa&#xE7;&#xE3;o." FontSize="11" Foreground="#888" Margin="0,2,0,0"/>
+                        <TextBlock Text="Salva os estados atuais e reaplica apenas os tweaks ativos a cada inicialização. Cache L2 e Timer têm manutenção individual; L3 acompanha somente esta opção geral." FontSize="11" Foreground="#888" Margin="0,2,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                     <CheckBox x:Name="ChkMaintainTweaks" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" Click="ChkMaintainTweaks_Click" VerticalAlignment="Center"/>
                 </Grid>
@@ -38,20 +38,20 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="145"/>
+                            <ColumnDefinition Width="50"/>
                         </Grid.ColumnDefinitions>
 
-                        <controls:InfoButton Grid.Column="0" ToolTipText="Define prioridade 'High' para jogos no registro via HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\GameMode. Reduz latência e melhora FPS em jogos, dando prioridade de CPU aos processos de jogos."/>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Ativa o Game Mode real do Windows para o usuário atual (GameBar: AllowAutoGameMode=1 e AutoGameModeEnabled=1). Não garante ganho de FPS; o Windows ajusta recursos quando detecta um jogo. Reinicie o jogo para confirmar o comportamento."/>
 
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="Prioridade de GPU (Game Mode)" FontSize="16" Foreground="White"/>
-                            <TextBlock Text="Define prioridade 'High' para jogos no registro." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
+                            <TextBlock Text="Ativar Game Mode do Windows" FontSize="16" Foreground="White"/>
+                            <TextBlock Text="Liga o modo de jogo automático do Windows para este usuário." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
                         </StackPanel>
 
-                        <TextBlock x:Name="StatusGame" Text="Verificando..." Grid.Column="2" VerticalAlignment="Center" Margin="0,0,20,0" Foreground="Gray" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="StatusGame" Text="Verificando..." Grid.Column="2" Width="130" TextAlignment="Right" VerticalAlignment="Center" Margin="0,0,15,0" Foreground="Gray" FontWeight="SemiBold"/>
 
-                        <CheckBox x:Name="ChkGameMode" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkGameMode_Click"/>
+                        <CheckBox x:Name="ChkGameMode" Grid.Column="3" Width="50" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource ToggleSwitchStyle}" Click="ChkGameMode_Click"/>
                     </Grid>
 
                     <Separator Background="{DynamicResource CardBorder}"/>
@@ -61,8 +61,8 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="145"/>
+                            <ColumnDefinition Width="50"/>
                         </Grid.ColumnDefinitions>
 
                         <controls:InfoButton Grid.Column="0" ToolTipText="Multi-Plane Overlay (MPO) é um recurso da GPU que permite ao DWM sobrepor múltiplos planos de imagem sem composição. Pode causar telas piscando e micro-stutters em placas NVIDIA/AMD. Desativar força o DWM a compor tudo em um único plano, resolvendo esses problemas."/>
@@ -72,9 +72,9 @@
                             <TextBlock Text="Corrige telas piscando e stutters em placas NVIDIA/AMD." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
                         </StackPanel>
 
-                        <TextBlock x:Name="StatusMPO" Text="Verificando..." Grid.Column="2" VerticalAlignment="Center" Margin="0,0,20,0" Foreground="Gray" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="StatusMPO" Text="Verificando..." Grid.Column="2" Width="130" TextAlignment="Right" VerticalAlignment="Center" Margin="0,0,15,0" Foreground="Gray" FontWeight="SemiBold"/>
 
-                        <CheckBox x:Name="ChkMPO" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkMPO_Click"/>
+                        <CheckBox x:Name="ChkMPO" Grid.Column="3" Width="50" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource ToggleSwitchStyle}" Click="ChkMPO_Click"/>
                     </Grid>
 
                     <Separator Background="{DynamicResource CardBorder}"/>
@@ -84,20 +84,20 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="145"/>
+                            <ColumnDefinition Width="50"/>
                         </Grid.ColumnDefinitions>
 
-                        <controls:InfoButton Grid.Column="0" ToolTipText="Ajusta o PlatformClock para ACPI (mais estável), desativa o Tick Dinâmico (permite interrupções de timer mais precisas) e define a resolução do timer para 1ms (padrão é 15.6ms). Reduz latência de interrupções em jogos. Efeito: melhora estabilidade de FPS."/>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Solicita resolução de timer de 1 ms para o processo KitLugia usando timeBeginPeriod. Não força HPET, não altera BCD e não garante menor latência ou FPS; o Windows pode limitar o efeito em segundo plano. A solicitação termina ao fechar o Kit."/>
 
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="Otimizar Timer &amp; Lat&#xEA;ncia (HPET)" FontSize="16" Foreground="White"/>
-                            <TextBlock Text="Ajusta PlatformClock, Tick Din&#xE2;mico e Resolu&#xE7;&#xE3;o do Timer (1ms)." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
+                            <TextBlock Text="Solicitar Timer de 1 ms (KitLugia)" FontSize="16" Foreground="White"/>
+                            <TextBlock Text="Solicitação real por processo; não altera HPET/BCD." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>
                         </StackPanel>
 
-                        <TextBlock x:Name="StatusTimer" Text="Verificando..." Grid.Column="2" VerticalAlignment="Center" Margin="0,0,20,0" Foreground="Gray" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="StatusTimer" Text="Verificando..." Grid.Column="2" Width="130" TextAlignment="Right" VerticalAlignment="Center" Margin="0,0,15,0" Foreground="Gray" FontWeight="SemiBold"/>
 
-                        <CheckBox x:Name="ChkTimer" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkTimer_Click"/>
+                        <CheckBox x:Name="ChkTimer" Grid.Column="3" Width="50" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource ToggleSwitchStyle}" Click="ChkTimer_Click"/>
                     </Grid>
 
                 </StackPanel>
@@ -132,32 +132,30 @@
                         </Grid.ColumnDefinitions>
                         <Button Grid.Column="0" Background="Transparent" BorderThickness="0" Width="30" Height="30" Cursor="Help" Margin="0,0,10,0" ToolTipService.InitialShowDelay="0" ToolTipService.ShowDuration="20000" VerticalAlignment="Top" Template="{StaticResource IconButtonTemplate}">
                             <Button.ToolTip>
-                                <ToolTip Content="Seleciona qual GPU será usada como alvo para os tweaks de agendamento (FrameQueue, Preemption, Idle, Latency). Drivers virtuais de vídeo (ex.: Virtual Display Driver) são ignorados — só GPUs físicas (dedicadas e iGPU) aparecem aqui. A GPU selecionada aqui é usada como referência para o kit aplicar os tweaks corretamente."/>
+                                <ToolTip Content="FrameQueue, Preemption, GPU Idle e Power Latency são políticas globais do Windows em GraphicsDrivers; não são configuráveis individualmente por GPU. A seção de VRAM abaixo, por outro lado, identifica e configura cada adaptador físico pela identidade PnP e chave GUID do driver."/>
                             </Button.ToolTip>
                             <TextBlock Text="&#x2139;&#xFE0F;" FontSize="16" Foreground="#AA88FF" Opacity="0.6"/>
                             
                         </Button>
-                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                            <TextBlock Text="Adaptador de Vídeo (GPU):" Foreground="#BB99FF" FontSize="12" Margin="0,0,15,4"/>
-                            <ComboBox x:Name="ChkGpuSelector" Height="32" MinWidth="280" SelectionChanged="ChkGpuSelector_SelectionChanged">
-                                <ComboBox.ItemTemplate>
-                                    <DataTemplate>
-                                        <TextBlock Text="{Binding}" Foreground="White" Padding="5"/>
-                                    </DataTemplate>
-                                </ComboBox.ItemTemplate>
-                            </ComboBox>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="15,0,0,0">
-                            <TextBlock Text="GPU alvo para tweaks de agendamento" Foreground="{DynamicResource TextDescription}" FontSize="11"/>
-                            <TextBlock Text="A VRAM abaixo mostra as GPUs físicas (drivers virtuais ignorados)." Foreground="#8877AA" FontSize="11" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                        <StackPanel Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center" Margin="0,0,0,0">
+                            <TextBlock Text="Agendamento global da GPU" Foreground="#BB99FF" FontSize="12" Margin="0,0,15,4"/>
+                            <TextBlock Text="FrameQueue, Preemption, GPU Idle e Power Latency alteram políticas globais do Windows. A VRAM abaixo é configurada individualmente por adaptador físico (identidade PnP + GUID do driver)." Foreground="#8877AA" FontSize="11" Margin="0,2,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Grid>
 
                     <Separator Background="#552288" Opacity="0.4" Margin="20,0"/>
 
                     <!-- VRAM Dedicada (dinâmico por GPU) -->
+                    <Grid Margin="20,12,20,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="GPU para configurar:" Foreground="#BB99FF" FontSize="12" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                        <ComboBox x:Name="CmbVramGpu" Grid.Column="1" MinWidth="220" Height="30" HorizontalAlignment="Stretch"
+                                  SelectionChanged="CmbVramGpu_SelectionChanged"/>
+                    </Grid>
                     <StackPanel x:Name="VramContainer" Margin="0"/>
-
                     <Separator x:Name="VramSeparator" Background="#552288" Opacity="0.4" Margin="20,0" Visibility="Collapsed"/>
 
                     <!-- FrameQueueMode -->
@@ -183,7 +181,7 @@
                         <Border Grid.Column="2" VerticalAlignment="Center" Padding="8,3" CornerRadius="4" Background="#1E0A40" BorderBrush="#7744CC" BorderThickness="1" Margin="0,0,15,0">
                             <TextBlock x:Name="StatusFrameQueue" Text="Verificando..." Foreground="#BB99FF" FontWeight="SemiBold" FontSize="12"/>
                         </Border>
-                        <CheckBox x:Name="ChkFrameQueue" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkFrameQueue_Click" Margin="0,20,20,20"/>
+                        <CheckBox x:Name="ChkFrameQueue" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkFrameQueue_Click"/>
                     </Grid>
 
                     <Separator Background="#552288" Opacity="0.4" Margin="20,0"/>
@@ -210,7 +208,7 @@
                         <Border Grid.Column="2" VerticalAlignment="Center" Padding="8,3" CornerRadius="4" Background="#1E0A40" BorderBrush="#7744CC" BorderThickness="1" Margin="0,0,15,0">
                             <TextBlock x:Name="StatusPreemption" Text="Verificando..." Foreground="#BB99FF" FontWeight="SemiBold" FontSize="12"/>
                         </Border>
-                        <CheckBox x:Name="ChkPreemption" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkPreemption_Click" Margin="0,20,20,20"/>
+                        <CheckBox x:Name="ChkPreemption" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkPreemption_Click"/>
                     </Grid>
 
                     <Separator Background="#552288" Opacity="0.4" Margin="20,0"/>
@@ -237,7 +235,7 @@
                         <Border Grid.Column="2" VerticalAlignment="Center" Padding="8,3" CornerRadius="4" Background="#1E0A40" BorderBrush="#7744CC" BorderThickness="1" Margin="0,0,15,0">
                             <TextBlock x:Name="StatusGpuIdle" Text="Verificando..." Foreground="#BB99FF" FontWeight="SemiBold" FontSize="12"/>
                         </Border>
-                        <CheckBox x:Name="ChkGpuIdle" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkGpuIdle_Click" Margin="0,20,20,20"/>
+                        <CheckBox x:Name="ChkGpuIdle" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkGpuIdle_Click"/>
                     </Grid>
 
                     <Separator Background="#552288" Opacity="0.4" Margin="20,0"/>
@@ -264,7 +262,7 @@
                         <Border Grid.Column="2" VerticalAlignment="Center" Padding="8,3" CornerRadius="4" Background="#1E0A40" BorderBrush="#7744CC" BorderThickness="1" Margin="0,0,15,0">
                             <TextBlock x:Name="StatusPowerLatency" Text="Verificando..." Foreground="#BB99FF" FontWeight="SemiBold" FontSize="12"/>
                         </Border>
-                        <CheckBox x:Name="ChkPowerLatency" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkPowerLatency_Click" Margin="0,20,20,20"/>
+                        <CheckBox x:Name="ChkPowerLatency" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkPowerLatency_Click"/>
                     </Grid>
 
                 </StackPanel>
@@ -1237,7 +1235,7 @@
                 <Border.BorderThickness>1</Border.BorderThickness>
                 <StackPanel>
 
-                    <!-- Cache L2/L3 -->
+                    <!-- Cache da CPU: uma única entrada para L2/L3; o toggle aplica o valor L2. -->
                     <Grid Margin="20">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -1250,7 +1248,6 @@
                                 <ToolTip Content="Ajusta o SecondLevelDataCache no registro com base no L2 Cache real da CPU. O Windows usa este valor para otimizar o agendamento de threads. Configurado pela Otimização Inteligente do Dashboard."/>
                             </Button.ToolTip>
                             <TextBlock Text="&#x2139;&#xFE0F;" FontSize="16" Foreground="{DynamicResource AccentColor}" Opacity="0.6"/>
-                            
                         </Button>
                         <StackPanel Grid.Column="1">
                             <TextBlock Text="Cache de CPU (L2/L3)" FontSize="16" Foreground="White"/>
@@ -1262,7 +1259,6 @@
                         </Border>
                         <CheckBox x:Name="ChkL2Cache" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkL2Cache_Click" Margin="0,20,20,20"/>
                     </Grid>
-
                     <!-- RmCacheLoc (NVIDIA) -->
                     <Grid Margin="20,0,20,20">
                         <Grid.ColumnDefinitions>
@@ -1275,17 +1271,16 @@
                             <Button.ToolTip>
                                 <ToolTip Content="RmCacheLoc e um valor do Resource Manager do driver NVIDIA (lido por nvlddmkm/RM.dll). Guias de otimização o configuram com o numero de nucleos LOGICOS da CPU. E aplicado na Class\{4d36e968...}\00xx e em todos os Video\{GUID}\0000 NVIDIA (requer admin). So tem efeito com GPU NVIDIA - AMD/Intel ignoram o valor."/>
                             </Button.ToolTip>
-                            <TextBlock Text="&#x2139;&#xFE0F;" FontSize="13" Foreground="{DynamicResource AccentColor}" Opacity="0.6"/>
-                            
+                            <TextBlock Text="&#x2139;&#xFE0F;" FontSize="16" Foreground="{DynamicResource AccentColor}" Opacity="0.6"/>
                         </Button>
                         <StackPanel Grid.Column="1">
-                            <TextBlock Text="RmCacheLoc (NVIDIA)" FontSize="13" Foreground="White"/>
-                            <TextBlock x:Name="InfoRmCacheLoc" Text="Configurado com o numero de nucleos logicos." FontSize="11" Foreground="{DynamicResource TextDescription}" Margin="0,2,0,0"/>
+                            <TextBlock Text="RmCacheLoc (NVIDIA)" FontSize="16" Foreground="White"/>
+                            <TextBlock x:Name="InfoRmCacheLoc" Text="Configurado com o numero de nucleos logicos." FontSize="12" Foreground="{DynamicResource TextDescription}" Margin="0,2,0,0"/>
                         </StackPanel>
                         <Border Grid.Column="2" VerticalAlignment="Center" Padding="8,3" CornerRadius="4" Background="#0A2838" BorderBrush="#1A6B80" BorderThickness="1" Margin="0,0,15,0">
                             <TextBlock x:Name="StatusRmCacheLoc" Text="Verificando..." Foreground="#4FC3F7" FontWeight="SemiBold" FontSize="12"/>
                         </Border>
-                        <CheckBox x:Name="ChkRmCacheLoc" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkRmCacheLoc_Click" Margin="0,10,20,10"/>
+                        <CheckBox x:Name="ChkRmCacheLoc" Grid.Column="3" Style="{StaticResource ToggleSwitchStyle}" Click="ChkRmCacheLoc_Click" Margin="0,20,20,20"/>
                     </Grid>
 
                     <!-- Nagle's Algorithm -->
@@ -1379,14 +1374,14 @@
                         </Grid.ColumnDefinitions>
                         <Button Grid.Column="0" Background="Transparent" BorderThickness="0" Width="30" Height="30" Cursor="Help" Margin="0,0,10,0" ToolTipService.InitialShowDelay="0" ToolTipService.ShowDuration="20000" VerticalAlignment="Top" Template="{StaticResource IconButtonTemplate}">
                             <Button.ToolTip>
-                                <ToolTip Content="TDR (Timeout Detection &amp; Recovery) reinicia o driver GPU se ele travar por mais de 2s. Aumentar TdrDelay para 10s evita resets falsos em jogos pesados com shaders complexos ou texturas HD. Útil se você receber 'driver parou de responder e foi recuperado'. Padrão: 2s. Recomendado: 10s."/>
+                                <ToolTip Content="TdrDelay altera o tempo que o Windows espera antes de iniciar a recuperação do driver gráfico. O padrão é 2s; 10s pode evitar alguns timeouts durante cargas específicas, mas também prolonga a tela congelada quando a GPU realmente trava. É uma chave de diagnóstico da Microsoft, não aumenta FPS nem corrige a causa do travamento. Reinicie para aplicar."/>
                             </Button.ToolTip>
                             <TextBlock Text="&#x2139;&#xFE0F;" FontSize="16" Foreground="{DynamicResource AccentColor}" Opacity="0.6"/>
                             
                         </Button>
                         <StackPanel Grid.Column="1">
                             <TextBlock Text="Aumentar TDR Delay (GPU Timeout)" FontSize="16" Foreground="White"/>
-                            <TextBlock Text="Evita resets falsos do driver GPU em jogos pesados (2s &#x2192; 10s)." FontSize="12" Foreground="{DynamicResource TextDescription}" Margin="0,2,0,0"/>
+                            <TextBlock Text="Amplia a espera antes da recuperação do driver (2s → 10s); pode prolongar travamentos." FontSize="12" Foreground="{DynamicResource TextDescription}" Margin="0,2,0,0"/>
                         </StackPanel>
                         <Border Grid.Column="2" VerticalAlignment="Center" Padding="8,3" CornerRadius="4" Background="#0A2838" BorderBrush="#1A6B80" BorderThickness="1" Margin="0,0,15,0">
                             <TextBlock x:Name="StatusTdr" Text="Verificando..." Foreground="#4FC3F7" FontWeight="SemiBold" FontSize="12"/>
@@ -1830,7 +1825,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <controls:InfoButton Grid.Column="0" ToolTipText="Delivery Optimization: o Windows baixa updates via P2P e TAMBÉM FAZ UPLOAD de pedaços dos updates para outros PCs (na sua LAN ou até na internet!). Em jogos online, esse upload rouba banda e aumenta ping. Esta configuração limita ao modo LAN-only + cap de 10Mbps down / 5Mbps up. Updates continuam funcionando normalmente — só param de usar sua banda de upload como seed."/>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Delivery Optimization: usa modo HTTP sem compartilhamento P2P e limita downloads em primeiro e segundo plano a 1.250 KB/s (aprox. 10 Mbps) cada. Usa políticas atuais DOMaxForegroundDownloadBandwidth e DOMaxBackgroundDownloadBandwidth, cujas unidades são KB/s."/>
                         <StackPanel Grid.Column="1">
                             <TextBlock Text="Restringir Delivery Optimization (upload P2P)" FontSize="16" Foreground="White"/>
                             <TextBlock Text="Para o upload P2P de updates; mantém downloads funcionando." FontSize="12" Foreground="#808080" Margin="0,2,0,0"/>

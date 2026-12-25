@@ -43,6 +43,7 @@
                 
                 <!-- STATUS CARD -->
                 <Border Grid.Row="0" Style="{StaticResource CompactCardStyle}" Padding="25" Margin="0,0,0,15">
+                    <StackPanel>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -128,6 +129,31 @@
                             </ToggleButton>
                         </StackPanel>
                     </Grid>
+
+                    <!-- CONFIGURACAO RAPIDA: so no motor Automatico. Logo abaixo do botao
+                         que liga/desliga o GameBoost: escolhe a prioridade do app em foco. -->
+                    <Border x:Name="PanelAutoPriority" Visibility="Collapsed" Margin="0,15,0,0"
+                            Padding="0,12,0,0" BorderBrush="#2AFFFFFF" BorderThickness="0,1,0,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock Text="PRIORIDADE NO FOCO (AUTOMÁTICO)" FontWeight="SemiBold" FontSize="12" Foreground="White"/>
+                                <TextBlock Text="Prioridade dada ao app em foco. Quando ele perde o foco, a prioridade original volta."
+                                           FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <ComboBox x:Name="CmbAutoPriority" Grid.Column="1" Width="180" Height="34" FontSize="13"
+                                      VerticalAlignment="Center" Margin="10,0,0,0" Cursor="Hand"
+                                      SelectionChanged="CmbAutoPriority_SelectionChanged">
+                                <ComboBoxItem Content="Alta (High)" Tag="high"/>
+                                <ComboBoxItem Content="Acima do normal" Tag="abovenormal"/>
+                                <ComboBoxItem Content="Normal" Tag="normal"/>
+                            </ComboBox>
+                        </Grid>
+                    </Border>
+                    </StackPanel>
                 </Border>
                 
                 <!-- CARD 2: CONFIGURA&#xC7;&#xD5;ES DO SISTEMA -->
@@ -182,7 +208,7 @@
         <!-- CARD 3: COMPORTAMENTO AO FECHAR -->
         <Border Grid.Row="2" Style="{StaticResource CompactCardStyle}" Padding="20" Margin="0,0,0,15">
             <StackPanel>
-                <TextBlock Text="COMPORTAMENTO AO FECHAR" Foreground="#666" FontSize="12" FontWeight="Bold" Margin="0,0,0,15"/>
+                <TextBlock Text="PROTEÇÃO DE PROCESSOS" Foreground="#666" FontSize="12" FontWeight="Bold" Margin="0,0,0,15"/>
                 
                 <Grid Margin="0,5">
                     <Grid.ColumnDefinitions>
@@ -191,10 +217,8 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                        <TextBlock Text="ProBalance" FontWeight="SemiBold" FontSize="13" Foreground="White"/>
-                        <TextBlock Text="Gerenciamento de processos background" FontSize="11" Foreground="#888"/>
-                        <TextBlock Text="&#x26A0;&#xFE0F; Inst&#xE1;vel - Em testes. Se tiver problemas, desative imediatamente." 
-                                   FontSize="13" Foreground="#FF6B6B" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                        <TextBlock Text="ProBalance do motor" FontWeight="SemiBold" FontSize="13" Foreground="White"/>
+                        <TextBlock Text="Opcional e independente para cada motor" FontSize="11" Foreground="#888"/>
                     </StackPanel>
                     <TextBlock x:Name="TxtProBalanceStatus" Grid.Column="1" Text="ATIVADO" 
                                FontSize="11" FontWeight="Bold" 
@@ -216,7 +240,7 @@
                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                     <TextBlock Text="&#x1F3AE; Motor do GameBoost" FontSize="16" FontWeight="Bold" Foreground="White" Margin="0,0,0,5"/>
                     <TextBlock x:Name="TxtEngineDescription"
-                               Text="&#x1F916; Autom&#xE1;tico (RECOMENDADO): escolhe tudo sozinho por cena - CPU/I-O/Page din&#xE2;micos, timer s&#xF3; no loading, revert autom&#xE1;tico ao perder o foco"
+                               Text="&#x1F916; Autom&#xE1;tico (RECOMENDADO): escolhe tudo sozinho por cena - CPU (prioridade escolhida na caixa acima)/I-O/Page din&#xE2;micos, timer s&#xF3; no loading, revert autom&#xE1;tico ao perder o foco"
                                FontSize="12" Foreground="#AAA" Margin="0,5,0,0" TextWrapping="Wrap"/>
                     <TextBlock Text="V1-V4 s&#xE3;o legado: continuam dispon&#xED;veis, mas cada um fixa um valor e n&#xE3;o se adapta à cena."
                                FontSize="11" Foreground="#777" Margin="0,4,0,0" TextWrapping="Wrap"/>

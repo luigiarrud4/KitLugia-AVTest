@@ -27,6 +27,7 @@ namespace KitLugia.GUI.Pages
         private bool _isLoading;
         private int _processFilter; // 0=todos, 1=só rodando, 2=só parados
         private KitLugia.GUI.Controls.ProcessPickerOverlay? _currentPicker;
+        private KitLugia.GUI.Controls.ProcessPickerOverlay? _currentDiskPicker;
 
         private static readonly System.Windows.Media.FontFamily _emojiFont =
             new System.Windows.Media.FontFamily("Segoe UI Emoji, Segoe UI, Arial");
@@ -81,6 +82,11 @@ namespace KitLugia.GUI.Pages
                 _currentPicker.ProcessSelected -= OnPickerProcessSelected;
                 _currentPicker.OverlayClosed -= OnPickerOverlayClosed;
             }
+            if (_currentDiskPicker != null)
+            {
+                _currentDiskPicker.ProcessSelected -= OnDiskPickerProcessSelected;
+                _currentDiskPicker.OverlayClosed -= OnDiskPickerOverlayClosed;
+            }
         }
 
         private void TraySettingsPage_Unloaded(object sender, RoutedEventArgs e)
@@ -120,7 +126,7 @@ namespace KitLugia.GUI.Pages
             ChkTurboShutdown.IsChecked = tray.TurboShutdownEnabled;
 
             // ISLC: valores CALCULADOS pela RAM (o usuário não digita nada).
-            // Desmarcar o automático libera os campos para calibração manual.
+            // Os limites ISLC agora são sempre derivados da RAM física instalada.
             PnlIslcSettings.Visibility = tray.StandbyCleanEnabled ? Visibility.Visible : Visibility.Collapsed;
             ChkIslcAuto.IsChecked = tray.IslcAutoTune;
             RefreshIslcFields(tray);
@@ -143,6 +149,706 @@ namespace KitLugia.GUI.Pages
             RefreshRamDisplay();
             RefreshProcessLimitsStatus();
             UpdateIslcStatus();
+            if (PanelDiskSection != null && PanelDiskSection.Visibility == Visibility.Visible)
+                RefreshDiskProcessList();
+        }
+
+        // ── Card "DISCO POR PROCESSO" (recolhível, minimizado por padrão) ──
+        private bool _diskRefreshBusy;
+
+        private sealed class DiskProcessSnapshot
+        {
+            public string Name { get; init; } = "";
+            public int LimitPercent { get; init; } = 50;
+            public bool Enabled { get; init; } = true;
+            public int PrimaryPid { get; init; }
+            public int[] Pids { get; init; } = Array.Empty<int>();
+            public double ReadBps { get; init; }
+            public double WriteBps { get; init; }
+            public double Iops { get; init; }
+            public double TotalBps => ReadBps + WriteBps;
+            public bool IsRunning => Pids.Length > 0;
+            public bool IsThrottled { get; init; }
+        }
+
+        private sealed class DiskRowRefs
+        {
+            public required string ProcessName { get; init; }
+            public required TextBlock NameTb { get; init; }
+            public required TextBlock PctTb { get; init; }
+            public required TextBlock ReadTb { get; init; }
+            public required TextBlock WriteTb { get; init; }
+            public required TextBlock IopsTb { get; init; }
+            public required TextBox LimitBox { get; init; }
+            public required Button LimitBtn { get; init; }
+            public required Button GearBtn { get; init; }
+            public required CheckBox Toggle { get; init; }
+        }
+
+        private void TglDiskSection_Click(object sender, RoutedEventArgs e)
+        {
+            bool expand = PanelDiskSection.Visibility != Visibility.Visible;
+            PanelDiskSection.Visibility = expand ? Visibility.Visible : Visibility.Collapsed;
+            if (DiskChevron != null) DiskChevron.Text = expand ? "\u25BC" : "\u25B6";
+            if (expand)
+            {
+                LoadDiskProcessLimits();
+                RefreshDiskProcessList();
+            }
+        }
+
+        private void LoadDiskProcessLimits()
+        {
+            var cfgs = KitLugia.Core.TaskManager.DiskLimitStore.GetAll()
+                .OrderBy(c => c.ProcessName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            DiskProcessPanel.Children.Clear();
+            bool hasAny = cfgs.Count > 0;
+            DiskHeaderGrid.Visibility = hasAny ? Visibility.Visible : Visibility.Collapsed;
+            TxtNoDiskProcesses.Visibility = hasAny ? Visibility.Collapsed : Visibility.Visible;
+
+            foreach (var cfg in cfgs)
+            {
+                DiskProcessPanel.Children.Add(BuildDiskRow(new DiskProcessSnapshot
+                {
+                    Name = cfg.ProcessName,
+                    LimitPercent = cfg.LimitPercent,
+                    Enabled = cfg.Enabled
+                }));
+            }
+        }
+
+        private async void RefreshDiskProcessList()
+        {
+            if (_diskRefreshBusy) return;
+            _diskRefreshBusy = true;
+            try
+            {
+                var data = await Task.Run(() =>
+                {
+                    var disk = KitLugia.Core.TaskManager.DiskMetrics.Read();
+                    var cfgs = KitLugia.Core.TaskManager.DiskLimitStore.GetAll()
+                        .OrderBy(c => c.ProcessName, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    var rows = new List<DiskProcessSnapshot>(cfgs.Count);
+
+                    foreach (var cfg in cfgs)
+                    {
+                        double readBps = 0, writeBps = 0, iops = 0;
+                        var pids = new List<int>();
+                        bool throttled = false;
+
+                        try
+                        {
+                            foreach (var proc in System.Diagnostics.Process.GetProcessesByName(cfg.ProcessName))
+                            {
+                                try
+                                {
+                                    if (proc.Id <= 4) continue;
+                                    pids.Add(proc.Id);
+                                    if (KitLugia.Core.TaskManager.DiskIoGuard.IsManualThrottled(proc.Id))
+                                        throttled = true;
+                                    var io = KitLugia.Core.TaskManager.ProcessIoHelper.SampleProcessIo(proc.Id);
+                                    readBps += io.ReadBytesPerSec;
+                                    writeBps += io.WriteBytesPerSec;
+                                    iops += io.ReadOpsPerSec + io.WriteOpsPerSec;
+                                }
+                                catch { }
+                                finally { try { proc.Dispose(); } catch { } }
+                            }
+                        }
+                        catch { }
+
+                        rows.Add(new DiskProcessSnapshot
+                        {
+                            Name = cfg.ProcessName,
+                            LimitPercent = cfg.LimitPercent,
+                            Enabled = cfg.Enabled,
+                            PrimaryPid = pids.Count > 0 ? pids[0] : -1,
+                            Pids = pids.ToArray(),
+                            ReadBps = readBps,
+                            WriteBps = writeBps,
+                            Iops = iops,
+                            IsThrottled = throttled
+                        });
+                    }
+
+                    return (disk, Rows: rows);
+                });
+
+                if (!IsLoaded || PanelDiskSection.Visibility != Visibility.Visible) return;
+                UpdateDiskUi(data.disk, data.Rows);
+            }
+            catch (Exception ex) { Logger.LogWarning("DiskPorProcesso", ex.Message); }
+            finally { _diskRefreshBusy = false; }
+        }
+
+        private void UpdateDiskUi(KitLugia.Core.TaskManager.DiskMetrics.DiskSample disk,
+            List<DiskProcessSnapshot> rows)
+        {
+            TxtDiskSummary.Text =
+                $"Disco: {disk.BusyPercent:0}% de uso  ·  Latência média: {disk.LatencyMs:0.0} ms  ·  Total no disco: {FormatDiskRate(disk.BytesPerSec)}";
+
+            bool hasAny = rows.Count > 0;
+            DiskHeaderGrid.Visibility = hasAny ? Visibility.Visible : Visibility.Collapsed;
+            TxtNoDiskProcesses.Visibility = hasAny ? Visibility.Collapsed : Visibility.Visible;
+
+            bool sameLayout = DiskProcessPanel.Children.Count == rows.Count;
+            if (sameLayout)
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (DiskProcessPanel.Children[i] is not Grid g || g.Tag is not DiskRowRefs refs ||
+                        !refs.ProcessName.Equals(rows[i].Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        sameLayout = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!sameLayout)
+            {
+                DiskProcessPanel.Children.Clear();
+                foreach (var r in rows)
+                {
+                    var g = BuildDiskRow(r);
+                    if (g.Tag is DiskRowRefs refs)
+                        ApplyDiskRowValues(refs, r, disk);
+                    DiskProcessPanel.Children.Add(g);
+                }
+                return;
+            }
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (DiskProcessPanel.Children[i] is Grid g && g.Tag is DiskRowRefs refs)
+                    ApplyDiskRowValues(refs, rows[i], disk);
+            }
+        }
+
+        private static string FormatDiskProcessDisplayName(string name, DiskProcessSnapshot r)
+        {
+            string display = string.IsNullOrEmpty(name)
+                ? "?"
+                : char.ToUpper(name[0]) + name.Substring(1);
+            if (!r.IsRunning) return $"{display} (parado)";
+            return r.Pids.Length > 1 ? $"{display} (×{r.Pids.Length})" : $"{display} ({r.PrimaryPid})";
+        }
+
+        private Grid BuildDiskRow(DiskProcessSnapshot r)
+        {
+            var grid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(164) });
+
+            var nameTb = new TextBlock
+            {
+                Text = FormatDiskProcessDisplayName(r.Name, r),
+                FontSize = 11,
+                Foreground = new System.Windows.Media.SolidColorBrush(r.IsRunning
+                    ? System.Windows.Media.Color.FromRgb(0xCC, 0xCC, 0xCC)
+                    : System.Windows.Media.Color.FromRgb(0x77, 0x77, 0x77)),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(nameTb, 0);
+            grid.Children.Add(nameTb);
+
+            var pctTb = new TextBlock
+            {
+                Text = "—",
+                FontSize = 11,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x9A, 0x9A, 0x9A))
+            };
+            Grid.SetColumn(pctTb, 1);
+            grid.Children.Add(pctTb);
+
+            var readTb = AddDiskCell(grid, 2, "—");
+            var writeTb = AddDiskCell(grid, 3, "—");
+            var iopsTb = AddDiskCell(grid, 4, "—");
+
+            var limitBox = new TextBox
+            {
+                Text = r.LimitPercent.ToString(),
+                Width = 44,
+                Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(37, 37, 37)),
+                Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 215, 0)),
+                BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(68, 68, 68)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4, 2, 4, 2),
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                TextAlignment = System.Windows.TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Tag = r.Name,
+                ToolTip = "Limite de disco deste processo (%)"
+            };
+            limitBox.LostFocus += DiskLimitBox_LostFocus;
+
+            var pctLabel = new TextBlock
+            {
+                Text = "%",
+                FontSize = 11,
+                Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(102, 102, 102)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 0),
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Left
+            };
+            var limitPanel = new StackPanel
+            {
+                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            limitPanel.Children.Add(limitBox);
+            limitPanel.Children.Add(pctLabel);
+            Grid.SetColumn(limitPanel, 5);
+            grid.Children.Add(limitPanel);
+
+            var actions = new StackPanel
+            {
+                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            // 🎯 / ✔ — aplicar/liberar agora
+            var limitBtn = MakeDiskRowButton(
+                r.IsThrottled ? "\u2714" : "\uD83C\uDFAF",
+                r.IsRunning
+                    ? (r.IsThrottled
+                        ? "Liberar o limite de disco deste processo"
+                        : "Limitar agora este processo ao teto configurado")
+                    : "Processo não está rodando",
+                r.PrimaryPid, r.Name, DiskRow_Limit_Click,
+                r.IsThrottled ? System.Windows.Media.Color.FromRgb(0x4C, 0xAF, 0x50)
+                              : System.Windows.Media.Color.FromRgb(0xFF, 0xD7, 0x00));
+            limitBtn.IsEnabled = r.IsRunning;
+            limitBtn.Opacity = r.IsRunning ? 1.0 : 0.35;
+            actions.Children.Add(limitBtn);
+
+            // ⚙️ — menu de configuracoes do processo
+            var gearBtn = MakeDiskRowButton(
+                "\u2699\uFE0F", "Configurações do processo", r.PrimaryPid, r.Name, DiskRow_Gear_Click,
+                System.Windows.Media.Color.FromRgb(0x99, 0x99, 0x99));
+            actions.Children.Add(gearBtn);
+
+            // Toggle — ativa/desativa o limite salvo deste processo
+            var toggle = new CheckBox
+            {
+                IsChecked = r.Enabled,
+                Style = (Style)FindResource("TrayToggle"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 4, 0),
+                Tag = r.Name,
+                ToolTip = r.Enabled
+                    ? "Limite de disco salvo para este processo está ATIVO"
+                    : "Ativar limite de disco salvo para este processo"
+            };
+            toggle.Click += DiskRow_Toggle_Click;
+            actions.Children.Add(toggle);
+
+            // ✕ — remover a configuração salva deste processo
+            actions.Children.Add(MakeDiskRowButton(
+                "\u2715", "Remover a configuração de disco deste processo", r.PrimaryPid, r.Name,
+                DiskRow_Remove_Click, System.Windows.Media.Color.FromRgb(0xD3, 0x2F, 0x2F)));
+
+            Grid.SetColumn(actions, 6);
+            grid.Children.Add(actions);
+
+            grid.Tag = new DiskRowRefs
+            {
+                ProcessName = r.Name,
+                NameTb = nameTb,
+                PctTb = pctTb,
+                ReadTb = readTb,
+                WriteTb = writeTb,
+                IopsTb = iopsTb,
+                LimitBox = limitBox,
+                LimitBtn = limitBtn,
+                GearBtn = gearBtn,
+                Toggle = toggle
+            };
+            return grid;
+        }
+
+        private static void ApplyDiskRowValues(DiskRowRefs refs, DiskProcessSnapshot r,
+            KitLugia.Core.TaskManager.DiskMetrics.DiskSample disk)
+        {
+            refs.NameTb.Text = FormatDiskProcessDisplayName(r.Name, r);
+            refs.NameTb.Foreground = new System.Windows.Media.SolidColorBrush(r.IsRunning
+                ? System.Windows.Media.Color.FromRgb(0xCC, 0xCC, 0xCC)
+                : System.Windows.Media.Color.FromRgb(0x77, 0x77, 0x77));
+
+            if (r.IsRunning)
+            {
+                double share = disk.BytesPerSec > 0 ? Math.Min(1.0, r.TotalBps / disk.BytesPerSec) : 0;
+                double pct = Math.Min(100, disk.BusyPercent * share);
+                refs.PctTb.Text = $"{pct:0.0}%";
+                refs.PctTb.Foreground = new System.Windows.Media.SolidColorBrush(pct >= 50
+                    ? System.Windows.Media.Color.FromRgb(0xFF, 0xD7, 0x00)
+                    : System.Windows.Media.Color.FromRgb(0x9A, 0x9A, 0x9A));
+                refs.ReadTb.Text = FormatDiskRate(r.ReadBps);
+                refs.WriteTb.Text = FormatDiskRate(r.WriteBps);
+                refs.IopsTb.Text = $"{r.Iops:0}";
+            }
+            else
+            {
+                refs.PctTb.Text = "—";
+                refs.PctTb.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x55, 0x55, 0x55));
+                refs.ReadTb.Text = "—";
+                refs.WriteTb.Text = "—";
+                refs.IopsTb.Text = "—";
+            }
+
+            if (!refs.LimitBox.IsKeyboardFocusWithin)
+                refs.LimitBox.Text = r.LimitPercent.ToString();
+
+            refs.LimitBtn.Tag = r.PrimaryPid;
+            refs.LimitBtn.IsEnabled = r.IsRunning;
+            refs.LimitBtn.Opacity = r.IsRunning ? 1.0 : 0.35;
+            refs.LimitBtn.Content = r.IsThrottled ? "\u2714" : "\uD83C\uDFAF";
+            refs.LimitBtn.Foreground = new System.Windows.Media.SolidColorBrush(r.IsThrottled
+                ? System.Windows.Media.Color.FromRgb(0x4C, 0xAF, 0x50)
+                : System.Windows.Media.Color.FromRgb(0xFF, 0xD7, 0x00));
+            refs.LimitBtn.ToolTip = r.IsRunning
+                ? (r.IsThrottled
+                    ? "Liberar o limite de disco deste processo"
+                    : "Limitar agora este processo ao teto configurado")
+                : "Processo não está rodando";
+
+            refs.GearBtn.Tag = r.PrimaryPid;
+            refs.Toggle.IsChecked = r.Enabled;
+            refs.Toggle.ToolTip = r.Enabled
+                ? "Limite de disco salvo para este processo está ATIVO"
+                : "Ativar limite de disco salvo para este processo";
+        }
+
+        private static TextBlock AddDiskCell(Grid grid, int column, string text)
+        {
+            var tb = new TextBlock
+            {
+                Text = text,
+                FontSize = 11,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x9A, 0x9A, 0x9A))
+            };
+            Grid.SetColumn(tb, column);
+            grid.Children.Add(tb);
+            return tb;
+        }
+
+        private static Button MakeDiskRowButton(string glyph, string tip, int pid, string name,
+            RoutedEventHandler handler, System.Windows.Media.Color color)
+        {
+            var b = new Button
+            {
+                Content = glyph,
+                Width = 26,
+                Height = 26,
+                Margin = new Thickness(2, 0, 0, 0),
+                Background = System.Windows.Media.Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = new System.Windows.Media.SolidColorBrush(color),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = tip,
+                Tag = pid,
+                CommandParameter = name
+            };
+            try
+            {
+                if (Application.Current?.TryFindResource("IconButtonTemplate") is ControlTemplate tpl)
+                    b.Template = tpl;
+            }
+            catch { }
+            b.Click += handler;
+            return b;
+        }
+
+        private void BtnOpenDiskProcessPicker_Click(object sender, RoutedEventArgs e)
+        {
+            var mw = Application.Current.MainWindow as MainWindow;
+            if (mw == null) return;
+
+            var overlayContainer = mw.FindName("OverlayContainer") as System.Windows.Controls.Grid;
+            if (overlayContainer == null) return;
+
+            var existing = overlayContainer.Children.OfType<KitLugia.GUI.Controls.ProcessPickerOverlay>().FirstOrDefault();
+            if (existing != null)
+                overlayContainer.Children.Remove(existing);
+
+            var picker = new KitLugia.GUI.Controls.ProcessPickerOverlay(KitLugia.GUI.Controls.ProcessPickerMode.Disk);
+            picker.ProcessSelected += OnDiskPickerProcessSelected;
+            picker.OverlayClosed += OnDiskPickerOverlayClosed;
+            _currentDiskPicker = picker;
+
+            overlayContainer.Children.Add(picker);
+            overlayContainer.Visibility = Visibility.Visible;
+            picker.Open();
+        }
+
+        private void OnDiskPickerProcessSelected(List<string> names, long limitPercent)
+        {
+            if (_currentDiskPicker == null) return;
+            var mw = Application.Current.MainWindow as MainWindow;
+            if (mw != null && mw.FindName("OverlayContainer") is System.Windows.Controls.Grid overlayContainer)
+            {
+                overlayContainer.Children.Remove(_currentDiskPicker);
+                overlayContainer.Visibility = Visibility.Collapsed;
+            }
+            _currentDiskPicker = null;
+
+            int pct = (int)Math.Clamp(limitPercent, 10, 90);
+            foreach (var raw in names)
+            {
+                string name = raw.Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(name)) continue;
+                KitLugia.Core.TaskManager.DiskLimitStore.Save(new KitLugia.Core.TaskManager.DiskProcessLimitConfig
+                {
+                    ProcessName = name,
+                    LimitPercent = pct,
+                    Enabled = true
+                });
+            }
+            GetTrayService()?.ReloadDiskProcessLimits();
+            LoadDiskProcessLimits();
+            RefreshDiskProcessList();
+            ShowDiskCardMessage(names.Count == 1
+                ? $"{names[0]} adicionado com limite de {pct}% de disco."
+                : $"{names.Count} processos adicionados com limite de {pct}% de disco.");
+        }
+
+        private void OnDiskPickerOverlayClosed()
+        {
+            if (_currentDiskPicker == null) return;
+            var mw = Application.Current.MainWindow as MainWindow;
+            if (mw != null && mw.FindName("OverlayContainer") is System.Windows.Controls.Grid overlayContainer)
+            {
+                overlayContainer.Children.Remove(_currentDiskPicker);
+                overlayContainer.Visibility = Visibility.Collapsed;
+            }
+            _currentDiskPicker = null;
+        }
+
+        private void BtnDiskAddByFile_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Selecione o executável do processo",
+                Filter = "Executáveis (*.exe)|*.exe",
+                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)
+            };
+
+            if (dialog.ShowDialog() != true) return;
+
+            string processName = System.IO.Path.GetFileNameWithoutExtension(dialog.FileName)
+                .ToLowerInvariant();
+            int pct = GetTrayService()?.DiskGuardMaxPercent ?? 50;
+
+            KitLugia.Core.TaskManager.DiskLimitStore.Save(new KitLugia.Core.TaskManager.DiskProcessLimitConfig
+            {
+                ProcessName = processName,
+                LimitPercent = Math.Clamp(pct, 10, 90),
+                Enabled = true
+            });
+            GetTrayService()?.ReloadDiskProcessLimits();
+            LoadDiskProcessLimits();
+            RefreshDiskProcessList();
+            ShowDiskCardMessage($"{processName} → {Math.Clamp(pct, 10, 90)}% de disco (ajuste conforme necessário).");
+        }
+
+        private void DiskRow_Limit_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button btn) return;
+            string name = btn.CommandParameter as string ?? "processo";
+            try
+            {
+                var runningPids = new List<int>();
+                foreach (var p in System.Diagnostics.Process.GetProcessesByName(name))
+                {
+                    try { if (p.Id > 4) runningPids.Add(p.Id); }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+
+                if (runningPids.Count == 0)
+                {
+                    ShowDiskCardMessage($"{name} não está rodando no momento.");
+                    return;
+                }
+
+                bool anyLimited = runningPids.Any(KitLugia.Core.TaskManager.DiskIoGuard.IsManualThrottled);
+                if (anyLimited)
+                {
+                    KitLugia.Core.TaskManager.DiskIoGuard.ReleaseByName(name);
+                    ShowDiskCardMessage($"{name} liberado do limite de disco.");
+                }
+                else
+                {
+                    int pct = KitLugia.Core.TaskManager.DiskLimitStore.Get(name)?.LimitPercent
+                        ?? (GetTrayService()?.DiskGuardMaxPercent ?? 50);
+                    int applied = 0;
+                    foreach (var pid in runningPids)
+                    {
+                        if (KitLugia.Core.TaskManager.DiskIoGuard.ThrottleManually(pid, name, pct))
+                            applied++;
+                    }
+                    if (applied > 0)
+                        ShowDiskCardMessage($"{name} ({applied} {(applied == 1 ? "instância" : "instâncias")}) limitado a {pct}% de disco.");
+                }
+            }
+            catch (Exception ex) { Logger.LogWarning("DiskPorProcesso", ex.Message); }
+            RefreshDiskProcessList();
+        }
+
+        private void DiskRow_Kill_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button btn || btn.Tag is not int pid) return;
+            string name = btn.CommandParameter as string ?? "processo";
+            if (System.Windows.MessageBox.Show($"Encerrar {name} (PID {pid})?\n\nDados não salvos desse processo serão perdidos.",
+                    "Encerrar processo", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Warning) != System.Windows.MessageBoxResult.Yes)
+                return;
+            try
+            {
+                var p = System.Diagnostics.Process.GetProcessById(pid);
+                p.Kill();
+                Logger.Log($"⛔ Disco por processo: {name} ({pid}) encerrado pelo usuário.");
+                ShowDiskCardMessage($"{name} ({pid}) encerrado.");
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Não foi possível encerrar {name} ({pid}):\n{ex.Message}",
+                    "Encerrar processo", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            }
+            RefreshDiskProcessList();
+        }
+
+        private void DiskRow_Open_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button btn || btn.Tag is not int pid) return;
+            try
+            {
+                var p = System.Diagnostics.Process.GetProcessById(pid);
+                string? path = null;
+                try { path = p.MainModule?.FileName; } catch { }
+                if (string.IsNullOrEmpty(path))
+                {
+                    System.Windows.MessageBox.Show("Não foi possível obter o arquivo deste processo (pode ser elevado ou do sistema).",
+                        "Abrir local", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+                    return;
+                }
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{path}\"")
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Não foi possível abrir o local: {ex.Message}", "Abrir local", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            }
+        }
+
+        private void DiskLimitBox_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is not TextBox box || box.Tag is not string name) return;
+            var tray = GetTrayService();
+            int fallback = tray?.DiskGuardMaxPercent ?? 50;
+            if (!int.TryParse(box.Text?.Trim(), out int pct) || pct < 10 || pct > 90)
+            {
+                box.Text = (KitLugia.Core.TaskManager.DiskLimitStore.Get(name)?.LimitPercent ?? fallback).ToString();
+                return;
+            }
+            var existing = KitLugia.Core.TaskManager.DiskLimitStore.Get(name);
+            KitLugia.Core.TaskManager.DiskLimitStore.Save(new KitLugia.Core.TaskManager.DiskProcessLimitConfig
+            {
+                ProcessName = name,
+                LimitPercent = pct,
+                Enabled = existing?.Enabled ?? true
+            });
+            box.Text = pct.ToString();
+            tray?.ReloadDiskProcessLimits();
+        }
+
+        private void DiskRow_Toggle_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not CheckBox chk || chk.Tag is not string name) return;
+            bool on = chk.IsChecked == true;
+            var existing = KitLugia.Core.TaskManager.DiskLimitStore.Get(name);
+            int pct = existing?.LimitPercent ?? (GetTrayService()?.DiskGuardMaxPercent ?? 50);
+            KitLugia.Core.TaskManager.DiskLimitStore.Save(new KitLugia.Core.TaskManager.DiskProcessLimitConfig
+            {
+                ProcessName = name,
+                LimitPercent = pct,
+                Enabled = on
+            });
+            if (!on)
+                KitLugia.Core.TaskManager.DiskIoGuard.ReleaseByName(name);
+            GetTrayService()?.ReloadDiskProcessLimits();
+            RefreshDiskProcessList();
+        }
+
+        private void DiskRow_Remove_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button btn || btn.CommandParameter is not string name) return;
+            KitLugia.Core.TaskManager.DiskLimitStore.Remove(name);
+            KitLugia.Core.TaskManager.DiskIoGuard.ReleaseByName(name);
+            GetTrayService()?.ReloadDiskProcessLimits();
+            RefreshDiskProcessList();
+        }
+
+        private void DiskRow_Gear_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not Button btn || btn.Tag is not int pid) return;
+            string name = btn.CommandParameter as string ?? "processo";
+            var mw = Application.Current.MainWindow as MainWindow;
+            if (mw == null) return;
+            var overlayContainer = mw.FindName("OverlayContainer") as System.Windows.Controls.Grid;
+            if (overlayContainer == null) return;
+
+            var cfg = KitLugia.Core.TaskManager.DiskLimitStore.Get(name);
+            var overlay = new Controls.DiskProcessConfigOverlay(name, pid, cfg);
+            overlay.ConfigSaved += saved =>
+            {
+                KitLugia.Core.TaskManager.DiskLimitStore.Save(saved);
+                if (!saved.Enabled)
+                    KitLugia.Core.TaskManager.DiskIoGuard.ReleaseByName(saved.ProcessName);
+                GetTrayService()?.ReloadDiskProcessLimits();
+                RefreshDiskProcessList();
+                mw.ShowSuccess("Configuração salva", $"Limite de disco de '{saved.ProcessName}' atualizado.");
+            };
+            overlayContainer.Children.Add(overlay);
+            overlayContainer.Visibility = Visibility.Visible;
+            overlay.Open();
+        }
+
+        private void ShowDiskCardMessage(string message)
+        {
+            try
+            {
+                if (Application.Current?.MainWindow is MainWindow mw)
+                    mw.ShowInfo("DISCO POR PROCESSO", message);
+                else if (TxtDiskSummary != null)
+                    TxtDiskSummary.Text = message;
+            }
+            catch { }
+        }
+
+        private static string FormatDiskRate(double bytesPerSec)
+        {
+            if (bytesPerSec >= 1024.0 * 1024 * 1024) return $"{bytesPerSec / (1024.0 * 1024 * 1024):0.00} GB/s";
+            if (bytesPerSec >= 1024.0 * 1024) return $"{bytesPerSec / (1024.0 * 1024):0.0} MB/s";
+            if (bytesPerSec >= 1024.0) return $"{bytesPerSec / 1024.0:0} KB/s";
+            return $"{bytesPerSec:0} B/s";
         }
 
         /// <summary>
@@ -203,19 +909,22 @@ namespace KitLugia.GUI.Pages
             try
             {
                 var mem = GetMemoryStats();
+                var tray = GetTrayService();
+                int warningLevel = tray?.MemoryWarningLevel ?? 70;
+                int dangerLevel = tray?.MemoryDangerLevel ?? 90;
                 TxtPercentMain.Text = $"{mem.Percent}%";
                 TxtTotalRam.Text = $"{mem.TotalGB:F1} GB";
                 TxtUsedRam.Text = $"{mem.UsedGB:F1} GB";
                 TxtFreeRam.Text = $"{mem.FreeGB:F1} GB";
 
                 // Color coding
-                if (mem.Percent >= 90) TxtPercentMain.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(220, 53, 69));
-                else if (mem.Percent >= 70) TxtPercentMain.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 193, 7));
+                if (mem.Percent >= dangerLevel) TxtPercentMain.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(220, 53, 69));
+                else if (mem.Percent >= warningLevel) TxtPercentMain.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 193, 7));
                 else TxtPercentMain.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(40, 167, 69));
 
                 // Label
-                if (mem.Percent >= 90) TxtStatusText.Text = "ESTADO: CRÍTICO";
-                else if (mem.Percent >= 70) TxtStatusText.Text = "ESTADO: ALTO";
+                if (mem.Percent >= dangerLevel) TxtStatusText.Text = "ESTADO: CRÍTICO";
+                else if (mem.Percent >= warningLevel) TxtStatusText.Text = "ESTADO: ALTO";
                 else TxtStatusText.Text = "ESTADO: NORMAL";
 
                 TxtStatusText.Foreground = TxtPercentMain.Foreground;
@@ -229,41 +938,42 @@ namespace KitLugia.GUI.Pages
         {
             if (_isCleaningNow) return;
             _isCleaningNow = true;
+            string? taskId = null;
             try
             {
                 var tray = GetTrayService();
                 if (tray == null) return;
 
-                string taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Limpando RAM ({tray.SelectedCleaningMode})", "TraySettings");
+                taskId = Services.BackgroundTaskTracker.Instance.RegisterTask($"Limpando RAM ({tray.SelectedCleaningMode})", "TraySettings");
 
                 if (Application.Current.MainWindow is MainWindow mw)
                 {
-                    await mw.ExecuteWithLoadingAsync($"Limpando RAM (Modo: {tray.SelectedCleaningMode})...", () =>
+                    var outcome = await mw.ExecuteWithLoadingAsync($"Limpando RAM (Modo: {tray.SelectedCleaningMode})...", () =>
                     {
                         var memBefore = GetMemoryStats();
                         var result = MemoryOptimizer.Optimize(tray.SelectedCleaningMode);
                         var memAfter = GetMemoryStats();
-
-                        int freedPercent = memBefore.Percent - memAfter.Percent;
                         double freedGB = memAfter.FreeGB - memBefore.FreeGB;
-
-                        // Atualizar UI na thread principal
-                        Application.Current.Dispatcher.Invoke(() =>
-                        {
-                            TxtFreedLast.Text = $"Última limpeza: {DateTime.Now:HH:mm} ({(freedGB > 0 ? freedGB : 0):F2} GB)";
-                            RefreshRamDisplay();
-                            mw.ShowSuccess("Otimizado", result.Message);
-                        });
-
-                        return result;
+                        return (result.Success, result.Message, FreedGB: freedGB);
                     });
 
-                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, true, "Limpeza de RAM concluída");
+                    TxtFreedLast.Text = $"Última limpeza: {DateTime.Now:HH:mm} ({(outcome.FreedGB > 0 ? outcome.FreedGB : 0):F2} GB)";
+                    RefreshRamDisplay();
+                    if (outcome.Success)
+                        mw.ShowSuccess("Otimizado", outcome.Message);
+                    else
+                        mw.ShowError("Limpeza parcial/falhou", outcome.Message);
+                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, outcome.Success, outcome.Message);
+                    taskId = null;
                 }
+                else
+                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, "Janela principal indisponível.");
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[BtnCleanNow_Click] Error: {ex.Message}");
+                KitLugia.Core.Logger.LogError("TraySettingsPage.BtnCleanNow_Click", ex.ToString());
+                if (taskId != null)
+                    Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, false, ex.Message);
             }
             finally
             {
@@ -377,25 +1087,22 @@ namespace KitLugia.GUI.Pages
             TxtIslcFreeThreshold.Text = tray.IslcFreeThresholdMB.ToString();
             TxtIslcMinInterval.Text = tray.IslcMinIntervalSeconds.ToString();
 
-            bool auto = tray.IslcAutoTune;
-            var cor = auto
-                ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x90, 0x9A, 0xA8))
-                : System.Windows.Media.Brushes.White;
+            tray.IslcAutoTune = true;
+            ChkIslcAuto.IsChecked = true;
+            ChkIslcAuto.IsEnabled = false;
+            var cor = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0x90, 0x9A, 0xA8));
             foreach (var tb in new[] { TxtIslcThreshold, TxtIslcFreeThreshold, TxtIslcMinInterval })
             {
-                tb.IsReadOnly = auto;
+                tb.IsReadOnly = true;
                 tb.Foreground = cor;
-                tb.ToolTip = auto
-                    ? "Calculado automaticamente pela RAM instalada. Desmarque a opção acima para editar."
-                    : null;
+                tb.ToolTip = "Calculado automaticamente pela quantidade de RAM física instalada.";
             }
 
             TxtIslcDescription.Text =
-                (auto
-                    ? "Valores calculados pela RAM instalada: standby = RAM/8, livre = RAM/16. "
-                    : "Valores MANUAIS (desmarque para voltar ao cálculo automático). ") +
-                "Só limpa quando a standby passa do limite E a memória realmente livre fica abaixo do segundo limite. " +
-                "Medir antes/depois: o contador só sobe quando o cache realmente caiu.";
+                "Cálculo automático pela RAM física: standby = RAM/8 (mín. 1 GB), livre = RAM/16 (mín. 512 MB). " +
+                "O intervalo também acompanha a capacidade instalada. Os valores são atualizados pelo monitor em segundo plano. " +
+                "Só limpa quando a standby passa do limite E a memória realmente livre fica abaixo do segundo limite.";
         }
 
         private void ChkIslcAuto_Changed(object sender, RoutedEventArgs e)
@@ -410,8 +1117,9 @@ namespace KitLugia.GUI.Pages
             // NullReferenceException derrubaria a página na construção.
             if (TxtIslcThreshold == null || TxtIslcFreeThreshold == null ||
                 TxtIslcMinInterval == null || TxtIslcDescription == null) return;
-            tray.IslcAutoTune = ChkIslcAuto.IsChecked == true;
-            if (tray.IslcAutoTune) tray.ApplyIslcAutoTuning();
+            tray.IslcAutoTune = true;
+            ChkIslcAuto.IsChecked = true;
+            tray.ApplyIslcAutoTuning();
             RefreshIslcFields(tray);
             tray.SaveSettings();
             UpdateIslcStatus();
@@ -1088,7 +1796,8 @@ namespace KitLugia.GUI.Pages
             if (string.IsNullOrEmpty(name)) return;
 
             var tray = GetTrayService();
-            tray?.RemoveProcessRamLimit(name);
+            if (tray != null && !tray.RemoveProcessRamLimit(name))
+                ShowNotification("Restauração pendente", "O limite foi desativado, mas o Windows recusou restaurar uma ou mais instâncias. O Kit continuará tentando; feche o processo ou execute o Kit como administrador e tente remover novamente.");
             LoadProcessLimits();
         }
 

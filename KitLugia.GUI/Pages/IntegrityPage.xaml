@@ -202,6 +202,8 @@
                     <Setter Property="Background" Value="#111111"/>
                 </Style>
             </Grid.Resources>
+            <!-- Meia página de pré-carregamento por direção reduz controles WPF vivos
+                 em PCs modestos sem desativar virtualização ou reciclagem. -->
             <ListBox x:Name="ItemsList"
                      Background="#111111"
                      Foreground="White"
@@ -209,7 +211,7 @@
                      HorizontalContentAlignment="Stretch"
                      VirtualizingPanel.IsVirtualizing="True"
                      VirtualizingPanel.VirtualizationMode="Recycling"
-                     VirtualizingPanel.CacheLength="1,2"
+                     VirtualizingPanel.CacheLength="0.5,0.5"
                      VirtualizingPanel.CacheLengthUnit="Page"
                      ScrollViewer.IsDeferredScrollingEnabled="False"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled">
@@ -399,6 +401,14 @@
                                         <Setter TargetName="StatusBadge" Property="Background" Value="#111111"/>
                                         <Setter TargetName="TxtStatus" Property="Text" Value="N/A"/>
                                         <Setter TargetName="TxtStatus" Property="Foreground" Value="#555555"/>
+                                        <Setter TargetName="BtnAction" Property="Visibility" Value="Hidden"/>
+                                    </DataTrigger>
+
+                                    <!-- ERROR = leitura falhou; nunca oferecer uma ação de escrita. -->
+                                    <DataTrigger Binding="{Binding Status}" Value="ERROR">
+                                        <Setter TargetName="StatusBadge" Property="Background" Value="#33222222"/>
+                                        <Setter TargetName="TxtStatus" Property="Text" Value="⚠️ NÃO VERIFICADO"/>
+                                        <Setter TargetName="TxtStatus" Property="Foreground" Value="#FFB86C"/>
                                         <Setter TargetName="BtnAction" Property="Visibility" Value="Hidden"/>
                                     </DataTrigger>
                                     

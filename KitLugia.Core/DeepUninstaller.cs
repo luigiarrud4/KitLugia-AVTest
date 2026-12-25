@@ -246,82 +246,147 @@ namespace KitLugia.Core
             string fallbackUninstall = preferSilent && !string.IsNullOrEmpty(quietUninstallString) && LooksSilent(quietUninstallString)
                 ? quietUninstallString
                 : (!string.IsNullOrWhiteSpace(uninstallString) ? uninstallString : quietUninstallString);
-            string effectiveUninstall = actualUninstaller ?? fallbackUninstall;
-            bool foundActualUninstaller = actualUninstaller != null;
 
-            if (!string.IsNullOrEmpty(effectiveUninstall))
+            // Cascata de tentativas. A primeira e' o comando principal; se ele falhar
+            // (arquivo ausente, recusa do instalador ou "sucesso" que nao remove nada),
+            // tenta os fallbacks em ordem:
+            //   1) QuietUninstallString registrado;
+            //   2) msiexec /x {ProductCode} /qn /norestart (apps MSI);
+            //   3) desinstalador encontrado na pasta de instalacao (silencioso).
+            var candidates = new List<string>();
+            var seenCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddCandidate(string? cmd, bool silent)
             {
+                if (string.IsNullOrWhiteSpace(cmd)) return;
+                string generated = GenerateUninstallCommand(cmd, installLocation, silent);
+                if (string.IsNullOrWhiteSpace(generated)) return;
+                var (f, _) = ParseCommandLine(generated);
+                if (string.IsNullOrEmpty(f)) return;
+                if (seenCommands.Add(generated)) candidates.Add(generated);
+            }
+
+            AddCandidate(!string.IsNullOrEmpty(actualUninstaller) ? actualUninstaller : fallbackUninstall, preferSilent);
+            AddCandidate(quietUninstallString, true);
+
+            string? msiProductCode = null;
+            var msiMatch = NativeRegex.Match(uninstallString ?? "", @"\{[0-9A-Fa-f\-]{36}\}");
+            if (!msiMatch.Success) msiMatch = NativeRegex.Match(quietUninstallString ?? "", @"\{[0-9A-Fa-f\-]{36}\}");
+            if (msiMatch.Success) msiProductCode = msiMatch.Value;
+            if (msiProductCode == null && !string.IsNullOrWhiteSpace(displayName))
+            {
+                string? keyPath = FindUninstallRegistryKey(displayName);
+                if (!string.IsNullOrEmpty(keyPath))
+                {
+                    var leaf = keyPath.Split('\\').LastOrDefault() ?? "";
+                    if (leaf.Length == 38 && leaf.StartsWith("{") && leaf.EndsWith("}"))
+                        msiProductCode = leaf;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(msiProductCode))
+                AddCandidate($"msiexec /x {msiProductCode} /qn /norestart", true);
+
+            if (!string.IsNullOrEmpty(actualUninstaller))
+                AddCandidate(actualUninstaller, true);
+
+            bool cancelledByUser = false;
+            foreach (var commandToRun in candidates)
+            {
+                if (result.UninstallPending || cancelledByUser) break;
                 try
                 {
                     progress?.Report("Executando desinstalação...");
-                    string commandToRun = GenerateUninstallCommand(effectiveUninstall, installLocation, preferSilent);
                     var (fileName, args) = ParseCommandLine(commandToRun);
                     if (string.IsNullOrEmpty(fileName))
-                        (fileName, args) = ParseCommandLine(effectiveUninstall);
-
-                    if (!string.IsNullOrEmpty(fileName))
-                    {
-                        // Do not launch a normal application executable as an uninstaller.
-                        // The old generic "--uninstall" fallback could start the app itself
-                        // and then report a timeout as a failed removal.
-                        if (!foundActualUninstaller && !IsLikelyUninstallerCommand(fileName, args))
-                        {
-                            result.Errors.Add($"Comando de desinstalação não reconhecido como desinstalador: {fileName}. O executável não foi iniciado por segurança.");
-                            progress?.Report("Comando de desinstalação inválido; operação interrompida por segurança.");
-                            return result;
-                        }
-
-                        var psi = new ProcessStartInfo(fileName, args)
-                        {
-                            UseShellExecute = true,
-                            Verb = "runas",
-                        };
-                        using var proc = Process.Start(psi);
-                        if (proc != null)
-                        {
-                            // Silent installers can take several minutes. Interactive uninstallers
-                            // also get a finite window, but are never force-killed on timeout.
-                            bool silentCapable = LooksSilent(commandToRun);
-                            // Exe cujo NOME parece desinstalador ("Uninstall DuoDesk.exe", "unins000.exe")
-                            // também é silencioso com /S — não depende da string conter "uninstall.exe" literal.
-                            string quietExe = Path.GetFileNameWithoutExtension(fileName ?? "").ToLowerInvariant();
-                            silentCapable = silentCapable || (preferSilent && (quietExe.Contains("uninstall") || quietExe.Contains("unins")));
-                            TimeSpan timeout = silentCapable ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(8);
-                            var uninstallTimer = Stopwatch.StartNew();
-                            var waitForUninstaller = proc.WaitForExitAsync();
-                            try
-                            {
-                                while (!waitForUninstaller.IsCompleted && uninstallTimer.Elapsed < timeout)
-                                {
-                                    TimeSpan remaining = timeout - uninstallTimer.Elapsed;
-                                    await Task.WhenAny(waitForUninstaller,
-                                        Task.Delay(remaining < TimeSpan.FromSeconds(15) ? remaining : TimeSpan.FromSeconds(15))).ConfigureAwait(false);
-                                    if (!waitForUninstaller.IsCompleted)
-                                        progress?.Report($"Aguardando o desinstalador de {displayName}... ({uninstallTimer.Elapsed:mm\\:ss})");
-                                }
-                                if (!waitForUninstaller.IsCompleted)
-                                    throw new System.TimeoutException();
-                                await waitForUninstaller.ConfigureAwait(false);
-                            }
-                            catch (System.TimeoutException)
-                            {
-                                result.UninstallPending = true;
-                                result.Errors.Add($"O desinstalador permaneceu ativo por mais de {timeout.TotalMinutes:0} minutos. Ele não foi encerrado à força; verifique a janela do instalador e tente novamente após concluir.");
-                                Logger.LogWarning("RunUninstallPhaseAsync", $"Timeout de desinstalação para '{displayName}' ({fileName}). Processo preservado.");
-                            }
-                            if (proc.HasExited)
-                                result.UninstallSuccess = InterpretExitCode(proc.ExitCode, commandToRun, result);
-                            else if (!result.UninstallPending)
-                                result.Errors.Add("O processo do desinstalador não pôde ser acompanhado até o fim.");
-                        }
-                        else
-                        {
-                            result.Errors.Add("O Windows não iniciou o processo do desinstalador.");
-                        }
-                    }
-                    else
                     {
                         result.Errors.Add("Não foi possível interpretar o executável do comando de desinstalação.");
+                        continue;
+                    }
+
+                    bool fromDiscovered = !string.IsNullOrEmpty(actualUninstaller) &&
+                        fileName.Equals(actualUninstaller, StringComparison.OrdinalIgnoreCase);
+                    if (!fromDiscovered && !IsLikelyUninstallerCommand(fileName, args))
+                    {
+                        result.Errors.Add($"Comando de desinstalação não reconhecido como desinstalador: {fileName}. O executável não foi iniciado por segurança.");
+                        continue;
+                    }
+
+                    var psi = new ProcessStartInfo(fileName, args)
+                    {
+                        UseShellExecute = true,
+                        Verb = "runas",
+                    };
+                    using var proc = Process.Start(psi);
+                    if (proc == null)
+                    {
+                        result.Errors.Add("O Windows não iniciou o processo do desinstalador.");
+                        continue;
+                    }
+
+                    // Silent installers can take several minutes. Interactive uninstallers
+                    // also get a finite window, but are never force-killed on timeout.
+                    bool silentCapable = LooksSilent(commandToRun);
+                    string quietExe = Path.GetFileNameWithoutExtension(fileName ?? "").ToLowerInvariant();
+                    silentCapable = silentCapable || (preferSilent && (quietExe.Contains("uninstall") || quietExe.Contains("unins")));
+                    TimeSpan timeout = silentCapable ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(8);
+                    var uninstallTimer = Stopwatch.StartNew();
+                    var waitForUninstaller = proc.WaitForExitAsync();
+                    try
+                    {
+                        while (!waitForUninstaller.IsCompleted && uninstallTimer.Elapsed < timeout)
+                        {
+                            TimeSpan remaining = timeout - uninstallTimer.Elapsed;
+                            await Task.WhenAny(waitForUninstaller,
+                                Task.Delay(remaining < TimeSpan.FromSeconds(15) ? remaining : TimeSpan.FromSeconds(15))).ConfigureAwait(false);
+                            if (!waitForUninstaller.IsCompleted)
+                                progress?.Report($"Aguardando o desinstalador de {displayName}... ({uninstallTimer.Elapsed.TotalSeconds:0}s)");
+                        }
+                        if (!waitForUninstaller.IsCompleted)
+                            throw new System.TimeoutException();
+                        await waitForUninstaller.ConfigureAwait(false);
+                    }
+                    catch (System.TimeoutException)
+                    {
+                        result.UninstallPending = true;
+                        result.Errors.Add($"O desinstalador permaneceu ativo por mais de {timeout.TotalMinutes:0} minutos. Ele não foi encerrado à força; verifique a janela do instalador e tente novamente após concluir.");
+                        Logger.LogWarning("RunUninstallPhaseAsync", $"Timeout de desinstalação para '{displayName}' ({fileName}). Processo preservado.");
+                        break;
+                    }
+
+                    if (proc.HasExited)
+                    {
+                        int errorsBefore = result.Errors.Count;
+                        result.UninstallSuccess = InterpretExitCode(proc.ExitCode, commandToRun, result);
+                        if (!result.UninstallSuccess)
+                        {
+                            bool cancelled = result.Errors.Skip(errorsBefore)
+                                .Any(e => e.IndexOf("cancelled", StringComparison.OrdinalIgnoreCase) >= 0);
+                            if (cancelled)
+                            {
+                                cancelledByUser = true;
+                                break;
+                            }
+                        }
+                    }
+                    else if (!result.UninstallPending)
+                    {
+                        result.Errors.Add("O processo do desinstalador não pôde ser acompanhado até o fim.");
+                    }
+
+                    if (result.UninstallSuccess)
+                    {
+                        // Alguns "desinstaladores" retornam 0 sem remover nada. Quando o
+                        // processo terminou quase instantaneamente e o app continua
+                        // registrado, trata como falha e deixa o proximo fallback tentar.
+                        if (uninstallTimer.Elapsed < TimeSpan.FromSeconds(2)
+                            && !string.IsNullOrWhiteSpace(displayName)
+                            && IsAppStillRegistered(displayName))
+                        {
+                            result.UninstallSuccess = false;
+                            result.Errors.Add($"O desinstalador '{Path.GetFileName(fileName)}' retornou sucesso mas o programa continua registrado.");
+                            progress?.Report("Desinstalador não removeu o programa; tentando método alternativo...");
+                            continue;
+                        }
+                        break;
                     }
                 }
                 catch (Exception ex)
@@ -329,10 +394,9 @@ namespace KitLugia.Core
                     result.Errors.Add($"Uninstaller: {ex.Message}");
                 }
             }
-            else
-            {
+
+            if (candidates.Count == 0)
                 result.Errors.Add("No uninstall string available");
-            }
 
             progress?.Report("Desinstalação concluída. Escanear resíduos agora.");
             return result;
@@ -4207,16 +4271,17 @@ namespace KitLugia.Core
         private static bool IsAppStillRegistered(string displayName)
         {
             if (string.IsNullOrEmpty(displayName)) return false;
-            string[] uninstallKeys =
+            (RegistryKey Root, string SubKey)[] uninstallKeys =
             {
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
             };
-            foreach (var key in uninstallKeys)
+            foreach (var (root, key) in uninstallKeys)
             {
                 try
                 {
-                    using var hklm = Registry.LocalMachine.OpenSubKey(key, false);
+                    using var hklm = root.OpenSubKey(key, false);
                     if (hklm == null) continue;
                     foreach (var sub in hklm.GetSubKeyNames())
                     {

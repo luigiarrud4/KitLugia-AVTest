@@ -37,6 +37,12 @@ internal static class Program
         string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string systemRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
 
+        // Um share UNC indisponível não deve ser confundido com pasta morta:
+        // o usuário pode reconectar a rede e precisa manter a entrada no PATH.
+        var uncOffline = new PathEntry(@"\\servidor-offline\share\tools");
+        Check("share UNC temporariamente indisponível é preservado", uncOffline.Exists,
+            uncOffline.CleanValue);
+
         // ─────────────────────────────────────────────────────────────
         // 1) CASO SINTETICO: entrada morta em Program Files
         //    (o caso real era C:\Program Files (x86)\Common Files\Oracle\Java\javapath)
@@ -111,9 +117,19 @@ internal static class Program
         // ─────────────────────────────────────────────────────────────
         Console.WriteLine("\n== 3) PATH System REAL (leitura apenas) ==");
         string sys = PathRepair.GetSystemPathValue();
-        Console.WriteLine($"    valor lido: {sys.Length} chars | contem '%': {sys.Contains('%')}");
-        Check("o PATH lido NAO veio expandido (variaveis preserved)",
-            sys.Contains('%'), sys.Contains("%SystemRoot%") ? "%SystemRoot% presente" : "sem variaveis!");
+        string rawRegistryPath = "";
+        try
+        {
+            using var envKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(PathRepair.SystemPathRegistryKey);
+            rawRegistryPath = envKey?.GetValue("Path", "", Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames)?.ToString() ?? "";
+        }
+        catch { }
+        Console.WriteLine($"    valor lido: {sys.Length} chars | contem '%': {sys.Contains('%')} | valor bruto preservado: {sys == rawRegistryPath}");
+        // Não presumir que todo Windows armazena %SystemRoot%: algumas instalações
+        // já têm REG_SZ expandido. O contrato é não expandir além do valor bruto.
+        Check("o PATH lido preserva exatamente o valor bruto do registro",
+            sys.Equals(rawRegistryPath, StringComparison.Ordinal),
+            sys.Contains("%SystemRoot%", StringComparison.OrdinalIgnoreCase) ? "%SystemRoot% preservado" : "valor bruto preservado (sem variáveis)");
 
         var reais = PathRepair.DiagnosePath(sys, "System");
         var mortas = reais.Where(e => e.Problem == PathEntryProblem.Missing || e.Problem == PathEntryProblem.Orphan).ToList();

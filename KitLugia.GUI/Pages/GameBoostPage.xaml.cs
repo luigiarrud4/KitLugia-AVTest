@@ -97,6 +97,7 @@ namespace KitLugia.GUI.Pages
                 // NOVO: Carrega o último motor escolhido e restaura seleção
                 var lastEngineConfig = LoadLastEngine();
                 RestoreEngineSelection(lastEngineConfig);
+                RefreshCurrentEngineProBalanceToggle();
 
 
                 if (AutoOpenCustomOverlayOnLoad)
@@ -292,7 +293,7 @@ namespace KitLugia.GUI.Pages
                     // Lê valores atuais do serviço (já carregados do Registry)
                     gameBoostEnabled = mw.TrayService.GamePriorityEnabled;
                     autoStartEnabled = Services.TrayIconService.IsAutoStartEnabled();
-                    proBalance = mw.TrayService.ProBalance;
+                    proBalance = mw.TrayService.IsCurrentEngineProBalanceEnabled();
                     foregroundBoost = mw.TrayService.ForegroundBoostEnabled;
                 }
                 
@@ -330,7 +331,7 @@ namespace KitLugia.GUI.Pages
                 if (mw?.TrayService != null)
                 {
                     gameBoostEnabled = mw.TrayService.GamePriorityEnabled;
-                    proBalance = mw.TrayService.ProBalance;
+                    proBalance = mw.TrayService.IsCurrentEngineProBalanceEnabled();
                     foregroundBoost = mw.TrayService.ForegroundBoostEnabled;
                 }
 
@@ -460,7 +461,6 @@ namespace KitLugia.GUI.Pages
                 {
                     mw.TrayService.GamePriorityEnabled = TglGameBoost?.IsChecked == true;
                     mw.TrayService.ForegroundBoostEnabled = TglForegroundBoost?.IsChecked == true;
-                    mw.TrayService.ProBalance = ChkProBalance?.IsChecked == true;
                     mw.TrayService.ExplorerAutoTurbo = ChkExplorerAutoTurbo?.IsChecked == true;
                     mw.TrayService.UnparkCpuEnabled = ChkUnparkCpu?.IsChecked == true;
                     mw.TrayService.GameBarPresenceWriterDisabled = ChkGameBarPresenceWriter?.IsChecked == true;
@@ -495,7 +495,7 @@ namespace KitLugia.GUI.Pages
                     { "autoStartEnabled", ChkStartWithWindows?.IsChecked == true },
                     { "unparkCpuEnabled", ChkUnparkCpu?.IsChecked == true },
                     { "closeToTray", true },
-                    { "proBalance", ChkProBalance?.IsChecked == true },
+                    { "proBalance", mw?.TrayService?.IsCurrentEngineProBalanceEnabled() == true },
                     { "foregroundBoost", TglForegroundBoost?.IsChecked == true },
                     { "explorerAutoTurbo", ChkExplorerAutoTurbo?.IsChecked == true },
                     { "smartScreenDisabled", TglSmartScreen?.IsChecked == true },
@@ -643,27 +643,38 @@ namespace KitLugia.GUI.Pages
                 ChkProBalance.IsEnabled = false;
                 bool newState = ChkProBalance.IsChecked == true;
                 var trayService = (Application.Current.MainWindow as MainWindow)?.TrayService;
+                string? customProfileId = Services.TrayIconService.IsCustomEngineActive &&
+                    CmbEngine.SelectedItem is ComboBoxItem selected && selected.Tag is string profileId
+                    ? profileId : null;
 
                 await Task.Run(() =>
                 {
                     if (trayService != null)
                     {
-                        trayService.ProBalance = newState;
-                        trayService.SaveSettings();
+                        trayService.SetCurrentEngineProBalanceEnabled(newState);
 
                         Dispatcher.Invoke(() => { if (!_cleanedUp && IsLoaded) UpdateProBalanceStatusText(newState); });
 
                         if (!newState)
                         {
-                            trayService.RestoreAllThrottledProcesses();
-                            KitLugia.Core.Logger.Log("s-️ ProBalance desativado - Todos os processos foram restaurados ao normal");
+                            KitLugia.Core.Logger.Log($"⚖️ ProBalance desativado para {Services.TrayIconService.GetEngineDescription(Services.TrayIconService.CurrentEngine)}; processos contidos restaurados.");
                         }
                         else
                         {
-                            KitLugia.Core.Logger.Log("s-️ ProBalance ativado - Gerenciamento de processos retomado");
+                            KitLugia.Core.Logger.Log($"⚖️ ProBalance ativado para {Services.TrayIconService.GetEngineDescription(Services.TrayIconService.CurrentEngine)}.");
                         }
                     }
                 });
+
+                if (customProfileId != null)
+                {
+                    var profile = _customProfiles.FirstOrDefault(p => p.Id == customProfileId);
+                    if (profile != null)
+                    {
+                        profile.ProBalanceEnabled = newState;
+                        SaveCustomProfiles();
+                    }
+                }
 
                 if (!_cleanedUp && IsLoaded) ChkProBalance.IsEnabled = true;
             }
@@ -945,17 +956,76 @@ namespace KitLugia.GUI.Pages
         private void UpdateProBalanceStatusText(bool isEnabled)
         {
             if (TxtProBalanceStatus == null) return;
-            
-            if (isEnabled)
+
+            string engine = Services.TrayIconService.IsCustomEngineActive
+                ? "perfil personalizado"
+                : Services.TrayIconService.GetEngineDescription(Services.TrayIconService.CurrentEngine);
+            TxtProBalanceStatus.Text = isEnabled ? "ATIVADO" : "DESATIVADO";
+            TxtProBalanceStatus.Foreground = new SolidColorBrush(isEnabled
+                ? System.Windows.Media.Color.FromRgb(76, 175, 80)
+                : System.Windows.Media.Color.FromRgb(244, 67, 54));
+            TxtProBalanceStatus.ToolTip = $"ProBalance {(isEnabled ? "está ativo" : "está desativado")} para o {engine}. Cada motor mantém sua própria preferência.";
+        }
+
+        private void RefreshCurrentEngineProBalanceToggle()
+        {
+            var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
+            if (tray == null || ChkProBalance == null) return;
+
+            bool wasLoading = _isLoadingSettings;
+            _isLoadingSettings = true;
+            ChkProBalance.IsChecked = tray.IsCurrentEngineProBalanceEnabled();
+            _isLoadingSettings = wasLoading;
+            UpdateProBalanceStatusText(ChkProBalance.IsChecked == true);
+            RefreshAutoPriorityVisibility();
+        }
+
+        /// <summary>
+        /// Mostra a escolha rapida de prioridade (logo abaixo do botao que liga/desliga)
+        /// somente quando o motor Automatico esta ativo. Nos outros motores ela fica oculta.
+        /// </summary>
+        private void RefreshAutoPriorityVisibility()
+        {
+            if (PanelAutoPriority == null || CmbAutoPriority == null) return;
+            var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
+            bool isAuto = tray != null
+                && !Services.TrayIconService.IsCustomEngineActive
+                && Services.TrayIconService.CurrentEngine == Services.TrayIconService.GameBoostEngine.Auto;
+            PanelAutoPriority.Visibility = isAuto ? Visibility.Visible : Visibility.Collapsed;
+
+            if (tray == null) return;
+            string current = tray.AutoForegroundPriority;
+            bool wasLoading = _isLoadingSettings;
+            _isLoadingSettings = true;
+            try
             {
-                TxtProBalanceStatus.Text = "ATIVADO";
-                TxtProBalanceStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(76, 175, 80)); // Verde #4CAF50
+                foreach (var item in CmbAutoPriority.Items)
+                {
+                    if (item is ComboBoxItem cbi &&
+                        string.Equals(cbi.Tag?.ToString(), current, StringComparison.OrdinalIgnoreCase))
+                    {
+                        CmbAutoPriority.SelectedItem = cbi;
+                        break;
+                    }
+                }
+                if (CmbAutoPriority.SelectedItem == null) CmbAutoPriority.SelectedIndex = 0;
             }
-            else
-            {
-                TxtProBalanceStatus.Text = "DESATIVADO";
-                TxtProBalanceStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(244, 67, 54)); // Vermelho #F44336
-            }
+            finally { _isLoadingSettings = wasLoading; }
+        }
+
+        private void CmbAutoPriority_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializing || _isLoadingSettings || _isRestoring) return;
+            var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
+            if (tray == null || CmbAutoPriority?.SelectedItem is not ComboBoxItem item) return;
+
+            string value = item.Tag?.ToString() ?? "high";
+            if (string.Equals(tray.AutoForegroundPriority, value, StringComparison.OrdinalIgnoreCase)) return;
+
+            tray.AutoForegroundPriority = value;
+            tray.SaveSettings();
+            KitLugia.Core.Logger.Log($"🎮 GameBoost AUTO: prioridade do app em foco = {value}.");
+            ReapplyBoostToCurrentForeground();
         }
 
 
@@ -1058,6 +1128,7 @@ namespace KitLugia.GUI.Pages
 
                     // Chama o serviço para trocar o motor
                     Services.TrayIconService.SetEngine(engineNumber);
+                    RefreshCurrentEngineProBalanceToggle();
 
                     // Atualiza descrição na UI (texto agora vem de ShowMotorDescription)
                     ShowMotorDescription(engineNumber);
@@ -1130,9 +1201,9 @@ namespace KitLugia.GUI.Pages
                 $"Motor Atual: {currentEngine}\n\n" +
                 "🤖 AUTOMÁTICO (RECOMENDADO - padrão do kit):\n" +
                 "  • Escolhe o perfil por cena, sozinho\n" +
-                "  • CPU: High · Página: Normal (o padrão)\n" +
+                "  • CPU: prioridade escolhida pelo usuário (padrão High) · Página: Normal (o padrão)\n" +
                 "  • Honra o timer do próprio jogo (sem timer global de 1 ms)\n" +
-                "  • Rebaixa o FUNDO só quando a máquina está > 70% de CPU\n" +
+                "  • ProBalance adaptativo opcional: rebaixa o fundo só quando a máquina está > 70% de CPU\n" +
                 "  • Rede: NÃO aplica o tweak global do V3\n" +
                 "  • Revert automático ao perder o foco (faixa Sustentado)\n" +
                 "  • Nunca usa RealTime nem I/O crítico\n\n" +
@@ -1145,14 +1216,14 @@ namespace KitLugia.GUI.Pages
                 "  • Página: Normal (5)\n" +
                 "  • Timer: Não boosta\n" +
                 "  • EcoQoS: Não aplica\n" +
-                "  • ProBalance: Não aplica\n" +
+                "  • ProBalance: opcional (limiar de 8%)\n" +
                 "  • Win32PrioritySeparation: ATIVADO\n\n" +
                 "🟡 V2 - FPS ESTÁVEL PLUS (LEGADO):\n" +
                 "  • CPU: High Priority\n" +
                 "  • I/O: High (3)\n" +
                 "  • Página: Normal (5)\n" +
                 "  • EcoQoS: DESATIVADO\n" +
-                "  • ProBalance: >8% CPU\n" +
+                "  • ProBalance: opcional (>8% CPU)\n" +
                 "  • ThreadEfficiencyMode: P-Cores\n" +
                 "  • GameClassInfo: ATIVADO\n" +
                 "  • Win32PrioritySeparation: ATIVADO\n\n" +
@@ -1164,9 +1235,13 @@ namespace KitLugia.GUI.Pages
                 "  ⚠️ Pode causar estouros em áudio virtual (Voicemeeter, VB-Cable)\n" +
                 "  • EcoQoS: DESATIVADO\n" +
                 "  • Network: Throttling OFF\n" +
-                "  • ProBalance: >3% CPU (agressivo)\n" +
+                "  • ProBalance: opcional (>3% CPU, agressivo)\n" +
                 "  • ThreadEfficiencyMode: P-Cores\n" +
-                "  • GameClassInfo: ATIVADO\n" +
+                "  • GameClassInfo: ATIVADO\n\n" +
+                "💥 V4 - PERFORMANCE PRO (LEGADO):\n" +
+                "  • I/O Alta + Page Priority + Timer + Rede\n" +
+                "  • ProBalance: opcional (>8% CPU)\n" +
+                "  • RealTime removido por segurança\n\n" +
                 "  • Win32PrioritySeparation: ATIVADO\n\n" +
                 "Windows 11 25H2 Optimized",
                 "GameBoost Pro Settings",
@@ -1604,6 +1679,7 @@ namespace KitLugia.GUI.Pages
 
                 // Configura o motor personalizado no serviço
                 Services.TrayIconService.SetCustomEngine(config);
+                RefreshCurrentEngineProBalanceToggle();
 
                 // Atualiza descrição na UI
                 if (TxtEngineDescription != null)
@@ -1794,11 +1870,11 @@ namespace KitLugia.GUI.Pages
         /// </summary>
         private static string MotorDescriptionText(int engineNumber) => engineNumber switch
         {
-            1 => "🟢 V1 - Original Plus (LEGADO): Win32PrioritySeparation + CPU/IO/Page boost - Seguro e estável",
-            2 => "🟡 V2 - FPS Estável Plus (LEGADO): P-Cores + GameMode + Win32PrioritySeparation + EcoQoS OFF + ProBalance (>8%)",
-            3 => "🔴 V3 - Extremo Plus (LEGADO): P-Cores + GameMode + Timer 1ms (audio!) + Scheduler Boost + ProBalance (>3%)",
-            4 => "💥 V4 - Performance Pro (LEGADO): I/O Alta + Timer + Rede + Win32PrioritySeparation - SEM RealTime por segurança",
-            5 => "🤖 Automático (RECOMENDADO): escolhe por cena - CPU/I-O/Page dinâmicos, timer só no loading, rede do V3 desligada, revert ao perder o foco",
+            1 => "🟢 V1 - Original Plus (LEGADO): Win32PrioritySeparation + CPU/IO/Page boost - ProBalance opcional",
+            2 => "🟡 V2 - FPS Estável Plus (LEGADO): P-Cores + GameMode + Win32PrioritySeparation + EcoQoS OFF - ProBalance opcional (>8%)",
+            3 => "🔴 V3 - Extremo Plus (LEGADO): P-Cores + GameMode + Timer 1ms (audio!) + Scheduler Boost - ProBalance opcional (>3%)",
+            4 => "💥 V4 - Performance Pro (LEGADO): I/O Alta + Timer + Rede + Win32PrioritySeparation - ProBalance opcional; sem RealTime por segurança",
+            5 => "🤖 Automático (RECOMENDADO): escolhe por cena - CPU/I-O/Page dinâmicos, ProBalance adaptativo opcional, timer só no loading",
             _ => "⚙️ Motor personalizado"
         };
 

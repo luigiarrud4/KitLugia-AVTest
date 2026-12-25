@@ -355,7 +355,7 @@ namespace KitLugia.Core
             AddToggle("Desativar Pesquisa Bing", "Remove sugestões web do Iniciar.", "🔍", "extra:bing",
                 action: () => {
                     if (SystemTweaks.IsBingDisabled())
-                    { SystemTweaks.RevertRegistryValue(@"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"); InvalidateStates(); return (true, "Reativado."); }
+                    { SystemTweaks.EnableWebSearch(); InvalidateStates(); return (true, "Reativado."); }
                     else { SystemTweaks.ApplyBingTweak(); InvalidateStates(); return (true, "Desativado."); }
                 },
                 check: () => QueryState("extra:bing")

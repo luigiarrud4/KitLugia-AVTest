@@ -258,8 +258,9 @@ namespace KitLugia.GUI.Pages
             var days = GetSelectedPauseDays();
             await RunWithLoadingAsync("Pausando updates...", async () =>
             {
-                await Task.Run(() => WindowsUpdateManager.PauseUpdates(days));
-                ShowInfo("Sucesso", $"Updates pausados por {days} dias.");
+                var result = await Task.Run(() => WindowsUpdateManager.PauseUpdates(days));
+                if (result.Success) ShowInfo("Sucesso", result.Message);
+                else ShowError("Pausa incompleta", result.Message);
             });
             await RefreshSystemStatusAsync();
         }
@@ -268,8 +269,9 @@ namespace KitLugia.GUI.Pages
         {
             await RunWithLoadingAsync("Retomando updates...", async () =>
             {
-                await Task.Run(() => WindowsUpdateManager.ResumeUpdates());
-                ShowInfo("Sucesso", "Updates retomados.");
+                var result = await Task.Run(() => WindowsUpdateManager.ResumeUpdates());
+                if (result.Success) ShowInfo("Sucesso", result.Message);
+                else ShowError("Retomada incompleta", result.Message);
             });
             await RefreshSystemStatusAsync();
         }
@@ -278,8 +280,9 @@ namespace KitLugia.GUI.Pages
         {
             await RunWithLoadingAsync("Iniciando scan de updates...", async () =>
             {
-                await Task.Run(() => WindowsUpdateManager.RefreshScan());
-                ShowInfo("Sucesso", "Scan de update iniciado.");
+                var result = await Task.Run(() => WindowsUpdateManager.RefreshScan());
+                if (result.Success) ShowInfo("Sucesso", result.Message);
+                else ShowError("Scan não confirmado", result.Message);
             });
             await RefreshSystemStatusAsync();
         }
@@ -328,8 +331,9 @@ namespace KitLugia.GUI.Pages
 
             await RunWithLoadingAsync($"Inscricao no canal {info.DisplayName}...", async () =>
             {
-                await Task.Run(() => OfflineInsiderManager.Enroll(info.Channel));
-                ShowInfo("Inscricao", $"Inscrito no canal {info.DisplayName} com sucesso. Reinicie o PC para aplicar.");
+                var result = await Task.Run(() => OfflineInsiderManager.Enroll(info.Channel));
+                if (result.Success) ShowInfo("Inscricao", result.Message);
+                else ShowError("Inscrição parcial", result.Message);
             });
             await RefreshSystemStatusAsync();
         }
@@ -338,28 +342,41 @@ namespace KitLugia.GUI.Pages
         {
             await RunWithLoadingAsync("Limpando cache do Windows Update...", async () =>
             {
-                await Task.Run(() => OfflineInsiderManager.RefreshWUScan());
-                ShowInfo("Sucesso", "Cache do Windows Update limpo e servicos reiniciados.");
+                var result = await Task.Run(() => OfflineInsiderManager.RefreshWUScan());
+                if (result.Success) ShowInfo("Sucesso", result.Message);
+                else ShowError("Limpeza incompleta", result.Message);
             });
             await RefreshSystemStatusAsync();
         }
 
         private async void BtnResetInsider_Click(object sender, RoutedEventArgs e)
         {
+            var mw = Application.Current.MainWindow as MainWindow;
+            if (mw == null || !await mw.ShowConfirmationDialog(
+                "O reset Insider remove configurações SelfHost/Flighting e também apaga bypasses de instalação existentes (TPM, RAM, Secure Boot, CPU e armazenamento) nas chaves LabConfig/MoSetup. Isso pode remover bypasses configurados manualmente ou por outra ferramenta. Continuar?"))
+                return;
+
             await RunWithLoadingAsync("Resetando configuracao Insider...", async () =>
             {
-                await Task.Run(() => OfflineInsiderManager.ResetConfig());
-                ShowInfo("Sucesso", "Configuracao Insider resetada.");
+                var result = await Task.Run(() => OfflineInsiderManager.ResetConfig());
+                if (result.Success) ShowInfo("Sucesso", result.Message);
+                else ShowError("Reset parcial", result.Message);
             });
             await RefreshSystemStatusAsync();
         }
 
         private async void BtnUnenroll_Click(object sender, RoutedEventArgs e)
         {
+            var mw = Application.Current.MainWindow as MainWindow;
+            if (mw == null || !await mw.ShowConfirmationDialog(
+                "A desinscrição completa remove o estado Insider e os bypasses de instalação TPM/RAM/Secure Boot/CPU/armazenamento. Também desativa Flight Signing. Bypasses previamente configurados por você ou por outra ferramenta serão removidos. Continuar?"))
+                return;
+
             await RunWithLoadingAsync("Desinscrevendo (limpeza total)...", async () =>
             {
-                await Task.Run(() => OfflineInsiderManager.Unenroll(fullCleanup: true));
-                ShowInfo("Sucesso", "Desinscricao completa. Flight signing desativado.");
+                var result = await Task.Run(() => OfflineInsiderManager.Unenroll(fullCleanup: true));
+                if (result.Success) ShowInfo("Sucesso", result.Message);
+                else ShowError("Desinscrição parcial", result.Message);
             });
             await RefreshSystemStatusAsync();
         }

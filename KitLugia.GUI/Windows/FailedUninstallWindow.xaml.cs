@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
@@ -41,11 +41,14 @@ namespace KitLugia.GUI.Windows
         private readonly List<Item> _regs = new();
         private int _ignoredFiles;
         private int _ignoredReg;
+        private readonly Action? _onForceRemoved;
 
         public FailedUninstallWindow(string displayName, string installLocation, string ownRegistryPath,
-                                     string errorText, IEnumerable<string> fileCandidates, IEnumerable<string> regCandidates)
+                                     string errorText, IEnumerable<string> fileCandidates, IEnumerable<string> regCandidates,
+                                     Action? onForceRemoved = null)
         {
             InitializeComponent();
+            _onForceRemoved = onForceRemoved;
             _displayName = displayName ?? "";
             _installLocation = installLocation ?? "";
             _ownRegistryPath = ownRegistryPath ?? "";
@@ -196,6 +199,54 @@ namespace KitLugia.GUI.Windows
             finally
             {
                 Cursor = System.Windows.Input.Cursors.Arrow;
+                UpdateCleanButton();
+            }
+        }
+
+        private async void BtnForce_Click(object sender, RoutedEventArgs e)
+        {
+            var ask = $"Forçar remoção de \"{_displayName}\"?\n\n" +
+                      "Isto mata os processos do app, apaga a pasta de instalação e limpa as " +
+                      "entradas de registro (vai para a Lixeira/backup quando possível).\n\n" +
+                      "Use quando o desinstalador original falhou ou não existe.";
+            if (System.Windows.MessageBox.Show(this, ask, "Forçar remoção", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                return;
+
+            BtnForce.IsEnabled = false;
+            BtnClean.IsEnabled = false;
+            StatusText.Text = "Forçando remoção...";
+            Cursor = System.Windows.Input.Cursors.Wait;
+            try
+            {
+                var result = await Task.Run(() => DeepUninstaller.ForceDeleteProgram(
+                    _displayName, _installLocation, "", "", createRestorePoint: true));
+
+                bool folderGone = string.IsNullOrEmpty(_installLocation) || (!Directory.Exists(_installLocation));
+                bool regGone = string.IsNullOrEmpty(_ownRegistryPath) || !DeepUninstaller.RegistryItemStillExists(_ownRegistryPath);
+                int removed = result.FilesDeleted + result.RegistryDeleted;
+
+                StatusText.Text = $"Força remoção: {removed} item(ns) removido(s); {result.Errors.Count} erro(s).";
+                KitLugia.Core.Logger.Log($"⚡ Força remoção de '{_displayName}': {result.FilesDeleted} arquivo(s), {result.RegistryDeleted} registro(s), {result.Errors.Count} erro(s).");
+
+                if (folderGone && regGone)
+                {
+                    _onForceRemoved?.Invoke();
+                    Close();
+                    return;
+                }
+                if (result.Errors.Count > 0)
+                    System.Windows.MessageBox.Show(this, "Alguns itens não puderam ser removidos:\n" + string.Join("\n", result.Errors.Take(3)),
+                        "Forçar remoção", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "Erro: " + ex.Message;
+                KitLugia.Core.Logger.LogError("FailedUninstallWindow.Force", ex.ToString());
+            }
+            finally
+            {
+                Cursor = System.Windows.Input.Cursors.Arrow;
+                BtnForce.IsEnabled = true;
                 UpdateCleanButton();
             }
         }

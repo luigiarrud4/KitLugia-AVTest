@@ -457,9 +457,21 @@ namespace KitLugia.GUI.Pages
                 TxtCpuName.Text = s.CpuName ?? "N/A";
                 double cpuTemp = s.CpuTemp;
                 try { var t = NativeMetricsHelper.GetCpuTemperatureC(); if (t.HasValue) cpuTemp = t.Value; } catch { }
+                var cpuTempHealth = NativeMetricsHelper.CpuTemperatureHealth;
+                bool cpuTempUnchanged = cpuTempHealth == CpuTemperatureHealthState.Unchanged;
+                bool cpuTempAvailable = cpuTemp > 0 && cpuTempHealth != CpuTemperatureHealthState.Unavailable;
                 TxtCpuPct.Text = $"{s.CpuLoad:F0}%";
                 ArcCpu.Data = CreateArc(s.CpuLoad, 46, 55, 55);
-                TxtCpuTemp.Text = cpuTemp > 0 ? $"Temp: {cpuTemp:F1} °C" : "Temp: N/A";
+                TxtCpuTemp.Text = cpuTempAvailable
+                    ? $"Temp: {cpuTemp:F1} °C{(cpuTempUnchanged ? " · N/D" : "")}" : "Temp: N/D";
+                TxtCpuTemp.Foreground = cpuTempUnchanged || !cpuTempAvailable
+                    ? (System.Windows.Application.Current.TryFindResource("TextMuted") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.Gray)
+                    : (System.Windows.Application.Current.TryFindResource("TextPrimary") as System.Windows.Media.Brush ?? System.Windows.Media.Brushes.White);
+                TxtCpuTemp.ToolTip = cpuTempUnchanged
+                    ? "Sem variação na leitura por pelo menos 45 segundos. O valor é preservado, mas a fonte pode estar fixa ou sem atualização."
+                    : cpuTempAvailable
+                        ? "Temperatura obtida pela zona térmica disponibilizada pelo firmware."
+                        : "Fonte de temperatura indisponível.";
 
                 TxtRam.Text = $"{s.RamUsed:F2} / {s.RamTotal:F2} GB";
                 double pct = s.RamTotal > 0 ? (s.RamUsed / s.RamTotal * 100.0) : 0;
@@ -512,7 +524,7 @@ namespace KitLugia.GUI.Pages
             try
             {
                 foreach (var a in GpuMetrics.GetAdapters())
-                    if (!string.IsNullOrEmpty(gpuName) && a.Name.Contains(gpuName, StringComparison.OrdinalIgnoreCase) && a.TemperatureC > 0)
+                    if (!string.IsNullOrEmpty(gpuName) && GpuMetrics.NamesMatch(a.Name, gpuName) && a.TemperatureC > 0)
                         temp = a.TemperatureC;
             }
             catch { }

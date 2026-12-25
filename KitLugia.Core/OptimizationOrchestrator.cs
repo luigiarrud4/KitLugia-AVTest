@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.Versioning;
@@ -20,17 +21,28 @@ namespace KitLugia.Core
                     Logger.Log(msg);
                 }
 
+                var failures = new List<string>();
+
                 Report("=== APLICANDO OTIMIZAÇÃO DE PERFORMANCE ESSENCIAL ===");
                 Thread.Sleep(300);
 
-                // [1/5] REGISTRO E CACHE
+                // [1/5] REGISTRO E CACHE — mesmos metodos da TweaksPage (Cache L2 + Bing)
                 if (settings.ApplyRegistryTweaks)
                 {
                     Report("[1/5] Aplicando Tweaks de Registro Seguros...");
-                    SystemTweaks.ApplyAutoCacheTweak();
+                    bool cacheOk = SystemTweaks.TryApplyAutoCacheTweak(out int cacheKb);
+                    if (!cacheOk) failures.Add("Cache L2/L3");
                     SystemTweaks.ApplyLastClickTweak();
                     SystemTweaks.ApplyBingTweak();
-                    Report("   - Cache de CPU (L2/L3) e ajustes de Explorer configurados.");
+                    bool bingOk = SystemTweaks.IsBingDisabled();
+                    if (!bingOk) failures.Add("Pesquisa Bing");
+
+                    Report(cacheOk
+                        ? $"   - Cache de CPU (L2/L3) aplicado ({cacheKb} KB)."
+                        : "   - Falha ao aplicar o Cache de CPU (L2/L3).");
+                    Report(bingOk
+                        ? "   - Sugestões do Bing desativadas (Explorer)."
+                        : "   - Falha ao desativar as sugestões do Bing.");
                     Thread.Sleep(500);
                 }
 
@@ -45,76 +57,108 @@ namespace KitLugia.Core
                     }
                     else
                     {
-                        Toolbox.UnlockAndActivateUltimatePerformance();
-                        Report("   - Plano 'Desempenho Máximo' ativado (Fallback).");
+                        var fallback = Toolbox.UnlockAndActivateUltimatePerformance();
+                        if (fallback.Success)
+                            Report("   - Plano 'Desempenho Máximo' ativado (Fallback).");
+                        else
+                        {
+                            failures.Add("Plano de energia");
+                            Report("   - Falha ao ativar um plano de energia de alto desempenho.");
+                        }
                     }
                     Thread.Sleep(500);
                 }
 
-                // [3/5] AGENDAMENTO DE GPU
+                // [3/5] GAME MODE — mesma chamada do toggle "Ativar Game Mode" da TweaksPage
                 if (settings.ApplyGamingOptimizations)
                 {
-                    Report("[3/5] Ativando Otimizações de Agendamento para Jogos...");
+                    Report("[3/5] Ativando o Game Mode do Windows (GameBar)...");
                     SystemTweaks.ApplyGamingOptimizations();
-                    Report("   - Prioridade de Jogos e Agendamento de GPU ativados.");
+                    bool gameOk = SystemTweaks.IsGamingOptimized();
+                    if (!gameOk) failures.Add("Game Mode");
+                    Report(gameOk
+                        ? "   - Game Mode automático do Windows ativado."
+                        : "   - Falha ao ativar o Game Mode automático.");
                     Thread.Sleep(500);
                 }
 
-                // [4/5] BOOT VERBOSE
+                // [4/5] BOOT VERBOSE — mesma chamada do toggle da TweaksPage
                 if (settings.ApplyVerboseBoot)
                 {
                     Report("[4/5] Ativando Mensagens Detalhadas de Boot...");
-                    SystemTweaks.ApplyVerboseStatus();
-                    Report("   - Mensagens detalhadas no boot ativadas.");
+                    SystemTweaks.EnableVerboseStatus();
+                    bool verboseOk = SystemTweaks.IsVerboseStatusEnabled();
+                    if (!verboseOk) failures.Add("Mensagens de boot");
+                    Report(verboseOk
+                        ? "   - Mensagens detalhadas no boot ativadas."
+                        : "   - Falha ao ativar as mensagens detalhadas de boot.");
                     Thread.Sleep(500);
                 }
 
-                // [5/5] VRAM DEDICADA
+                // [5/5] VRAM DEDICADA — mesmo caminho da TweaksPage (SetVramTweakForGpu)
                 if (settings.ApplyVramTweak)
                 {
                     Report("[5/5] Ajustando VRAM para a GPU Selecionada...");
                     try
                     {
-                        if (string.IsNullOrEmpty(settings.TargetGpuRegPath))
+                        int recommended = SystemTweaks.GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
+                        int sizeMb = settings.VramSizeMb > 0 ? settings.VramSizeMb : recommended;
+
+                        if (!string.IsNullOrWhiteSpace(settings.TargetGpuPnpDeviceId))
                         {
-                            SystemTweaks.ApplyAutomaticVramTweak();
-                            Report("   - Ajuste de VRAM Automático aplicado.");
+                            bool ok = SystemTweaks.SetVramTweakForGpu(settings.TargetGpuPnpDeviceId, true, sizeMb);
+                            if (ok)
+                                Report($"   - VRAM ajustada para {sizeMb} MB (recomendado: {recommended} MB).");
+                            else
+                            {
+                                failures.Add("VRAM");
+                                Report("   - Falha ao ajustar a VRAM da GPU selecionada.");
+                            }
                         }
                         else
                         {
-                            // VramSizeMb <= 0 = "Automático/Padrão": aplica o recomendado
-                            // baseado na RAM (NUNCA apaga — antes 0 apagava a chave em vez
-                            // de aplicar, e a TweaksPage mostrava a VRAM como não aplicada).
-                            int recommended = SystemTweaks.GetRecommendedVramMb(SystemUtils.GetTotalSystemRamGB());
-                            int sizeMb = settings.VramSizeMb > 0 ? settings.VramSizeMb : recommended;
-                            SystemTweaks.ApplyGpuVramTweak(settings.TargetGpuRegPath, sizeMb);
-                            Report($"   - VRAM ajustada para {sizeMb} MB (recomendado: {recommended} MB).");
+                            SystemTweaks.ApplyAutomaticVramTweak();
+                            if (SystemTweaks.IsVramTweakApplied())
+                                Report($"   - VRAM ajustada automaticamente ({sizeMb} MB).");
+                            else
+                            {
+                                failures.Add("VRAM");
+                                Report("   - Falha ao ajustar a VRAM automaticamente.");
+                            }
                         }
                     }
                     catch (Exception ex)
                     {
+                        failures.Add("VRAM");
                         Report($"   - Falha no ajuste de VRAM: {ex.Message}");
                     }
                     Thread.Sleep(500);
                 }
 
-                // MODO EXTREME (VISUAIS)
+                // MODO EXTREME (VISUAIS) — mesmo ajuste do toggle "Desativar Animações Visuais" da TweaksPage
                 if (settings.UseExtremeProfile)
                 {
                     Report("\n=== INICIANDO MÓDULO EXTREME (VISUAIS) ===");
                     Thread.Sleep(500);
-                    Report("   > [VISUAL] Removendo animações, sombras e efeitos para Max FPS...");
-                    SystemTweaks.ApplyExtremeVisuals();
+                    Report("   > [VISUAL] Desativando animações visuais (VisualFXSetting=2)...");
+                    SystemTweaks.OptimizeVisualFX();
 
-                    if (SystemTweaks.IsExtremeVisualsApplied())
+                    if (SystemTweaks.IsVisualFXOptimized())
                     {
                         Report("   ✔ [SUCESSO] Efeitos visuais desativados e validados.");
                     }
                     else
                     {
-                        Report("   ⚠ [AVISO] Talvez seja necessário reiniciar para aplicar visualmente.");
+                        failures.Add("Efeitos visuais");
+                        Report("   ⚠ [FALHA] O Windows não confirmou a desativação dos efeitos visuais.");
                     }
                     Report("--- MODO EXTREME APLICADO! ---");
+                }
+
+                if (failures.Count > 0)
+                {
+                    Report($"\n--- OTIMIZAÇÃO PARCIAL: não foi possível confirmar: {string.Join(", ", failures)} ---");
+                    throw new InvalidOperationException("Não foi possível confirmar: " + string.Join(", ", failures));
                 }
 
                 Report("\n--- OTIMIZAÇÃO CONCLUÍDA ---");
@@ -134,15 +178,14 @@ namespace KitLugia.Core
                 SystemTweaks.RevertVramTweaks();
 
                 Report("-> Removendo Otimizações de Agendamento...");
-                // Note: SystemTweaks.ApplyGamingOptimizations doesn't have a direct revert yet, 
-                // but we can manually clear the keys if needed.
-                SystemTweaks.RevertRegistryValue(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "GPU Priority");
-                SystemTweaks.RevertRegistryValue(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Priority");
+                SystemTweaks.RevertGamingOptimizations();
+                SystemTweaks.DisableVerboseStatus();
+                SystemTweaks.RevertVisualFX();
 
                 Report("-> Revertendo Tweaks de Registro e Cache...");
                 SystemTweaks.RevertRegistryValue(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "SecondLevelDataCache");
                 SystemTweaks.RevertRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "LastActiveClick");
-                SystemTweaks.RevertRegistryValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions");
+                SystemTweaks.EnableWebSearch();
 
                 Report("--- REVERSÃO CONCLUÍDA ---");
                 Report("Reinicie o sistema para restaurar completamente o estado original.");

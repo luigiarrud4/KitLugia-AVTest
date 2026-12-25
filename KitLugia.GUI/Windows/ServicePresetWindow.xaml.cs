@@ -12,7 +12,7 @@ namespace KitLugia.GUI.Windows
     /// Janela "Perfil de Otimização de Serviços" (estilo PresetsPersonalizados da PrivacyPage):
     /// lista TODOS os serviços que o perfil vai desativar, cada um com checkbox,
     /// bolinha de risco e o 'i' de informação (tooltip) explicando o porquê.
-    /// Usuário marca/desmarca; desmarcado volta ao padrão do Windows.
+    /// Usuário marca/desmarca; desmarcado preserva o estado atual do serviço.
     /// </summary>
     public partial class ServicePresetWindow : Window
     {
@@ -24,7 +24,7 @@ namespace KitLugia.GUI.Windows
 
         /// <summary>Resultado: itens que serão processados (marcados + desmarcados).</summary>
         public List<BackgroundProcessManager.ServicePresetItem> ResultItems { get; private set; } = new();
-        /// <summary>True quando o perfil é "Restaurar" (marcado = voltar ao padrão).</summary>
+        /// <summary>True quando o perfil é "Restaurar" (marcado = restaurar o baseline salvo).</summary>
         public bool IsRestore { get; private set; }
 
         public ServicePresetWindow(string initialPreset = "Safe")
@@ -60,7 +60,7 @@ namespace KitLugia.GUI.Windows
                 "GamerPlus" => ("🚀 Perfil Gamer+",
                     "Tudo do Gamer + desativa updaters de terceiros (Adobe, Google, Discord, Punkbuster, Apple...). Máximo de RAM livre."),
                 "Restore" => ("⏪ Restaurar Padrão",
-                    "Reverte a lista segura para o padrão de fábrica do Windows. Use se algo parar de funcionar. Desmarque o que NÃO quer restaurar."),
+                    "Restaura o tipo de inicialização salvo antes do perfil. Itens sem backup legado usam uma aproximação do Windows. Desmarque o que NÃO quer restaurar."),
                 _ => ("Perfil", "")
             };
             TxtPresetTitle.Text = title;
@@ -119,9 +119,9 @@ namespace KitLugia.GUI.Windows
 
             int total = CountSelected();
             string confirmMsg = IsRestore
-                ? $"Restaurar {total} serviços ao padrão do Windows?\n\nItens desmarcados não serão tocados.\nContinuar?"
+                ? $"Restaurar {total} serviços ao estado salvo antes do perfil?\n\nItens desmarcados não serão tocados.\nContinuar?"
                 : $"Desligar {total} serviços?\n\n" +
-                  (total == _allItems.Count ? "" : $"{_allItems.Count - total} desmarcados vão voltar ao padrão do Windows.\n") +
+                  (total == _allItems.Count ? "" : $"{_allItems.Count - total} desmarcados manterão o estado atual.\n") +
                   "Os serviços podem ser reativados aqui mesmo a qualquer momento.\nContinuar?";
 
             var confirm = System.Windows.MessageBox.Show(this, confirmMsg, "Perfil de Otimização de Serviços",

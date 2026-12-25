@@ -109,6 +109,9 @@ namespace KitLugia.GUI.Services
         public static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong)
             => IntPtr.Size == 8 ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong) : new IntPtr(SetWindowLong32(hWnd, nIndex, dwNewLong.ToInt32()));
 
+        [DllImport("kernel32.dll")]
+        public static extern void SetLastError(uint dwErrCode);
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
@@ -238,17 +241,15 @@ namespace KitLugia.GUI.Services
                 bool ok = status >= 0;         // NTSTATUS: 0 = sucesso
                 probe = ok ? 1 : 2;
 
-                if (ok)
-                    Logger.Log($"✅ GameBoost: {nomeLog} disponível (classe {infoClass} confirmada).");
-                else if (status == STATUS_PRIVILEGE_NOT_HELD)
-                    Logger.Log($"⚠️ GameBoost: {nomeLog} recusada pelo Windows (0xC0000061). " +
-                               "Medido: subir a I/O de outro processo exige um token com " +
-                               "permissão — o nosso não a tem. O motor fica no Normal " +
-                               "e segue normal; o resto não é afetado.");
-                else
-                    Logger.Log($"⚠️ GameBoost: {nomeLog} indisponivel neste sistema " +
-                               $"(classe {infoClass} devolveu 0x{status:X8}). " +
-                               "Ajuste omitido — o resto do motor continua normal.");
+                // Recusa/indisponibilidade e' ignorada em silencio (como no Kit antigo):
+                // o ajuste apenas nao e' aplicado. So detalha com log verboso ligado.
+                if (KitLugia.Core.Logger.VerboseCheckLogs)
+                {
+                    if (ok)
+                        Logger.Log($"✅ GameBoost: {nomeLog} disponível (classe {infoClass} confirmada).");
+                    else
+                        Logger.Log($"GameBoost: {nomeLog} ignorada neste sistema (classe {infoClass} devolveu 0x{status:X8}).");
+                }
             }
             catch { probe = 2; }
         }
@@ -321,6 +322,10 @@ namespace KitLugia.GUI.Services
         /// PROCESS_INFORMATION_CLASS: 0 = ProcessMemoryPriority (MEMORY_PRIORITY_INFORMATION).
         public const int ProcessMemoryPriority = 0;
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetProcessInformation(IntPtr processHandle, int informationClass,
+            IntPtr processInformation, uint processInformationSize);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct PROCESS_POWER_THROTTLING_STATE { public uint Version; public uint ControlMask; public uint StateMask; }
 
@@ -345,6 +350,22 @@ namespace KitLugia.GUI.Services
         [StructLayout(LayoutKind.Sequential)]
         public struct MEMORY_PRIORITY_INFORMATION { public uint MemoryPriority; }
 
+        public static bool TryGetProcessMemoryPriority(IntPtr processHandle, out uint priority)
+        {
+            priority = MEMORY_PRIORITY_NORMAL;
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                int size = Marshal.SizeOf<MEMORY_PRIORITY_INFORMATION>();
+                buffer = Marshal.AllocHGlobal(size);
+                if (!GetProcessInformation(processHandle, ProcessMemoryPriority, buffer, (uint)size)) return false;
+                priority = Marshal.PtrToStructure<MEMORY_PRIORITY_INFORMATION>(buffer).MemoryPriority;
+                return priority is >= MEMORY_PRIORITY_VERY_LOW and <= MEMORY_PRIORITY_NORMAL;
+            }
+            catch { return false; }
+            finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
+        }
+
         public const uint MEMORY_PRIORITY_VERY_LOW = 1;
         public const uint MEMORY_PRIORITY_LOW = 2;
         public const uint MEMORY_PRIORITY_MEDIUM = 3;
@@ -366,18 +387,27 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public static void SetThreadMemoryPriority(IntPtr processHandle, uint priority)
         {
+            _ = TrySetProcessMemoryPriority(processHandle, priority);
+        }
+
+        public static bool TrySetProcessMemoryPriority(IntPtr processHandle, uint priority)
+        {
             AdaptiveProcessMemoryController.NotifyExternalPriorityChange(processHandle);
-            ConditionalLog.Try("SetThreadMemoryPriority", () =>
+            IntPtr ptr = IntPtr.Zero;
+            try
             {
                 var memPrio = new MEMORY_PRIORITY_INFORMATION { MemoryPriority = priority };
-                IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(memPrio));
-                try
-                {
-                    Marshal.StructureToPtr(memPrio, ptr, false);
-                    SetProcessInformation(processHandle, ProcessMemoryPriority, ptr, (uint)Marshal.SizeOf(memPrio));
-                }
-                finally { Marshal.FreeHGlobal(ptr); }
-            });
+                int size = Marshal.SizeOf(memPrio);
+                ptr = Marshal.AllocHGlobal(size);
+                Marshal.StructureToPtr(memPrio, ptr, false);
+                return SetProcessInformation(processHandle, ProcessMemoryPriority, ptr, (uint)size);
+            }
+            catch (Exception ex)
+            {
+                ConditionalLog.LogOnce("SetThreadMemoryPriority", ex);
+                return false;
+            }
+            finally { if (ptr != IntPtr.Zero) Marshal.FreeHGlobal(ptr); }
         }
 
         /// <summary>
@@ -468,6 +498,8 @@ namespace KitLugia.GUI.Services
         public static void SetThreadEfficiencyMode(IntPtr threadHandle, bool useEfficiencyClass)
         {
             if (Environment.OSVersion.Version.Build < 26100) return;
+            // Classe ja recusada neste build: nao repete a chamada por thread.
+            if (_classesRecusadas.Contains(ThreadEfficiencyMode)) return;
             ConditionalLog.Try("SetThreadEfficiencyMode", () =>
             {
                 var mode = new THREAD_EFFICIENCY_MODE { UseEfficiencyClass = useEfficiencyClass ? (byte)1 : (byte)0 };
@@ -515,10 +547,11 @@ namespace KitLugia.GUI.Services
 
         private static void ReportarClasseRecusada(string nome, int infoClass)
         {
+            // Guarda a classe para nao repetir a chamada. Sem log no modo normal:
+            // o Windows recusou, o ajuste e' simplesmente ignorado.
             if (!_classesRecusadas.Add(infoClass)) return;
-            Logger.Log($"[AVISO] GameBoost: {nome} (classe {infoClass}) recusada pelo Windows " +
-                       "neste build - medido. Este ajuste nao tem efeito aqui; o resto do " +
-                       "motor continua normal.");
+            if (KitLugia.Core.Logger.VerboseCheckLogs)
+                Logger.Log($"GameBoost: {nome} (classe {infoClass}) ignorada pelo Windows neste build.");
         }
 
         // === Thread/Process helpers ===
@@ -632,50 +665,43 @@ namespace KitLugia.GUI.Services
 
         private static bool _sepAplicado;
 
-        // === Timer Resolution (NtSetTimerResolution) ===
-        [DllImport("ntdll.dll", SetLastError = true)]
-        private static extern int NtSetTimerResolution(int DesiredResolution, bool SetResolution, out int CurrentResolution);
-
-        private static int _originalTimerResolution = 0;
-        private static bool _timerResolutionChanged = false;
+        // === Timer Resolution (pedido compartilhado do processo KitLugia) ===
+        private const string GameBoostTimerOwner = "GameBoost.TimerResolution";
+        // Só libera o que o GameBoost pediu. No motor Automatico TimerBoost=false,
+        // mas RevertBoost chamava RestoreTimerResolution() a cada troca de janela.
+        private static volatile bool _timerResolutionHeld;
 
         public static void BoostTimerResolution()
         {
-            if (_timerResolutionChanged) return;
-            ConditionalLog.Try("BoostTimerResolution", () =>
+            try
             {
-                NtSetTimerResolution(0, false, out _originalTimerResolution);
-                // 1ms (10000) em vez de 0.5ms (5000) — 0.5ms causa estouro/popping
-                // em dispositivos de áudio virtual (Voicemeeter, VB-Cable etc.) porque
-                // aumenta latência DPC/ISR e causa underruns no buffer de software.
-                // 1ms é seguro para áudio e ainda melhora performance em jogos.
-                int desired = 10000;
-                int result = NtSetTimerResolution(desired, true, out int current);
-                if (result == 0)
+                var result = KitLugia.Core.SystemTweaks.AcquireTimerResolution(GameBoostTimerOwner);
+                if (!result.Success)
+                    Logger.LogWarning("GameBoost.TimerResolution", result.Message);
+                else
                 {
-                    _timerResolutionChanged = true;
-                    // LogOnce (sessao 25/10): o timer global e' aplicado/revertido a CADA
-                    // troca de foco (o RevertBoost devolve e o proximo boost pede de novo).
-                    // Logando cada transicao eram ~140 linhas/dia SO deste toggle, todas
-                    // com o mesmo conteudo. Assinatura aplicado/restaurado + 30 min.
-                    Logger.LogOnce("gboost|timerres",
-                        $"⏱️ Timer Resolution: {_originalTimerResolution / 10000.0:F2}ms → {current / 10000.0:F2}ms (boosted)",
+                    _timerResolutionHeld = true;
+                    Logger.LogOnce("gboost|timerres", "⏱️ Solicitação de timer de 1 ms ativa no processo KitLugia (não altera o timer do jogo).",
                         heartbeatSeconds: 3600, signature: "aplicado", minChangeIntervalSeconds: 3600);
                 }
-            });
+            }
+            catch (Exception ex) { Logger.LogWarning("GameBoost.TimerResolution", ex.Message); }
         }
 
         public static void RestoreTimerResolution()
         {
-            if (!_timerResolutionChanged) return;
-            ConditionalLog.Try("RestoreTimerResolution", () =>
+            if (!_timerResolutionHeld) return;
+            _timerResolutionHeld = false;
+            try
             {
-                NtSetTimerResolution(_originalTimerResolution, true, out int current);
-                _timerResolutionChanged = false;
-                Logger.LogOnce("gboost|timerres",
-                    $"⏱️ Timer Resolution restaurado: {current / 10000.0:F2}ms",
-                    heartbeatSeconds: 3600, signature: "restaurado", minChangeIntervalSeconds: 3600);
-            });
+                var result = KitLugia.Core.SystemTweaks.ReleaseTimerResolution(GameBoostTimerOwner);
+                if (!result.Success)
+                    Logger.LogWarning("GameBoost.TimerResolution", result.Message);
+                else
+                    Logger.LogOnce("gboost|timerres", "⏱️ Solicitação de timer do GameBoost liberada; outros recursos do Kit mantêm a própria solicitação se necessário.",
+                        heartbeatSeconds: 3600, signature: "restaurado", minChangeIntervalSeconds: 3600);
+            }
+            catch (Exception ex) { Logger.LogWarning("GameBoost.TimerResolution", ex.Message); }
         }
 
         // === Privilege Elevation ===
@@ -786,6 +812,10 @@ namespace KitLugia.GUI.Services
         public static void SetThreadEfficiencyForAllThreads(uint pid, bool useEfficiencyClass)
         {
             if (Environment.OSVersion.Version.Build < 26100) return;
+            // A classe 5 e recusada pelo Windows neste build (medido). Depois do 1o
+            // aviso, nao enumera nem abre todas as threads do app em foco/revertido
+            // a cada troca de janela.
+            if (_classesRecusadas.Contains(ThreadEfficiencyMode)) return;
             var threadIds = GetThreadIds(pid);
             foreach (uint tid in threadIds)
             {
@@ -920,6 +950,9 @@ namespace KitLugia.GUI.Services
     public class TrayIconService : IDisposable
     {
         private int _disposeStarted;
+        private int _disposeFinalized;
+        private readonly object _startupTasksLock = new();
+        private readonly List<System.Threading.Tasks.Task> _startupBackgroundTasks = new();
         private bool _sessionEndingSubscribed;
         private NotifyIcon? _trayIcon;
         private DispatcherTimer _monitorTimer;
@@ -944,27 +977,40 @@ namespace KitLugia.GUI.Services
 
         public bool IsInitialized { get; private set; } = false;
 
-        // === Turbo Explorer automático (watchdog do explorer.exe) ===
+        // === Turbo Explorer automático (watcher sob demanda) ===
+        private readonly object _explorerWatchLock = new();
         private System.Threading.Timer? _explorerWatchTimer;
-        private volatile int _explorerWatchPid;      // PID atual do explorer.exe da nossa sessão
-        private volatile bool _explorerTurboArmed;   // aguardando aplicar F11 (pasta do usuário ou própria)
+        private System.Threading.Tasks.Task? _explorerTurboTask;
+        private System.Diagnostics.Process? _explorerProcess;
+        private volatile int _explorerWatchPid;
+        private volatile bool _explorerTurboArmed;
+        private bool _explorerAutoTurbo = true;
 
         /// <summary>
-        /// Quando ligado, o Kit detecta o processo explorer.exe. Ao (re)iniciar
-        /// (login do Windows, crash/restart do shell) ele re-aplica o truque F11 (re-render)
-        /// na 1ª janela de pasta que abrir — 1x por processo.
-        /// Default TRUE: a aplicação é INVISÍVEL (opacidade 0 durante o toggle, desde 06/09),
-        /// então instalação limpa já roda sozinho sem o usuário perceber; pode-se desligar
-        /// manualmente em TweaksPage / GameBoostPro.
+        /// Reaplica o re-render uma vez por processo do Explorer. O watcher fica suspenso
+        /// depois da aplicação e só volta a acordar quando o processo observado encerra.
         /// </summary>
-        public bool ExplorerAutoTurbo { get; set; } = true;
-
+        public bool ExplorerAutoTurbo
+        {
+            get => _explorerAutoTurbo;
+            set
+            {
+                if (_explorerAutoTurbo == value) return;
+                _explorerAutoTurbo = value;
+                if (!value) StopExplorerWatchdog();
+                else if (IsInitialized) StartExplorerWatchdog();
+            }
+        }
         // RAM Limiter - Variáveis e configurações
         private DispatcherTimer? _ramLimiterTimer;
         private int _ramLimiterBusy; // 1 = ciclo anterior ainda rodando no pool (evita empilhar ticks)
+        private System.Threading.Tasks.Task? _ramLimiterCycleTask;
         private int _advancedMonitorBusy; // 1 = ciclo do Monitor Avançado ainda rodando no pool
+        private System.Threading.Tasks.Task? _advancedMonitorCycleTask;
         private int _proBalanceTickBusy; // 1 = ciclo do ProBalance ainda rodando no pool
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ProcessRamLimit> _processRamLimits = new();
+        // Amostras transitórias do detector de crescimento; nunca são persistidas.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ProcessInstanceKey, ProcessGrowthSample> _memoryGrowthSamples = new();
         private int _ramLimiterIntervalMs = 1000; // Intervalo em milissegundos
         private readonly Dictionary<string, IntPtr> _cpuJobObjects = new();
         // Amostra anterior de CPU por "nome:pid" para o governador (idle = cpu baixa).
@@ -972,7 +1018,9 @@ namespace KitLugia.GUI.Services
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long ticks, DateTime when)> _govCpuPrev = new();
         
 
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ProcessInfo> _processCache = new();
+        // Alertas e métricas são por instância: vários PIDs podem compartilhar o mesmo nome
+        // (Chrome, msedge, svchost etc.) e não podem sobrescrever uns aos outros.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ProcessInstanceKey, ProcessInfo> _processCache = new();
         private DispatcherTimer? _advancedMonitorTimer;
         private int _advancedMonitorIntervalMs = 2000; // 2 segundos para monitor avançado
         private long _totalSystemRamMB = 0;
@@ -989,14 +1037,65 @@ namespace KitLugia.GUI.Services
         private int _processCacheTick = 0;
         
 
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ProcessAlert> _processAlerts = new();
-        private bool _enableSmartAlerts = true;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ProcessInstanceKey, ProcessAlert> _processAlerts = new();
+        // Smart Alerts e AntiLeak usam a mesma reserva atômica de identidade/categoria
+        // e espaçamento global. A coleta/avaliação permanece ativa quando a reserva falha.
+        private readonly ProcessAlertThrottle _processAlertThrottle = new();
+
+        // Alertas inteligentes sao OPT-IN: nascem desligados (opt-in) para o Kit nunca
+        // disparar baloes sozinho. O usuario liga em Configuracoes > Monitoramento avancado.
+        private bool _enableSmartAlerts = false;
+        public bool EnableRamAlerts { get; set; } = false;
+        public bool EnableCpuAlerts { get; set; } = false;
+        public bool EnableUnresponsiveAlerts { get; set; } = false;
         private long _highRamThresholdMB = 2048; // 2GB para alerta
         private double _highCpuThresholdPercent = 80.0; // 80% CPU para alerta
         
 
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ProcessBehavior> _processBehaviors = new();
-        private bool _enableBehaviorAnalysis = true;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ProcessInstanceKey, ProcessBehavior> _processBehaviors = new();
+        private bool _enableBehaviorAnalysis = false;
+
+        // Protecao de disco (Disk I/O Guard): opt-in. Detecta processos que saturam o
+        // disco e limita o uso deles por duty-cycle (padrao 50%).
+        private bool _diskGuardEnabled = false;
+        private int _diskGuardMaxPercent = 50;
+        public bool DiskGuardEnabled
+        {
+            get => _diskGuardEnabled;
+            set
+            {
+                if (_diskGuardEnabled == value) return;
+                _diskGuardEnabled = value;
+                ApplyDiskGuardSettings();
+            }
+        }
+        public int DiskGuardMaxPercent
+        {
+            get => _diskGuardMaxPercent;
+            set
+            {
+                int clamped = Math.Clamp(value, 10, 90);
+                if (_diskGuardMaxPercent == clamped) return;
+                _diskGuardMaxPercent = clamped;
+                ApplyDiskGuardSettings();
+            }
+        }
+        private void ApplyDiskGuardSettings()
+        {
+            try
+            {
+                var cfgs = KitLugia.Core.TaskManager.DiskLimitStore.GetAll()
+                    .Where(c => c.Enabled)
+                    .Select(c => (c.ProcessName, c.LimitPercent))
+                    .ToList();
+                KitLugia.Core.TaskManager.DiskIoGuard.Configure(_diskGuardEnabled, _diskGuardMaxPercent);
+                KitLugia.Core.TaskManager.DiskIoGuard.SetConfiguredProcesses(cfgs);
+            }
+            catch (Exception ex) { KitLugia.Core.Logger.LogWarning("DiskIoGuard", ex.Message); }
+        }
+
+        /// <summary>Reaplica os limites de disco por processo salvos (chamado pela UI ao salvar).</summary>
+        public void ReloadDiskProcessLimits() => ApplyDiskGuardSettings();
         
 
         private int _consecutiveErrors = 0;
@@ -1068,13 +1167,23 @@ namespace KitLugia.GUI.Services
         public bool EnableSmartAlerts
         {
             get => _enableSmartAlerts;
-            set => _enableSmartAlerts = value;
+            set
+            {
+                if (_enableSmartAlerts == value) return;
+                _enableSmartAlerts = value;
+                RefreshAdvancedMonitorLifecycle();
+            }
         }
         
         public bool EnableBehaviorAnalysis
         {
             get => _enableBehaviorAnalysis;
-            set => _enableBehaviorAnalysis = value;
+            set
+            {
+                if (_enableBehaviorAnalysis == value) return;
+                _enableBehaviorAnalysis = value;
+                RefreshAdvancedMonitorLifecycle();
+            }
         }
         
         public long HighRamThresholdMB
@@ -1101,9 +1210,16 @@ namespace KitLugia.GUI.Services
             public int TotalCyclesVisible { get; set; } = 0;
             public int CyclesForeground { get; set; } = 0;
             public bool IsVip { get; set; } = false;
-            public DateTime LastTrimTime { get; set; } = DateTime.MinValue;
-            public long LastKnownWs { get; set; } = 0;
             public long LastSeenTick { get; set; } = 0;
+        }
+
+        private sealed class ProcessGrowthSample
+        {
+            public long BaselineWorkingSetBytes { get; set; }
+            public long LastWorkingSetBytes { get; set; }
+            public DateTime FirstSampleUtc { get; set; }
+            public DateTime LastSeenUtc { get; set; }
+            public int ConsecutiveGrowthSamples { get; set; }
         }
 
 
@@ -1114,11 +1230,34 @@ namespace KitLugia.GUI.Services
         private readonly object _processCacheLock = new();
 
 
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, (DateTime Timestamp, TimeSpan CpuTime)> _cpuTimeCache = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ProcessInstanceKey, (DateTime Timestamp, TimeSpan CpuTime)> _cpuTimeCache = new();
 
         // Settings
-        public bool AutoCleanEnabled { get; set; } = false;
-        public int AutoCleanThresholdPercent { get; set; } = 80;
+        private bool _autoCleanEnabled;
+        public bool AutoCleanEnabled
+        {
+            get => _autoCleanEnabled;
+            set
+            {
+                if (_autoCleanEnabled == value) return;
+                _autoCleanEnabled = value;
+                System.Threading.Interlocked.Exchange(ref _autoCleanWasAboveThreshold, 0);
+            }
+        }
+        // O padrão é o mesmo da tela avançada/Mem Reduct. Instalações antigas ainda
+        // preservam TraySettings\Threshold quando não possuem a chave avançada.
+        private int _autoCleanThresholdPercent = 80;
+        public int AutoCleanThresholdPercent
+        {
+            get => _autoCleanThresholdPercent;
+            set
+            {
+                int clamped = Math.Clamp(value, 50, 95);
+                if (_autoCleanThresholdPercent == clamped) return;
+                _autoCleanThresholdPercent = clamped;
+                System.Threading.Interlocked.Exchange(ref _autoCleanWasAboveThreshold, 0);
+            }
+        }
 
         public void SetAutoCleanThresholdPercent(int value)
         {
@@ -1135,6 +1274,7 @@ namespace KitLugia.GUI.Services
         public int MemoryWarningLevel { get; private set; } = 70;
         public int MemoryDangerLevel { get; private set; } = 90;
         private DateTime _lastAutoCleanUtc = DateTime.MinValue;
+        private int _autoCleanWasAboveThreshold;
         private int _monitorIntervalSeconds = 60;
         public int MonitorIntervalSeconds
         {
@@ -1152,7 +1292,35 @@ namespace KitLugia.GUI.Services
         public MemoryOptimizer.CleaningMode SelectedCleaningMode { get; set; } = MemoryOptimizer.CleaningMode.Normal;
 
         // Background Features
-        public bool GamePriorityEnabled { get; set; } = false;
+        private bool _gamePriorityEnabled;
+        public bool GamePriorityEnabled
+        {
+            get => _gamePriorityEnabled;
+            set
+            {
+                if (_gamePriorityEnabled == value) return;
+                _gamePriorityEnabled = value;
+
+                // Todas as telas e o menu do Tray usam esta propriedade. Centralizar
+                // aqui o ciclo de vida evita que um caminho apenas grave o toggle e
+                // deixe o hook/timers antigos ativos (ou que o motor nunca inicialize).
+                if (!IsInitialized || System.Threading.Volatile.Read(ref _disposeStarted) != 0)
+                    return; // LoadSettings e startup inicializam explicitamente depois.
+
+                void ApplyState()
+                {
+                    if (value) InitializeGameBoost();
+                    else ShutdownGameBoost();
+                    RefreshProBalanceTimer();
+                }
+
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+                    return;
+                if (dispatcher.CheckAccess()) ApplyState();
+                else dispatcher.BeginInvoke((System.Action)ApplyState, DispatcherPriority.Normal);
+            }
+        }
 
         /// <summary>
         /// ANTI-STUTTER DE ÁUDIO (recuperação automática do motor de áudio).
@@ -1176,13 +1344,32 @@ namespace KitLugia.GUI.Services
             }
         }
         public bool ForegroundBoostEnabled { get; set; } = true;
+
+        /// <summary>
+        /// Prioridade do processo em foco no motor Automatico (escolha rapida da UI):
+        /// "normal", "abovenormal" ou "high" (padrao). So vale para o app em foco;
+        /// ao perder o foco a prioridade original volta na hora.
+        /// </summary>
+        private string _autoForegroundPriority = "high";
+        public string AutoForegroundPriority
+        {
+            get => _autoForegroundPriority;
+            set => _autoForegroundPriority = NormalizeAutoForegroundPriority(value);
+        }
+        private static string NormalizeAutoForegroundPriority(string? value) =>
+            (value ?? "").Trim().ToLowerInvariant() switch
+            {
+                "normal" => "normal",
+                "abovenormal" => "abovenormal",
+                _ => "high"
+            };
+
         public bool StandbyCleanEnabled { get; set; } = false;
         public long IslcThresholdMB { get; set; } = SuggestIslcThresholdMB(); // ISLC: auto-calculado baseado na RAM do sistema
 
         /// <summary>
-        /// ISLC AUTOMÁTICO (padrão). O usuário não digita nada: o kit deriva os três
-        /// limites da RAM total e recalcula no boot (trocar de 16 para 32 GB não deixa
-        /// os valores antigos grudados). Desligar libera os campos para calibração manual.
+        /// ISLC AUTOMÁTICO obrigatório. Os três limites sempre derivam da RAM física
+        /// instalada; valores manuais antigos são migrados para os cálculos atuais.
         /// </summary>
         public bool IslcAutoTune { get; set; } = true;
         public long IslcLastCleanMB { get; set; } = 0; // Standby List no ultimo clean
@@ -1205,7 +1392,7 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public int IslcMinIntervalSeconds { get; set; } = SuggestIslcMinIntervalSeconds();
 
-        /// <summary>Nao purgar com um jogo/app em primeiro plano (o kit ja faz isso no RAM Limiter).</summary>
+        /// <summary>Pausar a limpeza somente quando a propria janela do KitLugia estiver em primeiro plano.</summary>
         public bool IslcRespectForeground { get; set; } = true;
 
         /// <summary>Ultimo motivo pelo qual o purge NAO rodou — para o badge da UI ser honesto.</summary>
@@ -1230,6 +1417,154 @@ namespace KitLugia.GUI.Services
         public string DownloadBoostLevel { get; set; } = "Auto";
         public double DownloadBoostThreshold { get; set; } = 5.0;
         public bool ProBalance { get; set; } = false;
+        // ProBalance é configurado por motor. Os valores iniciais preservam o
+        // comportamento histórico: Auto/V2/V3 ligados; V1/V4 desligados.
+        private bool _proBalanceAutoEnabled = true;
+        private bool _proBalanceV1Enabled;
+        private bool _proBalanceV2Enabled = true;
+        private bool _proBalanceV3Enabled = true;
+        private bool _proBalanceV4Enabled;
+
+        public bool IsCurrentEngineProBalanceEnabled()
+        {
+            if (_customEngineConfig != null) return _customEngineConfig.ProBalance;
+            return _currentEngine switch
+            {
+                GameBoostEngine.Auto => _proBalanceAutoEnabled,
+                GameBoostEngine.V1_Balanced => _proBalanceV1Enabled,
+                GameBoostEngine.V2_StableFPS => _proBalanceV2Enabled,
+                GameBoostEngine.V3_Extreme => _proBalanceV3Enabled,
+                GameBoostEngine.V4_ExtremePro => _proBalanceV4Enabled,
+                _ => false
+            };
+        }
+
+        public void SetCurrentEngineProBalanceEnabled(bool enabled)
+        {
+            if (_customEngineConfig != null)
+            {
+                _customEngineConfig.ProBalance = enabled;
+            }
+            else
+            {
+                switch (_currentEngine)
+                {
+                    case GameBoostEngine.Auto: _proBalanceAutoEnabled = enabled; break;
+                    case GameBoostEngine.V1_Balanced: _proBalanceV1Enabled = enabled; break;
+                    case GameBoostEngine.V2_StableFPS: _proBalanceV2Enabled = enabled; break;
+                    case GameBoostEngine.V3_Extreme: _proBalanceV3Enabled = enabled; break;
+                    case GameBoostEngine.V4_ExtremePro: _proBalanceV4Enabled = enabled; break;
+                }
+            }
+
+            SaveSettings();
+            if (!enabled) RestoreConfiguredProBalanceProcesses();
+            RefreshProBalanceTimer();
+        }
+
+        private const string GameBoostPowerPlanRegistryPath = @"Software\KitLugia\TraySettings";
+        private const string GameBoostPreviousPowerPlanValue = "GameBoostPreviousPowerPlanGuid";
+        private const string GameBoostPowerPlanManagedValue = "GameBoostPowerPlanManaged";
+        private readonly object _gameBoostPowerPlanLock = new();
+
+        private void ActivateGameBoostPowerPlan()
+        {
+            lock (_gameBoostPowerPlanLock)
+            {
+                try
+                {
+                    using var key = Registry.CurrentUser.CreateSubKey(GameBoostPowerPlanRegistryPath);
+                    bool alreadyManaged = ReadBoolSetting(key, GameBoostPowerPlanManagedValue, false);
+                    var current = KitLugia.Core.Toolbox.GetActivePowerPlan();
+                    var existingBitsum = KitLugia.Core.Toolbox.GetAllPowerPlans()
+                        .FirstOrDefault(p => p.Name.Contains("Bitsum Highest Performance", StringComparison.OrdinalIgnoreCase));
+
+                    if (current.Name.Contains("Bitsum Highest Performance", StringComparison.OrdinalIgnoreCase) ||
+                        (existingBitsum.Guid != null && current.Guid.Equals(existingBitsum.Guid, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        Logger.Log("⚡ GameBoost: Bitsum Highest Performance já estava ativo; plano preservado.");
+                        return;
+                    }
+
+                    // Em uma reativação após falha/crash, mantém o plano original já salvo.
+                    if (!alreadyManaged && current.Guid != "-1")
+                    {
+                        key?.SetValue(GameBoostPreviousPowerPlanValue, current.Guid);
+                        key?.SetValue(GameBoostPowerPlanManagedValue, 1);
+                    }
+
+                    var result = KitLugia.Core.Toolbox.ImportAndActivateBitsumPlan();
+                    var active = KitLugia.Core.Toolbox.GetActivePowerPlan();
+                    bool isBitsum = active.Name.Contains("Bitsum Highest Performance", StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrWhiteSpace(result.NewGuid) && active.Guid.Equals(result.NewGuid, StringComparison.OrdinalIgnoreCase));
+
+                    if (!result.Success || !isBitsum)
+                    {
+                        if (!alreadyManaged)
+                        {
+                            key?.DeleteValue(GameBoostPreviousPowerPlanValue, false);
+                            key?.SetValue(GameBoostPowerPlanManagedValue, 0);
+                        }
+                        Logger.Log($"⚠️ GameBoost: não foi possível confirmar Bitsum Highest Performance. {result.Message} Estado: {active.Name} ({active.Guid}).");
+                        return;
+                    }
+
+                    Logger.Log($"⚡ GameBoost: plano Bitsum Highest Performance ativado automaticamente (anterior: {current.Name}).");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"⚠️ GameBoost: falha ao ativar plano Bitsum: {ex.Message}");
+                }
+            }
+        }
+
+        private void RestoreGameBoostPowerPlan()
+        {
+            lock (_gameBoostPowerPlanLock)
+            {
+                try
+                {
+                    using var key = Registry.CurrentUser.OpenSubKey(GameBoostPowerPlanRegistryPath, writable: true);
+                    if (key == null || !ReadBoolSetting(key, GameBoostPowerPlanManagedValue, false)) return;
+
+                    string previousGuid = key?.GetValue(GameBoostPreviousPowerPlanValue) as string ?? "";
+                    var active = KitLugia.Core.Toolbox.GetActivePowerPlan();
+                    var bitsum = KitLugia.Core.Toolbox.GetAllPowerPlans()
+                        .FirstOrDefault(p => p.Name.Contains("Bitsum Highest Performance", StringComparison.OrdinalIgnoreCase));
+
+                    bool bitsumIsActive = active.Name.Contains("Bitsum Highest Performance", StringComparison.OrdinalIgnoreCase) ||
+                        (bitsum.Guid != null && active.Guid.Equals(bitsum.Guid, StringComparison.OrdinalIgnoreCase));
+                    bool keepForRetry = false;
+
+                    if (!string.IsNullOrWhiteSpace(previousGuid) && bitsumIsActive)
+                    {
+                        var restore = KitLugia.Core.Toolbox.SetActivePowerPlan(previousGuid);
+                        var restored = KitLugia.Core.Toolbox.GetActivePowerPlan();
+                        if (restore.Success && restored.Guid.Equals(previousGuid, StringComparison.OrdinalIgnoreCase))
+                            Logger.Log($"⚡ GameBoost: plano de energia anterior restaurado ({restored.Name}).");
+                        else
+                        {
+                            Logger.Log($"⚠️ GameBoost: não foi possível confirmar a restauração do plano anterior ({previousGuid}).");
+                            keepForRetry = true;
+                        }
+                    }
+                    else
+                    {
+                        Logger.Log("ℹ️ GameBoost: plano de energia alterado manualmente ou Bitsum não ativo; restauração automática ignorada.");
+                    }
+
+                    if (!keepForRetry)
+                    {
+                        key?.DeleteValue(GameBoostPreviousPowerPlanValue, false);
+                        key?.SetValue(GameBoostPowerPlanManagedValue, 0);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"⚠️ GameBoost: falha ao restaurar plano de energia: {ex.Message}");
+                }
+            }
+        }
         public bool UnparkCpuEnabled { get; set; } = false;
         public bool TurboBootEnabled
         {
@@ -1456,6 +1791,15 @@ namespace KitLugia.GUI.Services
 
         public static void SetAutoStart(bool enable)
         {
+            // Serializa alterações explícitas da UI com o watchdog e a reconciliação
+            // de startup. Assim, um ciclo iniciado antes do clique não pode religar
+            // as entradas depois que o usuário acabou de desativá-las.
+            lock (_autoStartLock)
+                SetAutoStartCore(enable);
+        }
+
+        private static void SetAutoStartCore(bool enable)
+        {
             try
             {
                 string path = GetAutoStartTargetPath();
@@ -1544,7 +1888,8 @@ namespace KitLugia.GUI.Services
                                 // Só reutiliza se a task antiga já tiver os 2 triggers (Boot + Logon).
                                 // Task criada ANTES da sessao 08/08 (so LogonTrigger) nao tem o
                                 // "inicia junto do boot" — nesse caso cai fora e e recriada abaixo.
-                                if (pathMatches && TaskHasBootTrigger(existingTask))
+                                if (pathMatches && TaskHasBootTrigger(existingTask) && TaskHasLogonTrigger(existingTask) &&
+                                    TaskHasTrayArgument(existingTask) && TaskHasHighestRunLevel(existingTask))
                                 {
                                     existingTask.Enabled = true;
                                     existingTask.RegisterChanges();
@@ -1552,7 +1897,7 @@ namespace KitLugia.GUI.Services
                                     return;
                                 }
                                 KitLugia.Core.Logger.Log((pathMatches
-                                    ? "🔄 Tarefa existe sem BootTrigger, recriando com boot+logon..."
+                                    ? "🔄 Tarefa existe sem os gatilhos de boot/logon esperados, recriando..."
                                     : "🔄 Tarefa existe com caminho incorreto, recriando..."));
                                 ts.RootFolder.DeleteTask("KitLugia");
                             }
@@ -1673,7 +2018,14 @@ namespace KitLugia.GUI.Services
             {
                 try
                 {
-                    bool desired = IsAutoStartEnabled(); // método vivo OU preferência persistida
+                    bool hasPreference = HasStartWithWindowsPref();
+                    bool hasAnyEntry = HasAnyAutoStartEntry();
+                    // Sem preferência explícita, uma entrada antiga ainda representa
+                    // intenção de inicialização e deve ser migrada para o executável
+                    // atual. Com preferência gravada, inclusive o valor 0 é soberano.
+                    bool desired = hasPreference
+                        ? GetStartWithWindowsPref()
+                        : IsAutoStartEnabled() || hasAnyEntry;
 
                 // PRIMEIRA EXECUÇÃO (usuário novo): a chave de preferências ainda NÃO tem o
                     // valor StartWithWindows (o SaveSettings do tray não grava esse valor) e não
@@ -1682,7 +2034,7 @@ namespace KitLugia.GUI.Services
                     // que só faz sentido rodando em background). Antes disso o Ensure retornava
                     // aqui e o primeiro start do Kit ficava SEM auto-start para sempre.
                     // Usuário que DESLIGOU de propósito tem o valor gravado (0) -> respeitado.
-                    bool firstRun = !desired && !HasStartWithWindowsPref() && !HasAnyAutoStartEntry();
+                    bool firstRun = !desired && !hasPreference && !hasAnyEntry;
                     if (firstRun)
                     {
                         KitLugia.Core.Logger.Log("🆕 Primeira execução detectada — registrando auto-start inicial (Registry Run + Task).");
@@ -1693,7 +2045,7 @@ namespace KitLugia.GUI.Services
                     // Auto-start explicitamente desativado pelo usuário -> não ressuscita.
                     if (!desired)
                     {
-                        if (HasStartWithWindowsPref() && !GetStartWithWindowsPref())
+                        if (hasPreference && !GetStartWithWindowsPref())
                             KitLugia.Core.Logger.Log("ℹ️ Auto-start desativado pelo usuário — respeitando a preferência.");
                         return;
                     }
@@ -1812,7 +2164,8 @@ namespace KitLugia.GUI.Services
                                 break;
                             }
                         }
-                        if (!actionOk || !TaskHasBootTrigger(t)) return false;
+                        if (!actionOk || !TaskHasBootTrigger(t) || !TaskHasLogonTrigger(t) ||
+                            !TaskHasTrayArgument(t) || !TaskHasHighestRunLevel(t)) return false;
                     }
                     catch
                     {
@@ -1952,8 +2305,40 @@ namespace KitLugia.GUI.Services
             return false;
         }
 
+        private static bool TaskHasLogonTrigger(Microsoft.Win32.TaskScheduler.Task task)
+        {
+            try
+            {
+                foreach (var trigger in task.Definition.Triggers)
+                    if (trigger is Microsoft.Win32.TaskScheduler.LogonTrigger)
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool TaskHasTrayArgument(Microsoft.Win32.TaskScheduler.Task task)
+        {
+            try
+            {
+                foreach (var action in task.Definition.Actions)
+                    if (action is ExecAction exec &&
+                        (exec.Arguments ?? "").IndexOf("--tray", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool TaskHasHighestRunLevel(Microsoft.Win32.TaskScheduler.Task task)
+        {
+            try { return task.Definition.Principal.RunLevel == TaskRunLevel.Highest; }
+            catch { return false; }
+        }
+
         // Adaptive Data
         private readonly string[] _vipProcesses = { "opera", "discord", "taskmgr", "devenv", "kitlugia", "steam", "riotclient" };
+        // Coluna legada do CSV mantida por compatibilidade; o backoff nao bloqueia mais limpezas.
         private long _stutterBackoffCycles = 0;
         private long _lastCleanDurationMs = 0;
 
@@ -2087,20 +2472,12 @@ namespace KitLugia.GUI.Services
 
             var subAdmin = Item("🛡️  Iniciar (Admin)");
             subAdmin.ToolTipText = $"Inicia os apps do Boot Tray como Administrador ({bootCountStr}).";
-            subAdmin.Click += (s, e) =>
-            {
-                try { StartupManager.LaunchTurboApps(); }
-                catch (Exception ex) { KitLugia.Core.Logger.LogError("BootTrayAdmin", ex.Message); }
-            };
+            subAdmin.Click += (s, e) => TrackStartupTask(() => StartupManager.LaunchTurboApps(), "BootTrayAdmin");
             itemBootTray.DropDownItems.Add(subAdmin);
 
             var subNormal = Item("👤  Iniciar (Normal)");
             subNormal.ToolTipText = $"Inicia os apps do Boot Tray sem elevação ({bootCountStr}).";
-            subNormal.Click += (s, e) =>
-            {
-                try { StartupManager.LaunchTurboAppsNonAdmin(); }
-                catch (Exception ex) { KitLugia.Core.Logger.LogError("BootTrayNormal", ex.Message); }
-            };
+            subNormal.Click += (s, e) => TrackStartupTask(() => StartupManager.LaunchTurboAppsNonAdmin(), "BootTrayNormal");
             itemBootTray.DropDownItems.Add(subNormal);
 
             var subManage = Item("📋  Gerenciar Boot Tray");
@@ -2344,23 +2721,19 @@ namespace KitLugia.GUI.Services
             }
 
             // Resgate de tweak global órfão (Kit morto com o boost de rede aplicado).
-            System.Threading.Tasks.Task.Run(() => RescueNetworkBoostOnStartup());
+            TrackStartupTask(RescueNetworkBoostOnStartup, "RescueNetworkBoostOnStartup");
 
             // Resgate de processos que ficaram com prioridade alterada por um crash
             // do GameBoost (High sem original, ou BelowNormal do ProBalance).
-            System.Threading.Tasks.Task.Run(() => RescueOrphanedBoostState());
+            TrackStartupTask(RescueOrphanedBoostState, "RescueOrphanedBoostState");
 
             // LoadSettings já APLICA o anti-stutter de áudio salvo (o setter liga/desliga
             // o monitor e a recuperação automática) — nada a fazer depois daqui.
             LoadSettings();
 
-            System.Threading.Tasks.Task.Run(() => AutoFixGameBarPresenceWriter());
-            System.Threading.Tasks.Task.Run(() => AutoFixCommunityProcesses());
-            System.Threading.Tasks.Task.Run(() => AutoFixForceStopContextMenu());
-
-            // Watchdog do Turbo Explorer: quando o explorer.exe (re)aparece (login, crash,
-            // restart do shell), re-aplica o F11 re-render na 1ª janela de pasta que abrir.
-            StartExplorerWatchdog();
+            TrackStartupTask(AutoFixGameBarPresenceWriter, "AutoFixGameBarPresenceWriter");
+            TrackStartupTask(AutoFixCommunityProcesses, "AutoFixCommunityProcesses");
+            TrackStartupTask(AutoFixForceStopContextMenu, "AutoFixForceStopContextMenu");
 
             try
             {
@@ -2373,8 +2746,15 @@ namespace KitLugia.GUI.Services
             catch (Exception ex)
             {
                 KitLugia.Core.Logger.Log($"ERRO ao criar NotifyIcon: {ex.Message}");
+                // Initialize já pode ter criado timers/counters antes do ícone falhar.
+                // Executa o mesmo caminho de teardown para não deixar workers órfãos.
+                DisposeCore();
                 return;
             }
+
+            // Só iniciar o watchdog depois que o NotifyIcon existe. Se a criação do
+            // ícone falhar, a inicialização aborta sem deixar timer órfão no processo.
+            StartExplorerWatchdog();
 
             // ★ Show tray icon IMMEDIATELY before building menus — ícone é SEMPRE visível
             if (_trayIcon != null)
@@ -2391,15 +2771,11 @@ namespace KitLugia.GUI.Services
                     // (Antes isto rodava sincrono no Program.cs e travava o startup do próprio KitLugia.)
                     if (Environment.CommandLine.Contains("--tray") || Environment.CommandLine.Contains("--minimized"))
                     {
-                        System.Threading.Tasks.Task.Run(() =>
+                        TrackStartupTask(() =>
                         {
-                            try
-                            {
-                                System.Threading.Thread.Sleep(50); // Dá 50ms pro tray renderizar
-                                StartupManager.LaunchTurboApps();
-                            }
-                            catch (Exception ex) { KitLugia.Core.Logger.LogError("LaunchTurboApps bg", ex.Message); }
-                        });
+                            System.Threading.Thread.Sleep(50); // Dá 50ms pro tray renderizar
+                            StartupManager.LaunchTurboApps();
+                        }, "LaunchTurboApps");
                     }
                 }
                 catch (Exception ex)
@@ -2421,26 +2797,15 @@ namespace KitLugia.GUI.Services
                 {
                     if (_trayIcon.Visible)
                     {
-                        // Defer heavy init tasks to threadpool so UI stays responsive
-                        _ = System.Threading.Tasks.Task.Run(() =>
-                        {
-                            try { RunSafetyProfiler(); }
-                            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                        });
-
                         // LoadProcessLimits() faz I/O de DISCO (carrega o arquivo de
                         // limites, backup e recovery). Rodava na thread de UI dentro do
                         // BeginInvoke abaixo — com o disco ocupado (boot, antivírus,
                         // OneDrive) isso travava a janela nos primeiros segundos.
                         // ShowTrayStatusReport() chama IsSystemHealthy() (só leitura de
                         // campos) e MonitorTick já despacha para o thread pool.
-                        _ = System.Threading.Tasks.Task.Run(() =>
-                        {
-                            try { LoadProcessLimits(); }
-                            catch (Exception ex) { KitLugia.Core.Logger.LogWarning("LoadProcessLimits(bg)", ex.Message); }
-                        });
+                        TrackStartupTask(LoadProcessLimits, "LoadProcessLimits");
 
-                        if (Application.Current?.Dispatcher == null || Application.Current.Dispatcher.HasShutdownFinished) return;
+                        if (Application.Current?.Dispatcher == null || Application.Current.Dispatcher.HasShutdownStarted || Application.Current.Dispatcher.HasShutdownFinished) return;
                         Application.Current.Dispatcher.BeginInvoke(new System.Action(() =>
                         {
                             ShowTrayStatusReport();
@@ -2466,68 +2831,202 @@ namespace KitLugia.GUI.Services
             {
                 InitializeGameBoost();
             }
+            else
+            {
+                // Recupera o plano anterior caso o Kit tenha sido encerrado à força
+                // enquanto o GameBoost estava ativo na sessão anterior.
+                RestoreGameBoostPowerPlan();
+            }
 
             IsInitialized = true;
+
+            // As preferências são carregadas antes de IsInitialized. Sincroniza os
+            // motores agora para que Smart Alerts/Behavior Analysis não fiquem apenas
+            // marcados como ativos na UI sem executar o monitor no cold-start.
+            RefreshAdvancedMonitorLifecycle();
+            RefreshProBalanceTimer();
+
+            // Reaplica, em segundo plano, apenas os tweaks que estavam ativos e
+            // foram salvos pelo usuário. Antes, AutoFixTweaks existia, mas não era
+            // chamado em nenhum ponto do startup; por isso nada era reaplicado.
+            TrackStartupTask(TweakRegistry.AutoFixTweaks, "AutoFixTweaks");
+        }
+
+        private void TrackStartupTask(System.Action action, string name)
+        {
+            var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
+                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_startupTasksLock)
+            {
+                if (Volatile.Read(ref _disposeStarted) != 0) return;
+                _startupBackgroundTasks.Add(completion.Task);
+            }
+
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    if (Volatile.Read(ref _disposeStarted) == 0) action();
+                }
+                catch (Exception ex) { KitLugia.Core.Logger.LogError("Tray.Startup." + name, ex.Message); }
+                finally
+                {
+                    completion.TrySetResult(true);
+                    lock (_startupTasksLock) _startupBackgroundTasks.Remove(completion.Task);
+                }
+            });
         }
 
         private void StartExplorerWatchdog()
         {
+            if (!ExplorerAutoTurbo || Volatile.Read(ref _disposeStarted) != 0) return;
+            lock (_explorerWatchLock)
+            {
+                if (_explorerWatchTimer == null)
+                {
+                    _explorerWatchTimer = new System.Threading.Timer(_ =>
+                    {
+                        try { ExplorerTurboWatchdogTick(); }
+                        catch (Exception ex) { KitLugia.Core.Logger.LogError("ExplorerWatchdog", ex.Message); }
+                    }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+                }
+                else _explorerWatchTimer.Change(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+            }
+        }
+
+        private void StopExplorerWatchdog()
+        {
+            System.Threading.Timer? timer;
+            lock (_explorerWatchLock)
+            {
+                timer = _explorerWatchTimer;
+                _explorerWatchTimer = null;
+                _explorerTurboArmed = false;
+                _explorerWatchPid = 0;
+            }
+
+            // Dispose(WaitHandle) só sinaliza depois que callbacks já iniciados
+            // terminaram; não manter o lock enquanto aguarda evita deadlock com Tick.
+            if (timer != null)
+            {
+                try
+                {
+                    using var drained = new System.Threading.ManualResetEvent(false);
+                    // O callback é curto e não depende da Dispatcher. Não liberar o
+                    // teardown enquanto ele ainda pode publicar _explorerTurboTask:
+                    // DisposeCore captura os workers somente depois deste drain.
+                    if (timer.Dispose(drained)) drained.WaitOne();
+                }
+                catch { try { timer.Dispose(); } catch { } }
+            }
+
+            lock (_explorerWatchLock)
+            {
+                if (_explorerProcess != null)
+                {
+                    try { _explorerProcess.Exited -= ExplorerProcess_Exited; } catch { }
+                    try { _explorerProcess.Dispose(); } catch { }
+                    _explorerProcess = null;
+                }
+            }
+        }
+
+        private void PauseExplorerWatchdog()
+        {
+            lock (_explorerWatchLock)
+                _explorerWatchTimer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+        }
+
+        private void ExplorerProcess_Exited(object? sender, EventArgs e)
+        {
+            lock (_explorerWatchLock)
+            {
+                if (sender is System.Diagnostics.Process exited && ReferenceEquals(_explorerProcess, exited))
+                {
+                    try { exited.Exited -= ExplorerProcess_Exited; } catch { }
+                    try { exited.Dispose(); } catch { }
+                    _explorerProcess = null;
+                    _explorerWatchPid = 0;
+                    _explorerTurboArmed = false;
+                }
+                if (ExplorerAutoTurbo && Volatile.Read(ref _disposeStarted) == 0)
+                    _explorerWatchTimer?.Change(TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(2));
+            }
+        }
+
+        private void ObserveExplorerProcess(int pid)
+        {
+            System.Diagnostics.Process? process = null;
             try
             {
-                _explorerWatchTimer?.Dispose();
-                _explorerWatchTimer = new System.Threading.Timer(_ =>
+                process = System.Diagnostics.Process.GetProcessById(pid);
+                if (process.SessionId != System.Diagnostics.Process.GetCurrentProcess().SessionId) return;
+                process.EnableRaisingEvents = true;
+                process.Exited += ExplorerProcess_Exited;
+                if (process.HasExited) return;
+                lock (_explorerWatchLock)
                 {
-                    try { ExplorerTurboWatchdogTick(); }
-                    catch (Exception ex) { KitLugia.Core.Logger.LogError("ExplorerWatchdog", ex.Message); }
-                }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+                    if (!ExplorerAutoTurbo || Volatile.Read(ref _disposeStarted) != 0) return;
+                    if (_explorerProcess?.Id == pid) return;
+                    if (_explorerProcess != null)
+                    {
+                        try { _explorerProcess.Exited -= ExplorerProcess_Exited; } catch { }
+                        try { _explorerProcess.Dispose(); } catch { }
+                    }
+                    _explorerProcess = process;
+                    process = null;
+                    _explorerWatchPid = pid;
+                    _explorerTurboArmed = true;
+                }
             }
-            catch { /* watchdog é opcional — nunca derruba o kit */ }
+            catch { }
+            finally
+            {
+                if (process != null)
+                {
+                    try { process.Exited -= ExplorerProcess_Exited; } catch { }
+                    try { process.Dispose(); } catch { }
+                }
+            }
         }
 
         /// <summary>
-        /// Detecta o explorer.exe da nossa sessão. Quando o processo (re)aparece — login do
-        /// Windows, crash ou restart do shell — arma o turbo. Na 1ª janela de pasta
-        /// (CabinetWClass) que abrir depois disso, aplica F11 2x (re-render). Depois desarma:
-        /// 1x por processo, sem piscar janela a janela.
+        /// O timer só fica ativo enquanto procura o Explorer ou aguarda a primeira janela
+        /// de pasta após um restart. Depois da aplicação, fica pausado; Process.Exited
+        /// reativa-o quando o shell realmente reiniciar.
         /// </summary>
         private void ExplorerTurboWatchdogTick()
         {
-            if (!ExplorerAutoTurbo) { _explorerTurboArmed = false; return; }
-
-            // JÁ APLICADO para o explorer atual: não há mais nada para fazer neste ciclo.
-            // Antes, mesmo desarmado, o watchdog continuava chamando GetProcessesByName("explorer")
-            // a cada 2s PARA SEMPRE (o timer nunca parava) — enumeração de processos +
-            // ProcessId/SessionId sem necessidade, o dia inteiro, só para re-descobrir
-            // um explorer.exe que já está lá.
-            if (!_explorerTurboArmed && _explorerWatchPid != 0) return;
-
+            if (!ExplorerAutoTurbo || Volatile.Read(ref _disposeStarted) != 0)
+            {
+                PauseExplorerWatchdog();
+                return;
+            }
             int pid = GetSessionExplorerPid();
             if (pid == 0)
             {
-                // Explorer ainda não subiu (kit pode iniciar antes do shell no login)
-                _explorerWatchPid = 0;
-                _explorerTurboArmed = false;
+                lock (_explorerWatchLock) { _explorerWatchPid = 0; _explorerTurboArmed = false; }
                 return;
             }
-
-            if (pid != _explorerWatchPid)
-            {
-                _explorerWatchPid = pid;
-                _explorerTurboArmed = true;
-                KitLugia.Core.Logger.Log($"⚡ Turbo Explorer: explorer.exe ativo (PID {pid}) — auto-turbo armado p/ a 1ª janela de pasta.");
-                return;
-            }
-
+            if (pid != _explorerWatchPid) { ObserveExplorerProcess(pid); return; }
             if (!_explorerTurboArmed) return;
-
             IntPtr hwnd = FindTopExplorerWindow();
-            if (hwnd == IntPtr.Zero) return;   // ainda não abriu nenhuma pasta
-
-            _explorerTurboArmed = false;       // 1x por processo
-            var h = hwnd;
-            System.Threading.Tasks.Task.Run(() => ApplyF11Render(h, 400, "auto"));
+            if (hwnd == IntPtr.Zero) return;
+            _explorerTurboArmed = false;
+            PauseExplorerWatchdog();
+            var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
+                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _explorerTurboTask, completion.Task);
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    if (Volatile.Read(ref _disposeStarted) == 0)
+                        ApplyF11Render(hwnd, 400, "auto");
+                }
+                finally { completion.TrySetResult(true); }
+            });
         }
-
         private static int GetSessionExplorerPid()
         {
             int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
@@ -2572,68 +3071,58 @@ namespace KitLugia.GUI.Services
         /// a pasta, pulando a lógica bugada de rolagem/posicionamento — o "ir direto ao arquivo"
         /// (ex.: navegador → Mostrar na pasta) passa a acertar na hora.
         ///
-        /// Para NÃO interromper o usuário, a janela é tornado INVISÍVEL (opacidade 0 via
-        /// layered window) durante o toggle — o re-render acontece, mas o pulo de tela cheia
-        /// nunca é exibido. Se a técnica de opacidade falhar, cai no comportamento antigo
-        /// (toggle visível) para nunca perder a função.
+        /// Para não interromper o usuário, a janela recebe alpha zero antes do toggle e
+        /// permanece oculta até o segundo F11 ser processado. Se não for possível ocultá-la
+        /// com segurança, a operação é cancelada; nunca há fallback visível.
         /// </summary>
         private static void ApplyF11Render(IntPtr explorerWindow, int dwellMs, string source)
         {
             bool hidingApplied = false;
-            bool wasLayered = false;
+            bool layeredStyleAdded = false;
             long originalExStyle = 0;
-
             try
             {
                 if (explorerWindow == IntPtr.Zero || !Win32Api.IsWindow(explorerWindow)) return;
+                originalExStyle = Win32Api.GetWindowLongPtr(explorerWindow, Win32Api.GWL_EXSTYLE).ToInt64();
+                // Não altera janelas já layered: não há leitura confiável do alpha anterior.
+                if ((originalExStyle & Win32Api.WS_EX_LAYERED) != 0) return;
+                Win32Api.SetLastError(0);
+                Win32Api.SetWindowLongPtr(explorerWindow, Win32Api.GWL_EXSTYLE,
+                    new IntPtr(originalExStyle | Win32Api.WS_EX_LAYERED));
+                if (System.Runtime.InteropServices.Marshal.GetLastWin32Error() != 0) return;
+                layeredStyleAdded = true;
 
-                // ── 1. Tenta esconder a janela (sem mover / sem roubar foco) ──
-                try
-                {
-                    originalExStyle = Win32Api.GetWindowLongPtr(explorerWindow, Win32Api.GWL_EXSTYLE).ToInt64();
-                    wasLayered = (originalExStyle & Win32Api.WS_EX_LAYERED) != 0;
-                    if (!wasLayered)
-                    {
-                        Win32Api.SetWindowLongPtr(explorerWindow, Win32Api.GWL_EXSTYLE,
-                            new IntPtr(originalExStyle | Win32Api.WS_EX_LAYERED));
-                    }
-                    hidingApplied = Win32Api.SetLayeredWindowAttributes(explorerWindow, 0, 0, Win32Api.LWA_ALPHA);
-                    if (hidingApplied) System.Threading.Thread.Sleep(60); // deixa o DWM aplicar
-                }
-                catch { hidingApplied = false; } // sem opacidade → segue visível (fallback)
+                // Falha ao esconder = aborta. Nunca executa F11 com fallback visível.
+                hidingApplied = Win32Api.SetLayeredWindowAttributes(explorerWindow, 0, 0, Win32Api.LWA_ALPHA);
+                if (!hidingApplied) return;
+                System.Threading.Thread.Sleep(80);
+                if (!Win32Api.IsWindow(explorerWindow)) return;
+                var cls = new System.Text.StringBuilder(128);
+                Win32Api.GetClassName(explorerWindow, cls, cls.Capacity);
+                if (!string.Equals(cls.ToString(), Win32Api.ExplorerWindowClass, StringComparison.Ordinal)) return;
 
-                // ── 2. Toggle F11 2x (entra e sai de tela cheia) ──
+                // PostMessage não ativa a janela nem rouba o foco do usuário.
+                if (!Win32Api.PostMessage(explorerWindow, Win32Api.WM_KEYDOWN, (IntPtr)Win32Api.VK_F11, IntPtr.Zero) ||
+                    !Win32Api.PostMessage(explorerWindow, Win32Api.WM_KEYUP, (IntPtr)Win32Api.VK_F11, IntPtr.Zero)) return;
+                System.Threading.Thread.Sleep(Math.Clamp(dwellMs, 150, 500));
+                if (!Win32Api.IsWindow(explorerWindow)) return;
                 Win32Api.PostMessage(explorerWindow, Win32Api.WM_KEYDOWN, (IntPtr)Win32Api.VK_F11, IntPtr.Zero);
                 Win32Api.PostMessage(explorerWindow, Win32Api.WM_KEYUP, (IntPtr)Win32Api.VK_F11, IntPtr.Zero);
-                System.Threading.Thread.Sleep(Math.Max(150, dwellMs));
-                Win32Api.PostMessage(explorerWindow, Win32Api.WM_KEYDOWN, (IntPtr)Win32Api.VK_F11, IntPtr.Zero);
-                Win32Api.PostMessage(explorerWindow, Win32Api.WM_KEYUP, (IntPtr)Win32Api.VK_F11, IntPtr.Zero);
-
-                KitLugia.Core.Logger.Log($"⚡ Turbo Explorer: F11 2x aplicado (re-render) — origem: {source}{(hidingApplied ? " (invisível)" : "")}.");
+                System.Threading.Thread.Sleep(80); // aguarda o Explorer processar a saída de tela cheia ainda oculto
+                KitLugia.Core.Logger.Log($"⚡ Turbo Explorer: re-render aplicado sem exibir a transição — origem: {source}.");
             }
-            catch (Exception ex)
-            {
-                KitLugia.Core.Logger.LogError("ApplyF11Render", ex.Message);
-            }
+            catch (Exception ex) { KitLugia.Core.Logger.LogError("ApplyF11Render", ex.Message); }
             finally
             {
-                // ── 3. Restaura a visibilidade SEMPRE ──
-                try
+                if (Win32Api.IsWindow(explorerWindow))
                 {
-                    if (hidingApplied && Win32Api.IsWindow(explorerWindow))
-                    {
-                        Win32Api.SetLayeredWindowAttributes(explorerWindow, 0, 255, Win32Api.LWA_ALPHA);
-                        if (!wasLayered)
-                        {
-                            Win32Api.SetWindowLongPtr(explorerWindow, Win32Api.GWL_EXSTYLE,
-                                new IntPtr(originalExStyle));
-                        }
-                    }
+                    if (hidingApplied)
+                        try { Win32Api.SetLayeredWindowAttributes(explorerWindow, 0, 255, Win32Api.LWA_ALPHA); } catch { }
+                    if (layeredStyleAdded)
+                        try { Win32Api.SetWindowLongPtr(explorerWindow, Win32Api.GWL_EXSTYLE, new IntPtr(originalExStyle)); } catch { }
                 }
-                catch { /* restauração é best-effort */ }
             }
         }
-
         /// <summary>Aplicação manual — item do tray "⚡ Turbo Explorer (F11)".</summary>
         private void TurboExplorerF11()
         {
@@ -2687,6 +3176,7 @@ namespace KitLugia.GUI.Services
                 key.SetValue("CleaningMode", (int)SelectedCleaningMode);
                 key.SetValue("GamePriority", GamePriorityEnabled ? 1 : 0);
                 key.SetValue("ForegroundBoost", ForegroundBoostEnabled ? 1 : 0);
+                key.SetValue("GameBoostAutoPriority", AutoForegroundPriority);
                 key.SetValue("BoostSustained", BoostSustainedEnabled ? 1 : 0);
                 key.SetValue("RamPressure", RamPressurePercent);
                 key.SetValue("StandbyClean", StandbyCleanEnabled ? 1 : 0);
@@ -2703,13 +3193,24 @@ namespace KitLugia.GUI.Services
                 key.SetValue("DownloadBoostLevel", DownloadBoostLevel);
                 key.SetValue("DownloadBoostThreshold", DownloadBoostThreshold.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 key.SetValue("ProBalance", ProBalance ? 1 : 0);
+                key.SetValue("GameBoostProBalanceAuto", _proBalanceAutoEnabled ? 1 : 0);
+                key.SetValue("GameBoostProBalanceV1", _proBalanceV1Enabled ? 1 : 0);
+                key.SetValue("GameBoostProBalanceV2", _proBalanceV2Enabled ? 1 : 0);
+                key.SetValue("GameBoostProBalanceV3", _proBalanceV3Enabled ? 1 : 0);
+                key.SetValue("GameBoostProBalanceV4", _proBalanceV4Enabled ? 1 : 0);
                 key.SetValue("UnparkCpu", UnparkCpuEnabled ? 1 : 0);
                 key.SetValue("TurboBoot", TurboBootEnabled ? 1 : 0);
                 key.SetValue("TurboShutdown", TurboShutdownEnabled ? 1 : 0);
                 
 
+                key.SetValue("SmartAlertsOptInMigrated", 1);
                 key.SetValue("EnableSmartAlerts", EnableSmartAlerts ? 1 : 0);
+                key.SetValue("EnableRamAlerts", EnableRamAlerts ? 1 : 0);
+                key.SetValue("EnableCpuAlerts", EnableCpuAlerts ? 1 : 0);
+                key.SetValue("EnableUnresponsiveAlerts", EnableUnresponsiveAlerts ? 1 : 0);
                 key.SetValue("EnableBehaviorAnalysis", EnableBehaviorAnalysis ? 1 : 0);
+                key.SetValue("DiskGuardEnabled", _diskGuardEnabled ? 1 : 0);
+                key.SetValue("DiskGuardMaxPercent", _diskGuardMaxPercent);
                 key.SetValue("HighRamThresholdMB", HighRamThresholdMB);
                 key.SetValue("HighCpuThresholdPercent", HighCpuThresholdPercent);
                 key.SetValue("AdvancedMonitorIntervalMs", AdvancedMonitorIntervalMs);
@@ -2734,6 +3235,38 @@ namespace KitLugia.GUI.Services
 
         /// <summary>
         /// Auto-fix: se o usuário desativou GameBarPresenceWriter antes e o Windows recriou o .exe, re-desativa.
+        /// <summary>
+        /// Liga/desliga o GameBarPresenceWriter.exe pelo caminho real (renomeia .exe para .bak
+        /// ao desativar e restaura o .bak ao reativar), persistindo a preferência usada pelo auto-fix.
+        /// </summary>
+        public void SetGameBarPresenceWriterDisabled(bool disabled)
+        {
+            GameBarPresenceWriterDisabled = disabled;
+            SaveSettings();
+            try
+            {
+                string system32 = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32");
+                string gameBarPath = Path.Combine(system32, "GameBarPresenceWriter.exe");
+                string backupPath = Path.Combine(system32, "GameBarPresenceWriter.exe.bak");
+                if (disabled)
+                {
+                    AutoFixGameBarPresenceWriter();
+                }
+                else if (File.Exists(backupPath))
+                {
+                    SystemUtils.RunExternalProcess("takeown", $"/f \"{backupPath}\"", true);
+                    SystemUtils.RunExternalProcess("icacls", $"\"{backupPath}\" /grant *S-1-3-4:F /t /c /l", true);
+                    if (File.Exists(gameBarPath)) File.Delete(gameBarPath);
+                    File.Move(backupPath, gameBarPath);
+                    KitLugia.Core.Logger.Log("✅ GameBarPresenceWriter restaurado (.bak -> .exe)");
+                }
+            }
+            catch (Exception ex)
+            {
+                KitLugia.Core.Logger.Log($"⚠️ GameBarPresenceWriter: {ex.Message}");
+            }
+        }
+
         /// Roda na inicialização do kit e pode ser chamado pela UI (público).
         /// Não depende SÓ da flag salva: a existência do .bak já é prova de que o usuário desativou.
         /// </summary>
@@ -3017,15 +3550,15 @@ namespace KitLugia.GUI.Services
             {
                 using var ramKey = Registry.CurrentUser.OpenSubKey(@"Software\KitLugia\AdvancedRamClean");
                 if (ramKey == null) return;
-                AutoCleanThresholdPercent = Math.Clamp(Convert.ToInt32(ramKey.GetValue("AutoReductLimit", AutoCleanThresholdPercent)), 50, 95);
-                AutoCleanMinIntervalSeconds = Math.Clamp(Convert.ToInt32(ramKey.GetValue("AutoReductInterval", 30)), 5, 120);
-                MemoryWarningLevel = Math.Clamp(Convert.ToInt32(ramKey.GetValue("WarningLevel", 70)), 50, 85);
-                MemoryDangerLevel = Math.Clamp(Convert.ToInt32(ramKey.GetValue("DangerLevel", 90)), MemoryWarningLevel + 1, 95);
+                AutoCleanThresholdPercent = Math.Clamp(ReadIntSetting(ramKey, "AutoReductLimit", AutoCleanThresholdPercent), 50, 95);
+                AutoCleanMinIntervalSeconds = Math.Clamp(ReadIntSetting(ramKey, "AutoReductInterval", 30), 5, 120);
+                MemoryWarningLevel = Math.Clamp(ReadIntSetting(ramKey, "WarningLevel", 70), 50, 85);
+                MemoryDangerLevel = Math.Clamp(ReadIntSetting(ramKey, "DangerLevel", 90), MemoryWarningLevel + 1, 95);
             }
             catch (Exception ex)
             {
                 Logger.LogWarning("Memory", $"Configuracoes avancadas de RAM invalidas; usando padroes: {ex.Message}");
-                AutoCleanThresholdPercent = 90;
+                AutoCleanThresholdPercent = 80;
                 AutoCleanMinIntervalSeconds = 30;
                 MemoryWarningLevel = 70;
                 MemoryDangerLevel = 90;
@@ -3070,6 +3603,7 @@ namespace KitLugia.GUI.Services
                 SelectedCleaningMode = (MemoryOptimizer.CleaningMode)ReadIntSetting(key, "CleaningMode", (int)MemoryOptimizer.CleaningMode.Normal);
                 GamePriorityEnabled = ReadBoolSetting(key, "GamePriority", false);
                 ForegroundBoostEnabled = ReadBoolSetting(key, "ForegroundBoost", true);
+                AutoForegroundPriority = key.GetValue("GameBoostAutoPriority")?.ToString() ?? "high";
                 BoostSustainedEnabled = ReadBoolSetting(key, "BoostSustained", true);
                 RamPressurePercent = ReadIntSetting(key, "RamPressure", 88);
                 StandbyCleanEnabled = ReadBoolSetting(key, "StandbyClean", false);
@@ -3090,10 +3624,41 @@ namespace KitLugia.GUI.Services
                 double.TryParse((string)key.GetValue("DownloadBoostThreshold", "5.0"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var dbt);
                 DownloadBoostThreshold = dbt > 0 ? dbt : 5.0;
                 ProBalance = ReadBoolSetting(key, "ProBalance", false);
+                // Migração do checkbox global antigo: quando os novos campos por motor
+                // ainda não existem, o estado OFF antigo precisa continuar OFF. Sem
+                // essa fallback, a primeira abertura após atualizar ligava Auto/V2/V3
+                // mesmo para quem havia desativado ProBalance antes da migração.
+                bool legacyProBalanceExists = key.GetValue("ProBalance") != null;
+                bool legacyProBalanceEnabled = ProBalance;
+                _proBalanceAutoEnabled = ReadBoolSetting(key, "GameBoostProBalanceAuto",
+                    legacyProBalanceExists ? legacyProBalanceEnabled : true);
+                _proBalanceV1Enabled = ReadBoolSetting(key, "GameBoostProBalanceV1", false);
+                _proBalanceV2Enabled = ReadBoolSetting(key, "GameBoostProBalanceV2",
+                    legacyProBalanceExists ? legacyProBalanceEnabled : true);
+                _proBalanceV3Enabled = ReadBoolSetting(key, "GameBoostProBalanceV3",
+                    legacyProBalanceExists ? legacyProBalanceEnabled : true);
+                _proBalanceV4Enabled = ReadBoolSetting(key, "GameBoostProBalanceV4", false);
                 UnparkCpuEnabled = ReadBoolSetting(key, "UnparkCpu", false);
 
-                EnableSmartAlerts = ReadBoolSetting(key, "EnableSmartAlerts", true);
-                EnableBehaviorAnalysis = ReadBoolSetting(key, "EnableBehaviorAnalysis", true);
+                EnableSmartAlerts = ReadBoolSetting(key, "EnableSmartAlerts", false);
+                EnableRamAlerts = ReadBoolSetting(key, "EnableRamAlerts", false);
+                EnableCpuAlerts = ReadBoolSetting(key, "EnableCpuAlerts", false);
+                EnableUnresponsiveAlerts = ReadBoolSetting(key, "EnableUnresponsiveAlerts", false);
+                EnableBehaviorAnalysis = ReadBoolSetting(key, "EnableBehaviorAnalysis", false);
+                _diskGuardEnabled = ReadBoolSetting(key, "DiskGuardEnabled", false);
+                _diskGuardMaxPercent = Math.Clamp(ReadIntSetting(key, "DiskGuardMaxPercent", 50), 10, 90);
+                ApplyDiskGuardSettings();
+                // Migracao unica (23/12/2026): instalacoes antigas gravaram os alertas como
+                // LIGADOS porque o padrao era true e nao havia tela para desligar. Sem o
+                // marcador, desliga tudo uma vez; quem quiser reativa nas Configuracoes.
+                if (!ReadBoolSetting(key, "SmartAlertsOptInMigrated", false))
+                {
+                    EnableSmartAlerts = false;
+                    EnableRamAlerts = false;
+                    EnableCpuAlerts = false;
+                    EnableUnresponsiveAlerts = false;
+                    EnableBehaviorAnalysis = false;
+                }
                 HighRamThresholdMB = ReadLongSetting(key, "HighRamThresholdMB", 2048);
                 HighCpuThresholdPercent = ReadDoubleSetting(key, "HighCpuThresholdPercent", 80.0);
                 AdvancedMonitorIntervalMs = ReadIntSetting(key, "AdvancedMonitorIntervalMs", 2000);
@@ -3195,34 +3760,6 @@ namespace KitLugia.GUI.Services
         private static bool ReadBoolSetting(Microsoft.Win32.RegistryKey key, string name, bool def)
             => ReadIntSetting(key, name, def ? 1 : 0) == 1;
 
-        private void RunSafetyProfiler()
-        {
-            // Era uma limpeza de memória REAL (EmptyWorkingSets em TODOS os processos)
-            // executada em CADA boot, mesmo com a limpeza automática DESLIGADA e sem o
-            // usuário nunca ter pedido. Pior que isso: rodava no start, quando hundreds
-            // de páginas estavam sendo faultadas de volta — causeira direta do
-            // "lentão/travada nos primeiros segundos" relatado.
-            // Agora o profiler só MEDE o custo de uma limpeza leve quando o usuário
-            // realmente pediu limpeza automática. Sem ela, não há nada a calibrar.
-            if (!AutoCleanEnabled) return;
-
-            try
-            {
-                // Baseline: How long does a 'Leve' clean take on this system?
-                Stopwatch sw = Stopwatch.StartNew();
-                MemoryOptimizer.Optimize(MemoryOptimizer.CleaningMode.Leve);
-                sw.Stop();
-
-                _lastCleanDurationMs = sw.ElapsedMilliseconds;
-                // If it takes > 300ms just for a Leve clean, this system is slow/busy
-                if (_lastCleanDurationMs > 300)
-                {
-                    _stutterBackoffCycles = 1; // Start with caution
-                }
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-        }
-
         private void ApplyTrayEnabledState(bool enabled)
         {
             if (_trayIcon != null)
@@ -3287,6 +3824,9 @@ namespace KitLugia.GUI.Services
 
         // Guarda de overlap: sob carga um ciclo pode durar mais que o intervalo (0 = livre, 1 = em andamento).
         private int _monitorTickBusy;
+        private System.Threading.Tasks.Task? _monitorCycleTask;
+        // Evita duas limpezas globais simultaneas sem descartar disparos futuros.
+        private int _memoryCleanBusy;
 
         // Ultimo percentual de RAM pintado no icone — evita recriar bitmap/GDI e notificar o shell sem mudanca.
         private int _lastTrayPercent = -1;
@@ -3311,14 +3851,28 @@ namespace KitLugia.GUI.Services
         /// </summary>
         private void MonitorTick(object? sender, EventArgs e)
         {
+            if (Volatile.Read(ref _disposeStarted) != 0 || _monitorTimer == null) return;
             // Ciclo anterior ainda rodando: pula (nao empilha trabalho sob carga)
             if (System.Threading.Interlocked.CompareExchange(ref _monitorTickBusy, 1, 0) != 0) return;
 
+            // Publica o completion ANTES de liberar o worker. Dispose pode ocorrer
+            // imediatamente após este tick e precisa observar o ciclo correto.
+            var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
+                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _monitorCycleTask, completion.Task);
             _ = System.Threading.Tasks.Task.Run(() =>
             {
-                try { RunMonitorCycle(); }
+                try
+                {
+                    if (Volatile.Read(ref _disposeStarted) == 0 && _monitorTimer != null)
+                        RunMonitorCycle();
+                }
                 catch { /* monitoramento nunca derruba o kit */ }
-                finally { System.Threading.Interlocked.Exchange(ref _monitorTickBusy, 0); }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _monitorTickBusy, 0);
+                    completion.TrySetResult(true);
+                }
             });
         }
 
@@ -3385,12 +3939,30 @@ namespace KitLugia.GUI.Services
                         _trayIcon.Text = $"KitLugia - RAM: {usedPercent}% em uso";
                 });
 
-                // 2. Auto-clean logic (Manual/Threshold)
-                if (AutoCleanEnabled && usedPercent >= AutoCleanThresholdPercent &&
-                    DateTime.UtcNow - _lastAutoCleanUtc >= TimeSpan.FromSeconds(AutoCleanMinIntervalSeconds))
+                // 2. Auto-clean logic: dispara imediatamente ao cruzar o limite.
+                // O intervalo avancado so controla repeticoes enquanto a RAM continua alta;
+                // ele nunca segura a primeira limpeza apos o usuario atingir o percentual.
+                if (!AutoCleanEnabled)
                 {
-                    _lastAutoCleanUtc = DateTime.UtcNow;
-                    CleanRamNow();
+                    System.Threading.Interlocked.Exchange(ref _autoCleanWasAboveThreshold, 0);
+                }
+                else
+                {
+                    bool aboveThreshold = usedPercent >= AutoCleanThresholdPercent;
+                    int wasAboveThreshold = System.Threading.Interlocked.Exchange(
+                        ref _autoCleanWasAboveThreshold, aboveThreshold ? 1 : 0);
+                    bool crossedThreshold = aboveThreshold && wasAboveThreshold == 0;
+                    bool repeatIntervalElapsed = DateTime.UtcNow - _lastAutoCleanUtc >=
+                        TimeSpan.FromSeconds(AutoCleanMinIntervalSeconds);
+
+                    if (aboveThreshold && (crossedThreshold || repeatIntervalElapsed))
+                    {
+                        // Se outra limpeza estiver em andamento, permite nova tentativa no proximo tick.
+                        if (CleanRamNow())
+                            _lastAutoCleanUtc = DateTime.UtcNow;
+                        else if (crossedThreshold)
+                            System.Threading.Interlocked.Exchange(ref _autoCleanWasAboveThreshold, 0);
+                    }
                 }
 
                 // 3. Game Priority Boost
@@ -3407,7 +3979,7 @@ namespace KitLugia.GUI.Services
                 // presa para o resto da sessao — e, como a medicao de CPU e por DELTA entre duas
                 // amostras, a primeira chamada nem tem amostra anterior e usaria o valor neutro.
                 // A cada 5 ticks (~15 s com tick de 3 s) reavalia: barato e responsivo o bastante.
-                if (TrayIconService.CurrentEngine == GameBoostEngine.Auto && !IsCustomEngineActive)
+                if (GamePriorityEnabled && TrayIconService.CurrentEngine == GameBoostEngine.Auto && !IsCustomEngineActive)
                 {
                     uint boostedPid = _currentBoostedPid;
                     // So reavalia quem esta DE FATO em boost: _currentBoostedPid tambem aponta
@@ -3431,10 +4003,11 @@ namespace KitLugia.GUI.Services
                     CheckAndCleanStandby(usedPercent);
                 }
 
-                // 5. Memory Leak Mitigation (Anti-Leak) - Targeted and Smart
+                // 5. Detector passivo de crescimento anormal. Não altera prioridades,
+                // working sets nem limites de outros processos.
                 if (MemoryLeakDetectionEnabled)
                 {
-                    DetectAndTrimLeaks(usedPercent, stats);
+                    DetectAbnormalProcessGrowth();
                 }
 
                 // 6. Focus Assist (Quiet Hours)
@@ -3443,9 +4016,10 @@ namespace KitLugia.GUI.Services
                     ManageFocusAssist();
                 }
 
-                // 7. Dynamic Intelligence (V2) - Tracker & Firemin-Optimized Trim
+                // 7. Dynamic Intelligence (V2) - Tracker de processos visiveis/VIP.
+                // O trim Firemin legado foi removido: aplicava prioridade VERY_LOW e
+                // working-set max sem inventario/restauracao confiavel por PID.
                 UpdateProcessProfiles(stats);
-                ApplyFireminOptimizations();
 
                 // 8. Auto-Log Stats
                 LogStats(stats);
@@ -3478,7 +4052,6 @@ namespace KitLugia.GUI.Services
 
                         profile.TotalCyclesVisible++;
                         if (proc.Id == foregroundPid) profile.CyclesForeground++;
-                        profile.LastKnownWs = proc.WorkingSet64;
                         profile.LastSeenTick = _monitorTickCounter;
 
                         // Promotion logic:
@@ -3519,70 +4092,6 @@ namespace KitLugia.GUI.Services
                 {
                     if (_processProfiles.TryGetValue(key, out var p) && p.LastSeenTick < cutoff)
                         _processProfiles.TryRemove(key, out _);
-                }
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-        }
-
-        private void ApplyFireminOptimizations()
-        {
-            try
-            {
-                // Firemin: trim suave para processos VIP usando o modelo combinado
-                // (mesmo modelo que o RAM Limiter - SEM EmptyWorkingSet bruto)
-                foreach (var profile in _processProfiles.Values)
-                {
-                    if (!profile.IsVip) continue;
-
-                    // Rate Limit: 10 segundos entre trims
-                    if ((DateTime.Now - profile.LastTrimTime).TotalSeconds < 10) continue;
-
-                    // Threshold: so trim se excede 300MB
-                    if (profile.LastKnownWs < 300L * 1024 * 1024) continue;
-
-                    try
-                    {
-                        foreach (var proc in Process.GetProcessesByName(profile.Name))
-                        {
-                            try
-                            {
-                                IntPtr handle = OpenProcess(
-                                    PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION | 0x0200,
-                                    false, proc.Id);
-                                if (handle != IntPtr.Zero)
-                                {
-                                    try
-                                    {
-                                        long wsMB = profile.LastKnownWs / (1024 * 1024);
-                                        long targetMB = Math.Max(150, wsMB * 70 / 100); // trim 30% suave
-                                        long floorMB = Math.Max(60, wsMB * 30 / 100); // floor 30% do WS atual
-
-                                        // 1. Memory priority = VERY_LOW (OS trimma este processo primeiro)
-                                        SetProcessMemoryPriority(handle, Win32Api.MEMORY_PRIORITY_VERY_LOW);
-
-                                        // 2. Hard ceiling: min=floor, max=target
-                                        SetProcessWorkingSetSizeEx(handle,
-                                            (IntPtr)(floorMB * 1024 * 1024),
-                                            (IntPtr)(targetMB * 1024 * 1024),
-                                            0); // HARDWS_MAX_DISABLE
-
-                                        // 3. EmptyWorkingSet SO quando WS > 150% do target (kickstart)
-                                        if (wsMB > targetMB * 150 / 100)
-                                            EmptyWorkingSet(handle);
-
-                                        // 4. Restaura NORMAL quando dentro do target
-                                        if (wsMB <= targetMB)
-                                            SetProcessMemoryPriority(handle, Win32Api.MEMORY_PRIORITY_NORMAL);
-                                    }
-                                    finally { CloseHandle(handle); }
-                                }
-                            }
-                            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                            finally { proc.Dispose(); }
-                        }
-                        profile.LastTrimTime = DateTime.Now;
-                    }
-                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -3664,78 +4173,114 @@ namespace KitLugia.GUI.Services
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
-        private void DetectAndTrimLeaks(int systemUsagePercent, MemoryOptimizer.MemoryInfo stats)
+        private void DetectAbnormalProcessGrowth()
         {
+            const long GrowthStepBytes = 64L * 1024 * 1024;
+            const long MinimumGrowthBytes = 512L * 1024 * 1024;
+            TimeSpan observationWindow = TimeSpan.FromMinutes(5);
+            DateTime now = DateTime.UtcNow;
+
             try
             {
-                // Only act if system RAM usage is starting to get high
-                if (systemUsagePercent < 65) return;
-
-                // Threshold: 15% of total RAM or at least 2GB
-                ulong standardThreshold = (ulong)(stats.TotalBytes * 0.15);
-                if (standardThreshold < 2000UL * 1024 * 1024) standardThreshold = 2000UL * 1024 * 1024;
-
-                // VIP Threshold: 25% of total RAM (much more tolerant)
-                ulong vipThreshold = (ulong)(stats.TotalBytes * 0.25);
-
-                IntPtr foregroundHwnd = Win32Api.GetForegroundWindow();
-                uint foregroundPid = 0;
-                if (foregroundHwnd != IntPtr.Zero) Win32Api.GetWindowThreadProcessId(foregroundHwnd, out foregroundPid);
-
+                var seen = new HashSet<ProcessInstanceKey>();
                 foreach (var proc in GetCachedProcesses())
                 {
                     try
                     {
-                        if (proc.Id == foregroundPid) continue;
+                        string name = proc.ProcessName.ToLowerInvariant();
+                        if (name is "system" or "idle" or "registry" or "smss" or "csrss" or "wininit" or "services" or "lsass" or "explorer" or "dwm")
+                            continue;
 
-                        string name = proc.ProcessName.ToLower();
-                        bool isVip = _vipProcesses.Any(v => name.Contains(v));
+                        long creationTicks = proc.StartTime.ToUniversalTime().Ticks;
+                        var instanceKey = new ProcessInstanceKey(proc.Id, creationTicks);
+                        long currentWs = proc.WorkingSet64;
+                        if (currentWs <= 0) continue;
 
-                        if (name == "explorer" || name == "dwm" || name == "lsass" || name == "csrss" || name == "searchindexer") continue;
-
-                        ulong currentWs = (ulong)proc.WorkingSet64;
-                        ulong activeThreshold = isVip ? vipThreshold : standardThreshold;
-
-                        if (currentWs > activeThreshold)
+                        seen.Add(instanceKey);
+                        if (!_memoryGrowthSamples.TryGetValue(instanceKey, out var sample))
                         {
-                            // MODELO COMBINADO em vez de EmptyProcessWorkingSet bruto
-                            // (previne page fault storm em navegadores/Electron)
-                            try
+                            sample = new ProcessGrowthSample
                             {
-                                IntPtr handle = OpenProcess(
-                                    PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION | 0x0200,
-                                    false, proc.Id);
-                                if (handle != IntPtr.Zero)
-                                {
-                                    try
-                                    {
-                                        long wsMB = (long)(currentWs / (1024 * 1024));
-                                        long targetMB = Math.Max(100, wsMB * 60 / 100); // trim 40% suave
-                                        long floorMB = Math.Max(50, wsMB * 25 / 100); // floor 25% do WS
-
-                                        SetProcessMemoryPriority(handle, Win32Api.MEMORY_PRIORITY_VERY_LOW);
-                                        SetProcessWorkingSetSizeEx(handle,
-                                            (IntPtr)(floorMB * 1024 * 1024),
-                                            (IntPtr)(targetMB * 1024 * 1024),
-                                            0); // HARDWS_MAX_DISABLE
-
-                                        if (wsMB > targetMB * 150 / 100)
-                                            EmptyWorkingSet(handle);
-
-                                        if (wsMB <= targetMB)
-                                            SetProcessMemoryPriority(handle, Win32Api.MEMORY_PRIORITY_NORMAL);
-                                    }
-                                    finally { CloseHandle(handle); }
-                                }
-                            }
-                            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                                BaselineWorkingSetBytes = currentWs,
+                                LastWorkingSetBytes = currentWs,
+                                FirstSampleUtc = now,
+                                LastSeenUtc = now
+                            };
+                            _memoryGrowthSamples[instanceKey] = sample;
+                            continue;
                         }
+
+                        long delta = currentWs - sample.LastWorkingSetBytes;
+                        if (delta >= GrowthStepBytes)
+                            sample.ConsecutiveGrowthSamples++;
+                        else
+                            sample.ConsecutiveGrowthSamples = 0;
+
+                        // Uma queda relevante redefine a baseline; crescimento normal
+                        // depois dela passa a ser medido a partir do novo patamar.
+                        if (currentWs < sample.BaselineWorkingSetBytes)
+                        {
+                            sample.BaselineWorkingSetBytes = currentWs;
+                            sample.FirstSampleUtc = now;
+                            sample.ConsecutiveGrowthSamples = 0;
+                        }
+
+                        long requiredGrowth = Math.Max(MinimumGrowthBytes, sample.BaselineWorkingSetBytes / 4);
+                        long growth = currentWs - sample.BaselineWorkingSetBytes;
+                        bool alertCandidate = now - sample.FirstSampleUtc >= observationWindow &&
+                            growth >= requiredGrowth && sample.ConsecutiveGrowthSamples >= 3;
+                        string throttleReason = string.Empty;
+                        bool slotAcquired = alertCandidate &&
+                            _processAlertThrottle.TryReserve(new ProcessAlertIdentity(instanceKey.ProcessId,
+                                instanceKey.CreationTimeUtcTicks), "MemoryGrowth", now, out throttleReason);
+                        if (alertCandidate && slotAcquired)
+                        {
+                            long growthMB = growth / (1024 * 1024);
+                            long currentMB = currentWs / (1024 * 1024);
+                            sample.BaselineWorkingSetBytes = currentWs;
+                            sample.FirstSampleUtc = now;
+                            sample.ConsecutiveGrowthSamples = 0;
+
+                            string message = $"{name} aumentou aproximadamente {growthMB} MB em pelo menos 5 minutos (Working Set atual: {currentMB} MB). Crescimento anormal não confirma vazamento.";
+                            Logger.ResetLogState($"process-alert-throttled|{instanceKey.ProcessId}|{instanceKey.CreationTimeUtcTicks}|MemoryGrowth");
+                            Logger.LogWarning("MemoryLeak", message);
+                            PostTrayUi(() =>
+                            {
+                                KitLugia.GUI.NotificationHistoryManager.Add(
+                                    "Possível crescimento anormal de memória", message, KitLugia.GUI.Controls.NotificationType.Info);
+                                _trayIcon?.ShowBalloonTip(5000,
+                                    "Possível crescimento anormal de memória", message, ToolTipIcon.Warning);
+                            });
+                        }
+                        else if (alertCandidate)
+                        {
+                            Logger.LogOnce($"process-alert-throttled|{instanceKey.ProcessId}|{instanceKey.CreationTimeUtcTicks}|MemoryGrowth",
+                                $"[ANTI-LEAK] Alerta de {name} aguardando {throttleReason}; crescimento continua monitorado.", heartbeatSeconds: 300,
+                                signature: throttleReason);
+                        }
+
+                        sample.LastWorkingSetBytes = currentWs;
+                        sample.LastSeenUtc = now;
                     }
-                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                    catch (System.ComponentModel.Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                    catch (ArgumentException) { }
                     finally { proc.Dispose(); }
                 }
+
+                // PID que sumiu ou foi reciclado não mantém amostra indefinidamente.
+                foreach (var pair in _memoryGrowthSamples)
+                {
+                    if (!seen.Contains(pair.Key) && now - pair.Value.LastSeenUtc > TimeSpan.FromMinutes(2))
+                    {
+                        if (_memoryGrowthSamples.TryRemove(pair.Key, out _))
+                            _processAlertThrottle.RemoveInstance(new ProcessAlertIdentity(pair.Key.ProcessId,
+                                pair.Key.CreationTimeUtcTicks));
+                    }
+                }
+                _processAlertThrottle.PruneExpired(now);
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            catch (Exception ex) { Logger.LogWarning("MemoryLeak", $"Detector de crescimento: {ex.Message}"); }
         }
 
         private readonly object _boostLock = new(); // Serializa boost/revert do hook
@@ -3757,8 +4302,28 @@ namespace KitLugia.GUI.Services
             get => _currentEngine;
             set
             {
+                if (_currentEngine == value) return;
+                var previous = _currentEngine;
                 _currentEngine = value;
+                HandleEngineChanged(previous, value);
             }
+        }
+
+        private static void HandleEngineChanged(GameBoostEngine previous, GameBoostEngine current)
+        {
+            if (previous == current) return;
+            var service = _instance;
+            if (service == null) return;
+
+            service.RefreshProBalanceTimer();
+
+            // Um PID contido pelo motor anterior não pode ficar BelowNormal depois da
+            // troca. Reaplica o perfil novo apenas se o PID já pertencia à faixa do Kit.
+            service.RestoreThrottledProcessesOnly();
+            uint foregroundPid = service._currentBoostedPid;
+            if (service.GamePriorityEnabled && foregroundPid != 0 &&
+                service._boostTargets.ContainsKey(foregroundPid))
+                ForceReapplyBoost(foregroundPid);
         }
 
         /// <summary>
@@ -3788,15 +4353,19 @@ namespace KitLugia.GUI.Services
             _ => "Desconhecido"
         };
 
-        public static void SetEngine(GameBoostEngine engine) => CurrentEngine = engine;
+        public static void SetEngine(GameBoostEngine engine)
+        {
+            if (_customEngineConfig != null) ClearCustomEngine();
+            CurrentEngine = engine;
+        }
 
         // Guard: um numero fora do enum (ex.: 0 gravado como "sem motor") deixava
         // CurrentEngine num valor INVALIDO, o switch de ApplyBoostModern caia no
         // default e o motor efetivo deixava de ser o que a UI mostrava.
         public static void SetEngine(int engineNumber) =>
-            CurrentEngine = Enum.IsDefined(typeof(GameBoostEngine), engineNumber)
+            SetEngine(Enum.IsDefined(typeof(GameBoostEngine), engineNumber)
                 ? (GameBoostEngine)engineNumber
-                : GameBoostEngine.Auto;
+                : GameBoostEngine.Auto);
 
 
         public static CustomEngineConfig? _customEngineConfig = null;
@@ -3808,16 +4377,20 @@ namespace KitLugia.GUI.Services
 
         public static void SetCustomEngine(CustomEngineConfig config)
         {
+            var previous = _currentEngine;
             _previousEngine = _currentEngine;
             _customEngineConfig = config;
             _currentEngine = GameBoostEngine.V1_Balanced; // Reset para não conflitar
+            HandleEngineChanged(previous, _currentEngine);
             KitLugia.Core.Logger.Log($"🎮 GameBoost: Motor personalizado ativado - {config.CpuPriority} | ProBalance: {(config.ProBalance ? "ON" : "OFF")}");
         }
 
         public static void ClearCustomEngine()
         {
+            var previous = _currentEngine;
             _customEngineConfig = null;
             _currentEngine = _previousEngine;
+            HandleEngineChanged(previous, _currentEngine);
             KitLugia.Core.Logger.Log($"🎮 GameBoost: Motor personalizado desativado - Restaurado para {GetEngineDescription(_previousEngine)}");
         }
 
@@ -3830,7 +4403,7 @@ namespace KitLugia.GUI.Services
             try
             {
                 var service = _instance;
-                if (service == null) return;
+                if (service == null || !service.GamePriorityEnabled) return;
 
                 // Reverte o boost anterior para garantir estado limpo
                 // (o processo volta a prioridade original e depois recebe a nova faixa)
@@ -3846,9 +4419,8 @@ namespace KitLugia.GUI.Services
                 // Aplica o boost com o novo motor
                 service.ApplyBoostModern(pid, BoostLevel.Foco);
 
-                // Se for V2, V3 ou motor personalizado com ProBalance, aplica o ProBalance também
-                if (_currentEngine != GameBoostEngine.V1_Balanced || 
-                    (_customEngineConfig != null && _customEngineConfig.ProBalance))
+                // Aplica somente quando a opção individual do motor atual está ligada.
+                if (service.IsCurrentEngineProBalanceEnabled())
                 {
                     service.ApplyProBalance(pid);
                 }
@@ -3935,6 +4507,7 @@ namespace KitLugia.GUI.Services
         private Win32Api.WinEventDelegate? _winEventDelegate;
         private IntPtr _winEventHook = IntPtr.Zero;
         private bool _useWinEventHook = false;
+        private bool _gameBoostInitialized;
 
 
         [DllImport("user32.dll")]
@@ -3987,7 +4560,16 @@ namespace KitLugia.GUI.Services
             "ctfmon", "tabtip", "textinputhost",
             // Xbox/Gaming (crítico - gameplatformservices.dll_unloaded crash)
             "xboxgamebarwidgets", "xboxpcappft", "gamebar", "gamingservices",
-            "xboxapp", "xboxidp", "gamelauncher"
+            "xboxapp", "xboxidp", "gamelauncher",
+            // Shell/interface do Windows e consoles: nunca sao "jogo em foco".
+            // O log real mostrava SearchHost, StartMenuExperienceHost e cmd recebendo
+            // CPU=high e ficando em AboveNormal (faixa sustentada) so por serem a
+            // janela em primeiro plano.
+            "searchhost", "searchapp", "searchui", "startmenuexperiencehost",
+            "applicationframehost", "lockapp", "sihost", "runtimebroker",
+            "dllhost", "taskhostw", "systemsettings", "trio",
+            "openconsole", "conhost", "cmd", "powershell", "pwsh",
+            "windowsterminal", "reg", "regedit"
         };
 
 
@@ -4037,29 +4619,47 @@ namespace KitLugia.GUI.Services
         public void InitializeGameBoost()
         {
             if (!GamePriorityEnabled) return;
+            ActivateGameBoostPowerPlan();
+            if (_gameBoostInitialized) return;
 
             EnsureSeDebugPrivilege();
 
             try
             {
                 _instance = this;
+                _gameBoostInitialized = true;
 
                 // Tenta hook primeiro; se falhar, fallback para polling
                 if (!TryRegisterWinEventHook())
                 {
                     _foregroundCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-                    _foregroundCheckTimer.Tick += (s, e) => CheckForegroundWindow();
+                    _foregroundCheckTimer.Tick += (s, e) => QueueForegroundCheck();
                     _foregroundCheckTimer.Start();
                     KitLugia.Core.Logger.Log("🎮 GameBoost ativado (Polling 250ms)");
                 }
 
-                // Timer dedicado do ProBalance (sempre polling, independente)
-                _proBalanceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-                _proBalanceTimer.Tick += ProBalanceTimerTick;
-                _proBalanceTimer.Start();
+                // O hook só sinaliza TROCAS de foreground. Sem esta primeira leitura,
+                // ativar o GameBoost com o jogo já em foco deixava-o sem boost até Alt+Tab.
+                // Roda no pool: nao bloqueia a abertura da janela do Kit.
+                QueueForegroundCheck();
             }
             catch (Exception ex)
             {
+                _gameBoostInitialized = false;
+                try
+                {
+                    if (_winEventHook != IntPtr.Zero)
+                        Win32Api.UnhookWinEvent(_winEventHook);
+                }
+                catch { }
+                _winEventHook = IntPtr.Zero;
+                _useWinEventHook = false;
+                _winEventDelegate = null;
+                _foregroundCheckTimer?.Stop();
+                _foregroundCheckTimer = null;
+                _proBalanceTimer?.Stop();
+                _proBalanceTimer = null;
+                RestoreGameBoostPowerPlan();
                 KitLugia.Core.Logger.Log($"⚠️ Falha no GameBoost: {ex.Message}");
             }
         }
@@ -4069,20 +4669,39 @@ namespace KitLugia.GUI.Services
         {
             try
             {
+                if (!GamePriorityEnabled) return;
                 if (hwnd == IntPtr.Zero || hwnd == _lastForegroundHwnd) return;
                 _lastForegroundHwnd = hwnd;
-                if (Application.Current?.Dispatcher == null || Application.Current.Dispatcher.HasShutdownFinished) return;
-                Application.Current.Dispatcher.BeginInvoke(() =>
-                {
-                    try { CheckForegroundWindow(); }
-                    catch (Exception ex) { ConditionalLog.LogOnce("WinEventHookDispatch", ex); }
-                });
+                QueueForegroundCheck();
             }
             catch { /* engole qualquer erro na thread do hook para não crashar */ }
-        }private void CheckForegroundWindow()
+        }
+
+        private int _foregroundCheckBusy;
+
+        /// <summary>
+        /// Executa a verificacao de foreground FORA da thread de UI. Ela abre handles,
+        /// le/grava prioridade e, antes, enumerava todas as threads do app em foco.
+        /// Na thread de UI isso travava a janela do Kit a cada troca de janela
+        /// (UI-FREEZE de ~1,3 s na abertura, com o GameBoost inicializando).
+        /// </summary>
+        private void QueueForegroundCheck()
+        {
+            if (!GamePriorityEnabled) return;
+            if (Interlocked.Exchange(ref _foregroundCheckBusy, 1) == 1) return;
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { if (GamePriorityEnabled) CheckForegroundWindow(); }
+                catch (Exception ex) { ConditionalLog.LogOnce("ForegroundCheck", ex); }
+                finally { Interlocked.Exchange(ref _foregroundCheckBusy, 0); }
+            });
+        }
+
+        private void CheckForegroundWindow()
             {
             try
             {
+                if (!GamePriorityEnabled) return;
                 IntPtr currentHwnd = Win32Api.GetForegroundWindow();
                 if (currentHwnd == IntPtr.Zero) return;
 
@@ -4170,48 +4789,30 @@ namespace KitLugia.GUI.Services
         }
 
         /// <summary>
-        /// Rebaixa o processo que saiu do foco.
-        ///   - Se a faixa Sustentado esta ligada e o processo existe: fica em AboveNormal com
-        ///     I/O e page em Normal, e passa a ser reavaliado a cada tique do monitor.
-        ///     O REVERSO e automatico (TickBoostTiers) — nao depende de hook nem de evento.
-        ///   - Caso contrario: revertido imediatamente, como antes.
+        /// Reverte o processo que saiu do foco: volta IMEDIATAMENTE a prioridade original.
+        /// (A antiga faixa Sustentado AboveNormal deixava apps de fundo acima de Normal
+        /// e podia travar a resposta do shell/Task Manager.)
         /// </summary>
         private void DemoteBoost(uint pid)
         {
             if (pid == 0 || pid == Environment.ProcessId) return;
 
-            if (!BoostSustainedEnabled || !_boostTargets.ContainsKey(pid))
-            {
-                _boostTargets.TryRemove(pid, out _);
-                RevertBoost(pid);
-                return;
-            }
+            // SEGURANCA: processo que perdeu o foco NUNCA fica acima de Normal.
+            // Antes ele ia para a "faixa SUSTENTADA" (AboveNormal) e ficava la
+            // enquanto "continuasse ativo" (15-45 s ou mais). Apps Electron,
+            // navegadores e compiladores em segundo plano nesse estado preemptavam
+            // processos Normal do sistema (Task Manager, shell, UI do Kit) -> o PC
+            // parecia travado e o Gerenciador de Tarefas nao respondia.
+            if (!_boostTargets.TryRemove(pid, out var target))
+                return; // nunca demos boost nesse PID (ex.: processo protegido): nao tocar
 
-            try
-            {
-                var target = _boostTargets[pid];
-                using var proc = Process.GetProcessById((int)pid);
+            RevertBoost(pid);
+            _autoBand.TryRemove(pid, out _);
+            _threadEfficiencyOff.TryRemove(pid, out _);
 
-                target.Level = BoostLevel.Sustentado;
-                target.IdleSince = DateTime.MinValue;   // ainda conta como ativo
-                target.LastWorking = DateTime.UtcNow;
-
-                if (!target.SustainedApplied)
-                {
-                    target.SustainedApplied = true;
-                    ApplyBoostModern(pid, BoostLevel.Sustentado);
-                    ShouldLogBand(proc.ProcessName, "sustentado",
-                        $"🎮 GameBoost: {proc.ProcessName} saiu do foco mas continua ativo -> faixa SUSTENTADA (AboveNormal). " +
-                        "Volta a prioridade original sozinho quando ficar ocioso.");
-                }
-
-                EnforceSustainedCap(pid);
-            }
-            catch
-            {
-                // Processo morreu no meio da troca de janela: nao ha o que rebaixar.
-                _boostTargets.TryRemove(pid, out _);
-            }
+            if (!string.IsNullOrEmpty(target.Name))
+                ShouldLogBand(target.Name, "foco-perdido",
+                    $"🎮 GameBoost: {target.Name} saiu do foco — prioridade original restaurada.");
         }
 
         /// <summary>
@@ -4385,6 +4986,7 @@ namespace KitLugia.GUI.Services
 
         private void ApplyBoostModern(uint pid, BoostLevel level = BoostLevel.Foco)
         {
+            if (!GamePriorityEnabled) return;
             // NUNCA fazer boost em si mesmo
             if (pid == 0 || pid == Environment.ProcessId) return;
 
@@ -4430,74 +5032,6 @@ namespace KitLugia.GUI.Services
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
 
-
-        private bool ElevateToSystem()
-        {
-            try
-            {
-                // Obtém token do processo System (PID 4 - kernel/ntoskrnl)
-                IntPtr systemProcess = Win32Api.OpenProcess(Win32Api.PROCESS_QUERY_INFORMATION, false, 4);
-                if (systemProcess == IntPtr.Zero)
-                {
-                    // Fallback: tenta lsass.exe (Local Security Authority)
-                    using (var lsass = Process.GetProcessesByName("lsass").FirstOrDefault())
-                    {
-                        if (lsass != null)
-                            systemProcess = Win32Api.OpenProcess(Win32Api.PROCESS_QUERY_INFORMATION, false, lsass.Id);
-                    }
-                }
-
-                if (systemProcess == IntPtr.Zero) return false;
-
-                try
-                {
-                    // Abre token do processo System
-                    if (!Win32Api.OpenProcessToken(systemProcess, 
-                        Win32Api.TOKEN_DUPLICATE | Win32Api.TOKEN_IMPERSONATE | Win32Api.TOKEN_QUERY, 
-                        out IntPtr systemToken))
-                        return false;
-
-                    try
-                    {
-                        // Duplica token para impersonação
-                        if (!Win32Api.DuplicateTokenEx(systemToken, 
-                            0x1F0FFF, // MAXIMUM_ALLOWED
-                            IntPtr.Zero, 
-                            Win32Api.SecurityImpersonation, 
-                            Win32Api.TokenImpersonation, 
-                            out IntPtr impersonationToken))
-                            return false;
-
-                        try
-                        {
-                            // Aplica token à thread atual
-                            if (Win32Api.SetThreadToken(Win32Api.GetCurrentThread(), impersonationToken))
-                            {
-                                KitLugia.Core.Logger.Log("🔐 Privilégios elevados para System - Acesso a processos protegidos habilitado");
-                                return true;
-                            }
-                        }
-                        finally
-                        {
-                            Win32Api.CloseHandle(impersonationToken);
-                        }
-                    }
-                    finally
-                    {
-                        Win32Api.CloseHandle(systemToken);
-                    }
-                }
-                finally
-                {
-                    Win32Api.CloseHandle(systemProcess);
-                }
-            }
-            catch (Exception ex)
-            {
-                KitLugia.Core.Logger.Log($"⚠️ Falha ao elevar privilégios: {ex.Message}");
-            }
-            return false;
-        }
 
         private void ApplyBoostCustom(uint pid, CustomEngineConfig config)
         {
@@ -4607,12 +5141,12 @@ namespace KitLugia.GUI.Services
                 var targetPriority = config.CpuPriority.ToLower() switch
                 {
                     "normal" => ProcessPriorityClass.Normal,
+                    "abovenormal" => ProcessPriorityClass.AboveNormal,
                     "high" => ProcessPriorityClass.High,
                     "realtime" => ProcessPriorityClass.High,   // NUNCA RealTime (travas/BSOD)
                     _ => ProcessPriorityClass.High
                 };
 
-                bool elevated = false;
                 try
                 {
                     if (ForegroundBoostEnabled)
@@ -4622,22 +5156,10 @@ namespace KitLugia.GUI.Services
                             proc.PriorityClass = targetPriority;
                     }
                 }
-                catch (System.ComponentModel.Win32Exception) when (!elevated)
+                catch (System.ComponentModel.Win32Exception)
                 {
-                    KitLugia.Core.Logger.Log($"🔒 Acesso negado ao processo {name} - tentando elevar privilégios...");
-                    if (ElevateToSystem())
-                    {
-                        elevated = true;
-                        try
-                        {
-                            if (ForegroundBoostEnabled)
-                            {
-                                proc.PriorityClass = targetPriority;
-                                KitLugia.Core.Logger.Log($"✅ Prioridade aplicada com privilégios elevados: {name}");
-                            }
-                        }
-                        catch { KitLugia.Core.Logger.Log($"⚠️ Mesmo elevado, falha ao alterar {name} (PPL bloqueia)"); }
-                    }
+                    // Processo protegido (ex.: antivirus/servico): acesso negado e'
+                    // ignorado em silencio. Nao tenta escalar privilegios, nao loga.
                 }
 
                 try { Win32Api.SetProcessIoPriority(proc.Handle, SafeIoPriority(config.IoPriorityLevel)); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -4692,9 +5214,9 @@ namespace KitLugia.GUI.Services
                         }
                     }
                 }
-                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
+                catch (System.ComponentModel.Win32Exception)
                 {
-                    KitLugia.Core.Logger.Log($"⚠️ V1: Acesso negado à prioridade do processo {name} (PID: {pid}) - processo protegido");
+                    // Acesso negado: processo protegido, pula em silencio.
                 }
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
@@ -4742,7 +5264,6 @@ namespace KitLugia.GUI.Services
                 try { Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_NORMAL); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 try { SetEcoQoS(proc.Handle, false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
-                ApplyProBalanceV2(pid);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -4788,7 +5309,6 @@ namespace KitLugia.GUI.Services
                 try { Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_NORMAL); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 try { SetEcoQoS(proc.Handle, false); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
-                ApplyProBalanceV3(pid);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -4897,7 +5417,7 @@ namespace KitLugia.GUI.Services
             // Perfil escolhido pela cena — sempre dentro dos limites seguros acima.
             var cfg = new CustomEngineConfig
             {
-                CpuPriority = "high",                                   // HIGH e' o teto
+                CpuPriority = AutoForegroundPriority,                   // escolha rapida da UI (padrao high; teto High)
                 IoPriorityLevel = carregando ? 3 : 3,                   // High: o jogo em foco pede I/O
                 PagePriorityLevel = 5,                                  // NORMAL = default (item a)
                 TimerBoost = false,                                     // nada global (item b)
@@ -4932,9 +5452,9 @@ namespace KitLugia.GUI.Services
 
             ApplyBoostCustom(pid, cfg);
 
-            // ProBalance com gate de carga do sistema: roda no MESMO caminho do boost, para
-            // nao depender do ProBalanceTimerTick (que so dispara com o toggle ProBalance).
-            if (ProBalance) ApplyAutoProBalance(pid);
+            // O ProBalance do Auto roda no timer dedicado de 3 s. Não o execute aqui:
+            // reavaliar a cada 15 s reiniciava a contagem e podia restaurar o fundo
+            // imediatamente depois de rebaixá-lo.
         }
 
         private enum AutoBand { Idle = 0, Loading = 1 }
@@ -5016,99 +5536,188 @@ namespace KitLugia.GUI.Services
         /// </summary>
         private void ApplyAutoProBalance(uint foregroundPid)
         {
-            if (!ForegroundBoostEnabled) return;
+            if (!GamePriorityEnabled || _currentEngine != GameBoostEngine.Auto || _customEngineConfig != null)
+                return;
 
             int carga = Win32Api.GetSystemCpuLoad();
-            ConditionalLog.Try("ApplyAutoProBalance", () =>
+            Process[] processes = GetCachedProcesses();
+            var byPid = processes.ToDictionary(p => p.Id, p => p);
+            bool rescueStateChanged = false;
+
+            try
             {
                 lock (_throttleLock)
                 {
+                    if (!GamePriorityEnabled || _currentEngine != GameBoostEngine.Auto || _customEngineConfig != null)
+                        return;
+
                     var now = DateTime.UtcNow;
 
-                    // Restaura quem saiu do limiar / do cooldown / virou protegido.
-                    var toRestore = _throttledProcesses.Where(p => p != foregroundPid).ToList();
-                    foreach (var pid in toRestore)
-                        RestoreThrottled(pid, "Auto");
+                    // Mantém a contenção enquanto o processo continua a disputar CPU.
+                    // O código anterior restaurava TODOS os PIDs fora do foreground a
+                    // cada chamada; como os candidatos são sempre processos de fundo,
+                    // eles eram rebaixados e restaurados no mesmo ciclo.
+                    foreach (uint pid in _throttledProcesses.ToArray())
+                    {
+                        if (!byPid.TryGetValue((int)pid, out var proc))
+                        {
+                            RemoveProBalanceTracking(pid);
+                            rescueStateChanged = true;
+                            continue;
+                        }
 
+                        try
+                        {
+                            if (_proBalanceStartTimes.TryGetValue(pid, out var expectedStart) &&
+                                Math.Abs((proc.StartTime.ToUniversalTime() - expectedStart).TotalSeconds) > 1)
+                            {
+                                RemoveProBalanceTracking(pid);
+                                rescueStateChanged = true;
+                                continue;
+                            }
+
+                            bool mustRestore = pid == foregroundPid ||
+                                _protectedProcesses.Contains(proc.ProcessName) ||
+                                proc.PriorityClass != ProcessPriorityClass.BelowNormal ||
+                                carga < AutoProBalanceLoadReleaseGate;
+
+                            if (!mustRestore)
+                            {
+                                double cpuUsage = GetProcessCpuUsage(proc);
+                                if (cpuUsage <= AutoProBalanceCpuReleaseThreshold)
+                                {
+                                    _proBalanceRecoverySamples.TryGetValue(pid, out int recoveryCount);
+                                    recoveryCount++;
+                                    _proBalanceRecoverySamples[pid] = recoveryCount;
+                                    mustRestore = recoveryCount >= ProBalanceRecoverySamplesRequired;
+                                }
+                                else
+                                {
+                                    _proBalanceRecoverySamples.Remove(pid);
+                                }
+                            }
+
+                            if (mustRestore)
+                            {
+                                RestoreThrottled(pid, "Auto");
+                                if (pid != foregroundPid)
+                                    _proBalanceCooldowns[pid] = now.AddSeconds(ProBalanceCooldownSec);
+                                rescueStateChanged = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            ConditionalLog.LogOnce("AutoProBalanceRestore", ex);
+                            RemoveProBalanceTracking(pid);
+                            rescueStateChanged = true;
+                        }
+                    }
+
+                    // Entrada em 70%, saída em 60%: histerese para não oscilar.
                     if (carga < AutoProBalanceLoadGate)
                     {
-                        // Maquina folgada: NAO se mexe em ninguem. E' a diferenca para V2/V3.
-                        // LogOnce: este ramo roda a cada reavaliacao do motor (troca de foco
-                        // + tick de ~15 s) enquanto a maquina esta folgada -> era uma linha a
-                        // cada poucos minutos dizendo "nao fiz nada".
-                        ConditionalLog.Try("AutoProBalanceLoad",
-                            () => KitLugia.Core.Logger.LogOnce(
+                        ConditionalLog.Try("AutoProBalanceLoad", () =>
+                            KitLugia.Core.Logger.LogOnce(
                                 "gboost|autopb|folgada",
-                                $"⚖️ GameBoost AUTO ProBalance: carga {carga}% < {AutoProBalanceLoadGate}% — maquina folgada, nao rebaixa ninguem",
-                                heartbeatSeconds: 1800, signature: "folgada", minChangeIntervalSeconds: 1800));
+                                $"⚖️ GameBoost AUTO ProBalance: carga {carga}% — sem novas contenções",
+                                heartbeatSeconds: 1800, signature: "abaixo do gate", minChangeIntervalSeconds: 1800));
+                        if (rescueStateChanged) SaveCrashRescue();
                         return;
                     }
 
-                    foreach (var proc in GetCachedProcesses())
+                    int currentSessionId = Process.GetCurrentProcess().SessionId;
+                    foreach (var proc in processes)
                     {
                         try
                         {
                             uint pid = (uint)proc.Id;
-                            if (pid == foregroundPid || pid == (uint)Environment.ProcessId) continue;
-                            if (_throttledProcesses.Contains(pid)) continue;
+                            if (pid == foregroundPid || pid == (uint)Environment.ProcessId ||
+                                _throttledProcesses.Contains(pid) || _boostTargets.ContainsKey(pid))
+                                continue;
 
-                            string name = proc.ProcessName.ToLower();
-                            if (_protectedProcesses.Contains(name))
+                            if (proc.SessionId != currentSessionId ||
+                                _protectedProcesses.Contains(proc.ProcessName))
                             {
                                 _proBalanceConsecutive.Remove(pid);
-                                _proBalanceCooldowns.Remove(pid);
                                 continue;
                             }
 
-                            if (_proBalanceCooldowns.TryGetValue(pid, out var cooldownEnd) && now < cooldownEnd)
-                                continue;
+                            if (_proBalanceCooldowns.TryGetValue(pid, out var cooldownEnd))
+                            {
+                                if (now < cooldownEnd) continue;
+                                _proBalanceCooldowns.Remove(pid);
+                            }
 
-                            // Nao briga com o Firemin (mesmo teste do ProBalance existente).
-                            if (_processProfiles.TryGetValue(name, out var prof) &&
-                                (DateTime.Now - prof.LastTrimTime).TotalSeconds < 15)
+                            // Como no ProBalance da Bitsum, respeita processos que já
+                            // escolheram outra classe de prioridade por conta própria.
+                            if (proc.PriorityClass != ProcessPriorityClass.Normal)
+                            {
+                                _proBalanceConsecutive.Remove(pid);
                                 continue;
+                            }
 
                             double cpuUsage = GetProcessCpuUsage(proc);
-                            if (cpuUsage > AutoProBalanceCpuThreshold)
-                            {
-                                _proBalanceConsecutive.TryGetValue(pid, out int count);
-                                count++;
-                                _proBalanceConsecutive[pid] = count;
-
-                                if (count >= ProBalanceSamplesRequired && proc.PriorityClass >= ProcessPriorityClass.Normal)
-                                {
-                                    proc.PriorityClass = ProcessPriorityClass.BelowNormal;
-                                    _throttledProcesses.Add(pid);
-                                    _proBalanceConsecutive.Remove(pid);
-                                    _proBalanceCooldowns[pid] = now.AddSeconds(ProBalanceCooldownSec);
-
-                                    // So a memory priority E' retirada de proposito: e' o que
-                                    // faz o working set do processo de fundo ser o primeiro a
-                                    // ser trimado quando falta RAM.
-                                    ConditionalLog.Try("AutoProBalanceMem",
-                                        () => Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_VERY_LOW));
-
-                                    KitLugia.Core.Logger.Log(
-                                        $"🔻 ProBalance Auto: {name} (PID: {pid}) rebaixado para BelowNormal " +
-                                        $"(carga {carga}%, CPU {cpuUsage:F1}% > {AutoProBalanceCpuThreshold}% apos {count} amostras)");
-                                    SaveCrashRescue();   // crash agora = este processo ficaria BelowNormal
-                                }
-                            }
-                            else
+                            if (cpuUsage <= AutoProBalanceCpuThreshold)
                             {
                                 _proBalanceConsecutive.Remove(pid);
-                                _proBalanceCooldowns.Remove(pid);
+                                continue;
                             }
+
+                            _proBalanceConsecutive.TryGetValue(pid, out int count);
+                            count++;
+                            _proBalanceConsecutive[pid] = count;
+                            if (count < ProBalanceSamplesRequired) continue;
+
+                            DateTime processStartTime;
+                            try { processStartTime = proc.StartTime.ToUniversalTime(); }
+                            catch
+                            {
+                                // Sem identidade estável da instância, não alteramos prioridade.
+                                _proBalanceConsecutive.Remove(pid);
+                                continue;
+                            }
+
+                            // A contenção é apenas de prioridade do scheduler. Não altera
+                            // memory priority, afinidade, EcoQoS nem working set.
+                            proc.PriorityClass = ProcessPriorityClass.BelowNormal;
+                            _throttledProcesses.Add(pid);
+                            _proBalanceStartTimes[pid] = processStartTime;
+                            _proBalanceConsecutive.Remove(pid);
+                            _proBalanceRecoverySamples.Remove(pid);
+                            KitLugia.Core.Logger.Log(
+                                $"🔻 ProBalance Auto: {proc.ProcessName} (PID: {pid}) → BelowNormal " +
+                                $"(CPU {cpuUsage:F1}% · carga {carga}% · {count} amostras)");
+                            rescueStateChanged = true;
                         }
                         catch (Exception ex) { ConditionalLog.LogOnce("AutoProBalanceThrottle", ex); }
-                        finally { proc.Dispose(); }
                     }
+
+                    if (rescueStateChanged) SaveCrashRescue();
                 }
-            });
+            }
+            catch (Exception ex) { ConditionalLog.LogOnce("ApplyAutoProBalance", ex); }
+            finally
+            {
+                foreach (var proc in processes)
+                    try { proc.Dispose(); } catch { }
+            }
+        }
+
+        private const int AutoProBalanceLoadReleaseGate = 60;
+        private const double AutoProBalanceCpuReleaseThreshold = 5.0;
+        private const int ProBalanceRecoverySamplesRequired = 2;
+
+        private void RemoveProBalanceTracking(uint pid)
+        {
+            _throttledProcesses.Remove(pid);
+            _proBalanceConsecutive.Remove(pid);
+            _proBalanceCooldowns.Remove(pid);
+            _proBalanceRecoverySamples.Remove(pid);
+            _proBalanceStartTimes.Remove(pid);
         }
 
         /// <summary>
-        /// Restaura um processo rebaixado pelo ProBalance (Normal + memory priority NORMAL).
+        /// Restaura a classe de prioridade alterada pelo ProBalance.
         /// Extraido para o Auto e o V2/V3 partilharem exatamente a mesma rotina de saida.
         /// </summary>
         private void RestoreThrottled(uint pid, string version)
@@ -5116,32 +5725,27 @@ namespace KitLugia.GUI.Services
             try
             {
                 using var proc = Process.GetProcessById((int)pid);
-                string name = proc.ProcessName.ToLower();
-
-                if (_protectedProcesses.Contains(name))
+                if (_proBalanceStartTimes.TryGetValue(pid, out var expectedStart))
                 {
-                    _throttledProcesses.Remove(pid);
-                    _proBalanceConsecutive.Remove(pid);
-                    _proBalanceCooldowns.Remove(pid);
-                    return;
+                    DateTime actualStart = proc.StartTime.ToUniversalTime();
+                    if (Math.Abs((actualStart - expectedStart).TotalSeconds) > 1)
+                    {
+                        // PID reciclado: o processo atual não pertence ao nosso estado.
+                        RemoveProBalanceTracking(pid);
+                        return;
+                    }
                 }
 
                 if (proc.PriorityClass == ProcessPriorityClass.BelowNormal)
                 {
                     proc.PriorityClass = ProcessPriorityClass.Normal;
-                    ConditionalLog.Try("ProBalanceRestore",
-                        () => Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_NORMAL));
-                    KitLugia.Core.Logger.Log($"🔼 ProBalance {version}: {name} (PID: {pid}) restaurado para Normal");
+                    KitLugia.Core.Logger.Log($"🔼 ProBalance {version}: {proc.ProcessName} (PID: {pid}) restaurado para Normal");
                 }
-                _throttledProcesses.Remove(pid);
-                _proBalanceConsecutive.Remove(pid);
-                _proBalanceCooldowns.Remove(pid);
+                RemoveProBalanceTracking(pid);
             }
             catch (Exception ex)
             {
-                _throttledProcesses.Remove(pid);
-                _proBalanceConsecutive.Remove(pid);
-                _proBalanceCooldowns.Remove(pid);
+                RemoveProBalanceTracking(pid);
                 ConditionalLog.LogOnce("ProBalanceRestoreFail", ex);
             }
         }
@@ -5553,16 +6157,50 @@ private static void RescueOrphanedBoostState()
         private const int ProBalanceCooldownSec = 30;    // 30s de cooldown antes de re-throttle do mesmo processo
         private readonly Dictionary<uint, int> _proBalanceConsecutive = new();    // PID → contagem de amostras acima do threshold
         private readonly Dictionary<uint, DateTime> _proBalanceCooldowns = new(); // PID → fim do cooldown
+        private readonly Dictionary<uint, int> _proBalanceRecoverySamples = new(); // PID → amostras abaixo do limiar de recuperação
+        private readonly Dictionary<uint, DateTime> _proBalanceStartTimes = new(); // PID → identidade da instância, evita PID reciclado
+
+        // ProBalance não precisa de um timer próprio quando o motor selecionado o
+        // desabilita. Mantém a reação de 3 s apenas enquanto a opção efetiva está ON.
+        private void RefreshProBalanceTimer()
+        {
+            if (!IsInitialized || Volatile.Read(ref _disposeStarted) != 0) return;
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+
+            void ApplyState()
+            {
+                if (Volatile.Read(ref _disposeStarted) != 0) return;
+                bool shouldRun = GamePriorityEnabled && IsCurrentEngineProBalanceEnabled();
+                if (shouldRun)
+                {
+                    if (_proBalanceTimer != null) return;
+                    _proBalanceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+                    _proBalanceTimer.Tick += ProBalanceTimerTick;
+                    _proBalanceTimer.Start();
+                }
+                else if (_proBalanceTimer != null)
+                {
+                    _proBalanceTimer.Tick -= ProBalanceTimerTick;
+                    _proBalanceTimer.Stop();
+                    _proBalanceTimer = null;
+                }
+            }
+
+            if (dispatcher.CheckAccess()) ApplyState();
+            else dispatcher.BeginInvoke((System.Action)ApplyState, DispatcherPriority.Background);
+        }
 
         // Dispatcher para o ProBalance correto baseado no motor
         private void ApplyProBalance(uint foregroundPid)
         {
+            if (!IsCurrentEngineProBalanceEnabled()) return;
 
-            if (!ProBalance)
+            if (_currentEngine == GameBoostEngine.Auto && _customEngineConfig == null)
             {
+                ApplyAutoProBalance(foregroundPid);
                 return;
             }
-            
 
             if (_customEngineConfig != null && _customEngineConfig.ProBalance)
             {
@@ -5573,13 +6211,16 @@ private static void RescueOrphanedBoostState()
             switch (_currentEngine)
             {
                 case GameBoostEngine.V1_Balanced:
-                    // V1 ORIGINAL: Não aplica ProBalance (comportamento puro)
+                    ApplyProBalanceCore(foregroundPid, 8.0, "V1");
                     break;
                 case GameBoostEngine.V2_StableFPS:
                     ApplyProBalanceV2(foregroundPid);
                     break;
                 case GameBoostEngine.V3_Extreme:
                     ApplyProBalanceV3(foregroundPid);
+                    break;
+                case GameBoostEngine.V4_ExtremePro:
+                    ApplyProBalanceCore(foregroundPid, 8.0, "V4");
                     break;
                 default:
                     // Padrão também não aplica (V1)
@@ -5614,39 +6255,45 @@ private static void RescueOrphanedBoostState()
                 {
                     var now = DateTime.UtcNow;
 
-                    // Restaura processos que saíram do foreground ou saíram de cooldown
-                    var toRestore = _throttledProcesses.Where(p => p != foregroundPid).ToList();
-                    foreach (var pid in toRestore)
+                    // Mantém o estado de contenção enquanto o processo continua a ser
+                    // candidato. O filtro anterior era invertido: restaurava TODOS os
+                    // processos de fundo a cada tick e nunca os deixava efetivamente em
+                    // BelowNormal. O foreground e os processos recuperados são liberados.
+                    foreach (var pid in _throttledProcesses.ToArray())
                     {
                         try
                         {
                             using var proc = Process.GetProcessById((int)pid);
-                            string name = proc.ProcessName.ToLower();
+                            bool mustRestore = pid == foregroundPid ||
+                                _protectedProcesses.Contains(proc.ProcessName) ||
+                                proc.PriorityClass != ProcessPriorityClass.BelowNormal;
 
-                            if (_protectedProcesses.Contains(name))
+                            if (!mustRestore)
                             {
-                                _throttledProcesses.Remove(pid);
-                                _proBalanceConsecutive.Remove(pid);
-                                _proBalanceCooldowns.Remove(pid);
-                                continue;
+                                double cpuUsage = GetProcessCpuUsage(proc);
+                                if (cpuUsage <= Math.Max(1.0, cpuThreshold * 0.6))
+                                {
+                                    _proBalanceRecoverySamples.TryGetValue(pid, out int recoveryCount);
+                                    recoveryCount++;
+                                    _proBalanceRecoverySamples[pid] = recoveryCount;
+                                    mustRestore = recoveryCount >= ProBalanceRecoverySamplesRequired;
+                                }
+                                else
+                                {
+                                    _proBalanceRecoverySamples.Remove(pid);
+                                }
                             }
 
-                            if (proc.PriorityClass == ProcessPriorityClass.BelowNormal)
+                            if (mustRestore)
                             {
-                                proc.PriorityClass = ProcessPriorityClass.Normal;
-                                ConditionalLog.Try("ProBalanceRestore",
-                                    () => Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_NORMAL));
-                                KitLugia.Core.Logger.Log($"🔼 ProBalance {version}: {name} (PID: {pid}) restaurado para Normal");
+                                RestoreThrottled(pid, version);
+                                if (pid != foregroundPid)
+                                    _proBalanceCooldowns[pid] = now.AddSeconds(ProBalanceCooldownSec);
                             }
-                            _throttledProcesses.Remove(pid);
-                            _proBalanceConsecutive.Remove(pid);
-                            _proBalanceCooldowns.Remove(pid);
                         }
                         catch (Exception ex)
                         {
-                            _throttledProcesses.Remove(pid);
-                            _proBalanceConsecutive.Remove(pid);
-                            _proBalanceCooldowns.Remove(pid);
+                            RemoveProBalanceTracking(pid);
                             ConditionalLog.LogOnce("ProBalanceRestoreFail", ex);
                         }
                     }
@@ -5658,7 +6305,8 @@ private static void RescueOrphanedBoostState()
                         try
                         {
                             uint pid = (uint)proc.Id;
-                            if (pid == foregroundPid || pid == (uint)currentProcess.Id || _throttledProcesses.Contains(pid))
+                            if (pid == foregroundPid || pid == (uint)currentProcess.Id ||
+                                _throttledProcesses.Contains(pid) || _boostTargets.ContainsKey(pid))
                                 continue;
 
                             string name = proc.ProcessName.ToLower();
@@ -5673,11 +6321,6 @@ private static void RescueOrphanedBoostState()
                             if (_proBalanceCooldowns.TryGetValue(pid, out var cooldownEnd) && now < cooldownEnd)
                                 continue;
 
-                            // Pula processos que o Firemin trimou recentemente (evita conflito duplo)
-                            if (_processProfiles.TryGetValue(name, out var prof) &&
-                                (DateTime.Now - prof.LastTrimTime).TotalSeconds < 15)
-                                continue;
-
                             double cpuUsage = GetProcessCpuUsage(proc);
 
                             if (cpuUsage > cpuThreshold)
@@ -5689,15 +6332,14 @@ private static void RescueOrphanedBoostState()
                                 _proBalanceConsecutive[pid] = count;
 
                                 // Só throttle após N amostras consecutivas
-                                if (count >= ProBalanceSamplesRequired && proc.PriorityClass >= ProcessPriorityClass.Normal)
+                                if (count >= ProBalanceSamplesRequired && proc.PriorityClass == ProcessPriorityClass.Normal)
                                 {
                                     proc.PriorityClass = ProcessPriorityClass.BelowNormal;
                                     _throttledProcesses.Add(pid);
                                     _proBalanceConsecutive.Remove(pid);
                                     _proBalanceCooldowns[pid] = now.AddSeconds(ProBalanceCooldownSec);
 
-                                    ConditionalLog.Try("ProBalanceMemoryPrio",
-                                        () => Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_VERY_LOW));KitLugia.Core.Logger.Log(
+                                    KitLugia.Core.Logger.Log(
                                         $"🔻 ProBalance {version}: {name} (PID: {pid}) throttled após {count} amostras (CPU: {cpuUsage:F1}%)");
                                     SaveCrashRescue();   // registado para o caso de crash
                                 }
@@ -5717,6 +6359,30 @@ private static void RescueOrphanedBoostState()
         }
 
 
+        private void RestoreThrottledProcessesOnly()
+        {
+            lock (_throttleLock)
+            {
+                foreach (uint pid in _throttledProcesses.ToArray())
+                {
+                    RestoreThrottled(pid, _proBalanceStartTimes.ContainsKey(pid) ? "Auto" : "Engine");
+                }
+                SaveCrashRescue();
+            }
+        }
+
+        public void RestoreConfiguredProBalanceProcesses()
+        {
+            // A opção individual do motor atual pode desligar tanto o ProBalance
+            // clássico quanto o adaptativo do Auto. Todos os PIDs contidos são nossos.
+            lock (_throttleLock)
+            {
+                foreach (uint pid in _throttledProcesses.ToArray())
+                    RestoreThrottled(pid, "GameBoost");
+                SaveCrashRescue();
+            }
+        }
+
         public void RestoreAllThrottledProcesses()
         {
             lock (_throttleLock)
@@ -5730,27 +6396,26 @@ private static void RescueOrphanedBoostState()
                 {
                     using var proc = Process.GetProcessById((int)pid);
                     string name = proc.ProcessName.ToLower();
+                    bool autoManaged = _proBalanceStartTimes.TryGetValue(pid, out var expectedStart);
+                    if (autoManaged && Math.Abs((proc.StartTime.ToUniversalTime() - expectedStart).TotalSeconds) > 1)
+                    {
+                        RemoveProBalanceTracking(pid); // PID reciclado: não tocar no processo novo.
+                        continue;
+                    }
 
                     // Restaura para Normal
                     if (proc.PriorityClass == ProcessPriorityClass.BelowNormal)
                     {
                         proc.PriorityClass = ProcessPriorityClass.Normal;
 
-                        // Restaura thread memory priority
-                        try
-                        {
-                            Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_NORMAL);
-                        }
-                        catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-
                         KitLugia.Core.Logger.Log($"🔼 ProBalance Global: {name} (PID: {pid}) restaurado para Normal");
                         restaurados++; naoRestaurados--;
                     }
-                    _throttledProcesses.Remove(pid);
+                    RemoveProBalanceTracking(pid);
                 }
                 catch
                 {
-                    _throttledProcesses.Remove(pid);
+                    RemoveProBalanceTracking(pid);
                 }
             }
 
@@ -5781,18 +6446,25 @@ private static void RescueOrphanedBoostState()
         // Helper: estima uso de CPU de um processo (CORRIGIDO: usa delta entre amostras)
         private double GetProcessCpuUsage(Process proc)
         {
+            long creationTicks = 0;
+            try { creationTicks = proc.StartTime.ToUniversalTime().Ticks; }
+            catch { /* alguns processos protegidos não expõem StartTime */ }
+            return GetProcessCpuUsage(proc, new ProcessInstanceKey(proc.Id, creationTicks));
+        }
+
+        private double GetProcessCpuUsage(Process proc, ProcessInstanceKey instanceKey)
+        {
             try
             {
-                int pid = proc.Id;
                 var now = DateTime.Now;
                 var currentCpu = proc.TotalProcessorTime;
 
-                if (_cpuTimeCache.TryGetValue(pid, out var prev))
+                if (_cpuTimeCache.TryGetValue(instanceKey, out var prev))
                 {
                     var elapsed = (now - prev.Timestamp).TotalSeconds;
                     var cpuDelta = (currentCpu - prev.CpuTime).TotalSeconds;
 
-                    _cpuTimeCache[pid] = (now, currentCpu);
+                    _cpuTimeCache[instanceKey] = (now, currentCpu);
 
                     if (elapsed > 0 && cpuDelta >= 0)
                     {
@@ -5801,7 +6473,7 @@ private static void RescueOrphanedBoostState()
                 }
                 else
                 {
-                    _cpuTimeCache[pid] = (now, currentCpu);
+                    _cpuTimeCache[instanceKey] = (now, currentCpu);
                 }
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -5818,7 +6490,8 @@ private static void RescueOrphanedBoostState()
             }
 
             // GLOBAL: ThreadEfficiencyMode via pid (não precisa de handle)
-            Win32Api.SetThreadEfficiencyForAllThreads(pid, true);
+            if (_threadEfficiencyOff.TryRemove(pid, out _))
+                Win32Api.SetThreadEfficiencyForAllThreads(pid, true);
             Win32Api.RestoreTimerResolution();
 
             // PROCESS-LEVEL: Prioridade, I/O, Page, GameClassInfo, EcoQoS
@@ -5893,9 +6566,15 @@ private static void RescueOrphanedBoostState()
             {
                 try
                 {
-                    if (ProBalance && GamePriorityEnabled && _currentBoostedPid != 0)
+                    if (GamePriorityEnabled)
                     {
-                        ApplyProBalance(_currentBoostedPid);
+                        uint foregroundPid = _currentBoostedPid;
+                        IntPtr foregroundWindow = Win32Api.GetForegroundWindow();
+                        if (foregroundWindow != IntPtr.Zero)
+                            Win32Api.GetWindowThreadProcessId(foregroundWindow, out foregroundPid);
+
+                        if (IsCurrentEngineProBalanceEnabled())
+                            ApplyProBalance(foregroundPid);
                     }
                 }
                 catch (Exception ex) { Logger.LogWarning("ProBalanceTimerTick", ex.Message); }
@@ -5920,6 +6599,17 @@ private static void RescueOrphanedBoostState()
         {
             try
             {
+                bool hadLifecycle = _gameBoostInitialized || _winEventHook != IntPtr.Zero ||
+                    _foregroundCheckTimer != null || _proBalanceTimer != null ||
+                    !_boostTargets.IsEmpty || _throttledProcesses.Count > 0;
+
+                // Fecha a porta primeiro: callbacks do hook ja enfileirados e ticks
+                // que ainda estejam no ThreadPool nao podem iniciar outro ciclo.
+                _gamePriorityEnabled = false;
+                _gameBoostInitialized = false;
+                RestoreGameBoostPowerPlan();
+                if (!hadLifecycle) return;
+
                 if (_useWinEventHook && _winEventHook != IntPtr.Zero)
                 {
                     Win32Api.UnhookWinEvent(_winEventHook);
@@ -5954,6 +6644,14 @@ private static void RescueOrphanedBoostState()
                 RestoreAllThrottledProcesses();
                 RevertNetworkBoost();
 
+                lock (_throttleLock)
+                {
+                    _proBalanceConsecutive.Clear();
+                    _proBalanceCooldowns.Clear();
+                    _proBalanceRecoverySamples.Clear();
+                    _proBalanceStartTimes.Clear();
+                }
+
                 // O estado em disco tambem tem de sair: sem isto o resgate de arranque
                 // tentaria restaurar PIDs velhos no proximo start.
                 ClearCrashRescueFile();
@@ -5963,8 +6661,9 @@ private static void RescueOrphanedBoostState()
 
                 // Limpa referências
                 _lastForegroundHwnd = IntPtr.Zero;
+                _lastBoostTime = DateTime.MinValue;
 
-                KitLugia.Core.Logger.Log("🎮 GameBoost desativado (SetWinEventHook Kernel Hook)");
+                KitLugia.Core.Logger.Log("🎮 GameBoost desativado (hook/timers encerrados e prioridades restauradas)");
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
         }
@@ -5987,6 +6686,20 @@ private static void RescueOrphanedBoostState()
             // uso, e sim por tamanho da standby + memoria realmente livre. Fica na
             // assinatura para nao quebrar o call site.
             _ = systemUsagePercent;
+
+            // Recalcula a partir da RAM física instalada em cada ciclo do monitor.
+            // Assim, valores salvos por versões antigas ou alteração de hardware não
+            // deixam os limites presos a uma capacidade anterior.
+            ApplyIslcAutoTuning();
+
+            // Se já existe um purge em curso, esse é o motivo prioritário do skip.
+            // Não reserva a guarda aqui (os demais filtros ainda podem retornar),
+            // apenas evita reportar "standby vazia" enquanto a task anterior trabalha.
+            if (Volatile.Read(ref _isPurgingStandby) != 0)
+            {
+                IslcLastSkipReason = "purge anterior em andamento";
+                return;
+            }
 
             // Le as duas grandezas com a metrica do recurso. Falha de API nao e
             // "standby vazia": nesse caso aborta (purgar sem ler seria decidir no escuro).
@@ -6053,10 +6766,10 @@ private static void RescueOrphanedBoostState()
                     return;
                 }
 
-                if (IslcRespectForeground && Win32Api.GetForegroundWindow() != IntPtr.Zero)
+                if (IslcRespectForeground && IsKitLugiaForeground())
                 {
-                    IslcLastSkipReason = "app em primeiro plano";
-                    KitLugia.Core.Logger.LogOnce("islc|skip|foreground", "🧹 Standby: limpeza nao executada - app em primeiro plano (desmarque \"Nao limpar com app em foco\" para permitir)", 900);
+                    IslcLastSkipReason = "KitLugia em primeiro plano";
+                    KitLugia.Core.Logger.LogOnce("islc|skip|foreground", "🧹 Standby: limpeza pausada porque o KitLugia está em primeiro plano.", 900);
                     return;
                 }
 
@@ -6143,6 +6856,20 @@ private static void RescueOrphanedBoostState()
             }
         }
 
+        private static bool IsKitLugiaForeground()
+        {
+            IntPtr foregroundWindow = Win32Api.GetForegroundWindow();
+            if (foregroundWindow == IntPtr.Zero) return false;
+
+            Win32Api.GetWindowThreadProcessId(foregroundWindow, out uint foregroundPid);
+            return ShouldPauseStandbyPurge(true, foregroundPid, (uint)Environment.ProcessId);
+        }
+
+        // Regra pura para o harness: uma janela de jogo/app em foco não deve bloquear
+        // a limpeza ISLC quando os dois limiares de pressão de memória foram atingidos.
+        private static bool ShouldPauseStandbyPurge(bool respectForeground, uint foregroundPid, uint kitPid)
+            => respectForeground && foregroundPid != 0 && foregroundPid == kitPid;
+
         private bool IsTaskbarWindow(IntPtr hwnd)
         {
             if (!Win32Api.IsWindowVisible(hwnd)) return false;
@@ -6163,65 +6890,77 @@ private static void RescueOrphanedBoostState()
             return false;
         }
 
-        private void CleanRamNow()
+        private bool CleanRamNow()
         {
+            if (System.Threading.Interlocked.CompareExchange(ref _memoryCleanBusy, 1, 0) != 0)
+                return false;
+
             try
             {
-                // Handle stutter backoff
-                if (_stutterBackoffCycles > 0)
-                {
-                    _stutterBackoffCycles--;
-                    return;
-                }
-
-
                 System.Threading.Tasks.Task.Run(() =>
                 {
                     try
                     {
                         Stopwatch sw = Stopwatch.StartNew();
-                        int before = GetMemoryUsagePercent();
+                        bool beforeMeasured = MemoryOptimizer.TryGetMemoryStats(out var beforeStats, out int beforeError);
                         var result = MemoryOptimizer.Optimize(SelectedCleaningMode);
-                        int after = GetMemoryUsagePercent();
+                        bool afterMeasured = MemoryOptimizer.TryGetMemoryStats(out var afterStats, out int afterError);
                         sw.Stop();
 
                         _lastCleanDurationMs = sw.ElapsedMilliseconds;
-
-                        // If cleaning takes too long (> 800ms on a 32GB system), it might cause stutter
-                        // Adaptive learning: wait more cycles before next auto-clean
-                        if (_lastCleanDurationMs > 800)
+                        long availableDeltaMB = 0;
+                        if (beforeMeasured && afterMeasured)
                         {
-                            _stutterBackoffCycles = 3; // Skip next 3 cycles (~1.5 min)
+                            availableDeltaMB = afterStats.AvailBytes >= beforeStats.AvailBytes
+                                ? (long)((afterStats.AvailBytes - beforeStats.AvailBytes) / (1024UL * 1024UL))
+                                : -(long)((beforeStats.AvailBytes - afterStats.AvailBytes) / (1024UL * 1024UL));
                         }
+                        string memoryDelta = beforeMeasured && afterMeasured
+                            ? $"Disponivel: {beforeStats.FreeGB:F2} → {afterStats.FreeGB:F2} GB ({availableDeltaMB:+#;-#;0} MB)"
+                            : $"Medicao indisponivel (antes Win32 {beforeError}, depois Win32 {afterError})";
+                        string msg = result.Success
+                            ? $"Limpeza global concluida. {memoryDelta}. {result.Message} [{_lastCleanDurationMs}ms]"
+                            : $"Limpeza global parcial/falhou. {memoryDelta}. {result.Message} [{_lastCleanDurationMs}ms]";
 
-                        int freed = before - after;
-                        string msg = freed > 0
-                            ? $"RAM liberada! {before}% → {after}% ({freed}% liberado) [{_lastCleanDurationMs}ms]"
-                            : $"Limpeza concluída. RAM: {after}%";
+                        if (result.Success)
+                            Logger.Log($"[RAM CLEAN] {msg}");
+                        else
+                            Logger.LogWarning("Memory", $"[RAM CLEAN] {msg}");
 
                         // BeginInvoke (nao Invoke): a thread do pool nao fica presa esperando a UI,
                         // que sob carga pode demorar segundos — era um dos focos de starvation.
                         PostTrayUi(() =>
                         {
-                            UpdateTrayIcon(after);
+                            if (afterMeasured) UpdateTrayIcon(afterStats.Percent);
+
+                            KitLugia.GUI.NotificationHistoryManager.Add(
+                                "KitLugia RAM Booster", msg,
+                                result.Success ? KitLugia.GUI.Controls.NotificationType.Info : KitLugia.GUI.Controls.NotificationType.Error);
 
                             _trayIcon?.ShowBalloonTip(
                                 3000,
                                 "KitLugia RAM Booster",
                                 msg,
-                                ToolTipIcon.Info
+                                result.Success ? ToolTipIcon.Info : ToolTipIcon.Warning
                             );
                         });
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Silently ignore clean errors
+                        Logger.LogWarning("Memory", $"Falha inesperada na limpeza global: {ex.Message}");
+                    }
+                    finally
+                    {
+                        System.Threading.Interlocked.Exchange(ref _memoryCleanBusy, 0);
                     }
                 });
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                // Silently ignore clean errors
+                System.Threading.Interlocked.Exchange(ref _memoryCleanBusy, 0);
+                Logger.LogWarning("Memory", $"Nao foi possivel iniciar a limpeza global: {ex.Message}");
+                return false;
             }
         }
 
@@ -6285,6 +7024,9 @@ private static void RescueOrphanedBoostState()
 
         public void ShowMinimizedNotification()
         {
+            KitLugia.GUI.NotificationHistoryManager.Add(
+                "KitLugia", "Monitorando RAM em segundo plano. Clique duas vezes para abrir.",
+                KitLugia.GUI.Controls.NotificationType.Info);
             _trayIcon?.ShowBalloonTip(
                 2000,
                 "KitLugia",
@@ -6414,23 +7156,60 @@ private static void RescueOrphanedBoostState()
                 _sessionEndingSubscribed = false;
             }
 
-            _explorerWatchTimer?.Dispose();
-            _explorerWatchTimer = null;
-
             if (_monitorTimer != null)
             {
                 _monitorTimer.Tick -= MonitorTick;
                 _monitorTimer.Stop();
             }
 
+            try { KitLugia.Core.TaskManager.DiskIoGuard.Stop(); } catch { }
+
             StopRamLimiterTimer();
+            StopAdvancedMonitor();
+            StopExplorerWatchdog();
+
+            // Drena os três workers antes de descartar counters, caches, handles e
+            // NotifyIcon. O completion de cada ciclo é publicado antes de Task.Run.
+            System.Threading.Tasks.Task[] startupWorkers;
+            lock (_startupTasksLock)
+                startupWorkers = _startupBackgroundTasks.Where(task => !task.IsCompleted).ToArray();
+
+            var pendingWorkers = new[]
+            {
+                Volatile.Read(ref _monitorCycleTask),
+                Volatile.Read(ref _advancedMonitorCycleTask),
+                Volatile.Read(ref _ramLimiterCycleTask),
+                Volatile.Read(ref _explorerTurboTask)
+            }.Where(task => task != null && !task.IsCompleted).Cast<System.Threading.Tasks.Task>()
+             .Concat(startupWorkers).Distinct().ToArray();
+
+            if (pendingWorkers.Length > 0)
+            {
+                _ = System.Threading.Tasks.Task.WhenAll(pendingWorkers).ContinueWith(_ =>
+                {
+                    AdaptiveProcessMemoryController.Shutdown();
+                    var dispatcher = Application.Current?.Dispatcher;
+                    if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+                        dispatcher.BeginInvoke(DispatcherPriority.Send, new System.Action(DisposeCoreAfterWorkers));
+                    else
+                        DisposeCoreAfterWorkers(); // encerramento do processo já está em andamento
+                }, System.Threading.CancellationToken.None,
+                   System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+                   System.Threading.Tasks.TaskScheduler.Default);
+                return;
+            }
+
+            DisposeCoreAfterWorkers();
+        }
+
+        private void DisposeCoreAfterWorkers()
+        {
+            if (Interlocked.Exchange(ref _disposeFinalized, 1) != 0) return;
             AdaptiveProcessMemoryController.Shutdown();
-            
+
             foreach (var job in _cpuJobObjects.Values)
                 Win32Api.CloseHandle(job);
             _cpuJobObjects.Clear();
-
-            StopAdvancedMonitor();
 
             try { _cpuTotalCounter?.Dispose(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             _cpuTotalCounter = null;
@@ -6460,6 +7239,8 @@ private static void RescueOrphanedBoostState()
 
         private void SystemEvents_SessionEnding(object? sender, Microsoft.Win32.SessionEndingEventArgs e)
         {
+            try { ShutdownGameBoost(); }
+            catch (Exception ex) { KitLugia.Core.Logger.LogError("Tray.SessionEnding.GameBoost", ex.Message); }
             try { ShutdownTurboCharge(); }
             catch (Exception ex) { KitLugia.Core.Logger.LogError("Tray.SessionEnding", ex.Message); }
         }
@@ -6482,6 +7263,29 @@ private static void RescueOrphanedBoostState()
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
+
+        // Validar a identidade no mesmo handle que receberá a operação evita PID reciclado.
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(
+            IntPtr hProcess,
+            out long lpCreationTime,
+            out long lpExitTime,
+            out long lpKernelTime,
+            out long lpUserTime);
+
+        private static bool IsSameProcessInstance(IntPtr handle, Process process)
+        {
+            try
+            {
+                if (handle == IntPtr.Zero ||
+                    !GetProcessTimes(handle, out long creationFileTime, out _, out _, out _))
+                    return false;
+                long expectedTicks = process.StartTime.ToUniversalTime().Ticks;
+                long actualTicks = DateTime.FromFileTimeUtc(creationFileTime).Ticks;
+                return expectedTicks == actualTicks;
+            }
+            catch { return false; } // Sem identidade confirmada, não alterar o processo.
+        }
 
         private const uint PROCESS_ALL_ACCESS = 0x1F0FFF;
         private const uint PROCESS_QUERY_INFORMATION = 0x0400;
@@ -6657,6 +7461,7 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         public void LoadProcessLimits()
         {
+            if (Volatile.Read(ref _disposeStarted) != 0) return;
             lock (_robustnessLock)
             {
                 try
@@ -6688,7 +7493,10 @@ private static void RescueOrphanedBoostState()
                     {
                         if (Application.Current?.Dispatcher == null || Application.Current.Dispatcher.HasShutdownFinished) return;
                         Application.Current.Dispatcher.BeginInvoke(
-                            new System.Action(StartRamLimiterTimer),
+                            new System.Action(() =>
+                            {
+                                if (Volatile.Read(ref _disposeStarted) == 0) StartRamLimiterTimer();
+                            }),
                             System.Windows.Threading.DispatcherPriority.Background);
                         KitLugia.Core.Logger.Log("🔄 Timer do RAM Limiter iniciado automaticamente");
                     }
@@ -6714,6 +7522,7 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         private void StartRamLimiterTimer()
         {
+            if (Volatile.Read(ref _disposeStarted) != 0) return;
             if (_ramLimiterTimer != null) return; // Já iniciado
 
             _ramLimiterTimer = new DispatcherTimer
@@ -6748,16 +7557,23 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         private void QueueRamLimiterCycle()
         {
+            if (Volatile.Read(ref _disposeStarted) != 0) return;
             if (Interlocked.Exchange(ref _ramLimiterBusy, 1) == 1) return; // ciclo anterior ainda rodando
 
-            // Task qualificado: neste arquivo Task e ambigua com Microsoft.Win32.TaskScheduler.Task
-            // (a API do Agendador de Tarefas, usada no auto-start).
+            // Publica um completion antes de o worker começar; evita a janela em que
+            // Dispose poderia ler a task anterior enquanto o novo ciclo já executava.
+            var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
+                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _ramLimiterCycleTask, completion.Task);
             _ = System.Threading.Tasks.Task.Run(() =>
             {
                 try
                 {
+                    if (Volatile.Read(ref _disposeStarted) != 0) return;
                     ApplyProcessRamLimits();
+                    if (Volatile.Read(ref _disposeStarted) != 0) return;
                     ApplyProcessCpuLimits();
+                    if (Volatile.Read(ref _disposeStarted) != 0) return;
                     ApplyProcessEngineLimits();
                 }
                 catch (Exception ex)
@@ -6767,6 +7583,7 @@ private static void RescueOrphanedBoostState()
                 finally
                 {
                     Interlocked.Exchange(ref _ramLimiterBusy, 0);
+                    completion.TrySetResult(true);
                 }
             });
         }
@@ -6909,6 +7726,14 @@ private static void RescueOrphanedBoostState()
                 AdaptiveProcessMemoryController.RestoreProcessName(key);
                 limit.AdaptivePressureActive = false;
             }
+            if (next != ProcessRamMode.Governor && limit.WorkingSetCeilingApplied)
+            {
+                var running = Process.GetProcessesByName(key);
+                try { ReleaseWorkingSetCeilings(running, limit); }
+                finally { foreach (var process in running) try { process.Dispose(); } catch { } }
+            }
+            if (next != ProcessRamMode.Governor)
+                ClearGovernorCpuSamples(key);
             limit.DirectMode = next == ProcessRamMode.Direct;
             limit.AdaptiveMode = next == ProcessRamMode.Adaptive;
             SaveProcessLimits();
@@ -6941,47 +7766,64 @@ private static void RescueOrphanedBoostState()
         /// <summary>
         /// Remove o limite de RAM de um processo.
         /// </summary>
-        public void RemoveProcessRamLimit(string processName)
+        public bool RemoveProcessRamLimit(string processName)
         {
             string key = processName.ToLowerInvariant().Replace(".exe", "");
             AdaptiveProcessMemoryController.RestoreProcessName(key);
             if (_processRamLimits.TryGetValue(key, out var existing))
             {
                 var running = Process.GetProcessesByName(key);
+                bool restored = true;
                 try
                 {
                     if (existing.WorkingSetCeilingApplied)
-                        foreach (var process in running) ReleaseWorkingSetCeiling(process, existing);
+                        restored &= ReleaseWorkingSetCeilings(running, existing);
                     if (existing.MemPriorityApplied)
-                        ApplyMemPriority(running, Win32Api.MEMORY_PRIORITY_NORMAL);
+                    {
+                        bool priorityRestored = ApplyMemPriority(running, Win32Api.MEMORY_PRIORITY_NORMAL);
+                        existing.MemPriorityApplied = !priorityRestored;
+                        restored &= priorityRestored;
+                    }
                 }
                 finally { foreach (var process in running) try { process.Dispose(); } catch { } }
+
+                if (!restored)
+                {
+                    existing.Enabled = false;
+                    ClearGovernorCpuSamples(key);
+                    SaveProcessLimits();
+                    Logger.LogWarning("Memory", $"RAM Limiter: não foi possível restaurar todas as instâncias de '{key}'. Limite desativado e mantido para nova tentativa.");
+                    return false;
+                }
             }
             _processRamLimits.TryRemove(key, out _);
+            ClearGovernorCpuSamples(key);
             SaveProcessLimits();
+            return true;
         }
 
         /// <summary>
         /// <summary>
-        /// Calcula o threshold ISLC ideal baseado na RAM total do sistema.
-        /// Baseado nas recomendações da comunidade ISLC (WagnardSoft):
-        /// - 8GB RAM → 1024MB threshold
-        /// - 16GB RAM → 2048MB threshold  
-        /// - 32GB RAM → 4096MB threshold
-        /// - 64GB+ RAM → 8192MB threshold
-        /// Fórmula: TotalRAM / 8 (mínimo 1024MB)
+        /// Calcula o threshold ISLC baseado na RAM física total.
+        /// Fórmula: RAM total / 8, com mínimo de 1024 MB e sem teto artificial.
         /// </summary>
         public static long SuggestIslcThresholdMB()
-            => Math.Clamp((long)(GetTotalRamMB() / 8), 1024, 16384);
+            => CalculateIslcThresholdMB(GetTotalRamMB());
+
+        public static long CalculateIslcThresholdMB(long totalRamMB)
+            => Math.Max(1024, Math.Max(0, totalRamMB) / 8);
 
         /// <summary>
         /// Gate de "RAM realmente livre" (Zero+Free) também derivado da RAM total.
         /// Antes era 1024 MB fixo: numa máquina de 8 GB isso é 12% de tudo (dispara
         /// sempre), e numa de 64 GB é 1,5% (quase nunca). Total/16 mantém a
-        /// proporção: 8 GB → 512, 16 GB → 1024, 32 GB → 2048, 64 GB → 4096.
+        /// Fórmula: RAM total / 16, com mínimo de 512 MB e sem teto artificial.
         /// </summary>
         public static long SuggestIslcFreeThresholdMB()
-            => Math.Clamp((long)(GetTotalRamMB() / 16), 512, 4096);
+            => CalculateIslcFreeThresholdMB(GetTotalRamMB());
+
+        public static long CalculateIslcFreeThresholdMB(long totalRamMB)
+            => Math.Max(512, Math.Max(0, totalRamMB) / 16);
 
         /// <summary>
         /// Intervalo mínimo entre purges. Máquinas menores eram as que mais sofriam
@@ -6989,7 +7831,12 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         public static int SuggestIslcMinIntervalSeconds()
         {
-            long ramMB = GetTotalRamMB();
+            return CalculateIslcMinIntervalSeconds(GetTotalRamMB());
+        }
+
+        public static int CalculateIslcMinIntervalSeconds(long totalRamMB)
+        {
+            long ramMB = Math.Max(0, totalRamMB);
             if (ramMB <= 16 * 1024) return 60;
             if (ramMB <= 64 * 1024) return 30;
             return 15;
@@ -7008,12 +7855,13 @@ private static void RescueOrphanedBoostState()
         }
 
         /// <summary>
-        /// Aplica os limites ISLC calculados a partir da RAM (o usuário não digita nada).
-        /// No-op quando o modo automático está desligado.
+        /// Aplica sempre os limites ISLC calculados a partir da RAM instalada.
+        /// IslcAutoTune permanece como chave de compatibilidade, mas não pode mais
+        /// desativar o cálculo automático nem reativar limites manuais antigos.
         /// </summary>
         public void ApplyIslcAutoTuning()
         {
-            if (!IslcAutoTune) return;
+            IslcAutoTune = true;
             IslcThresholdMB = SuggestIslcThresholdMB();
             IslcFreeThresholdMB = SuggestIslcFreeThresholdMB();
             IslcMinIntervalSeconds = SuggestIslcMinIntervalSeconds();
@@ -7030,20 +7878,21 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         private static bool ApplyMemPriority(System.Diagnostics.Process[] processes, uint level)
         {
-            bool any = false;
+            bool allSucceeded = true;
             foreach (var proc in processes)
             {
                 IntPtr h = IntPtr.Zero;
                 try
                 {
                     h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION | 0x0200, false, proc.Id);
-                    if (h != IntPtr.Zero && SetProcessMemoryPriority(h, level))
-                        any = true;
+                    if (h == IntPtr.Zero || !IsSameProcessInstance(h, proc) ||
+                        !SetProcessMemoryPriority(h, level))
+                        allSucceeded = false;
                 }
-                catch { }
+                catch { allSucceeded = false; }
                 finally { if (h != IntPtr.Zero) CloseHandle(h); }
             }
-            return any;
+            return allSucceeded;
         }
 
         /// <summary>
@@ -7105,16 +7954,16 @@ private static void RescueOrphanedBoostState()
                     if (limit.WorkingSetCeilingApplied)
                     {
                         var vivos = Process.GetProcessesByName(limit.ProcessName);
-                        try { foreach (var p in vivos) ReleaseWorkingSetCeiling(p, limit); }
+                        try { ReleaseWorkingSetCeilings(vivos, limit); }
                         finally { foreach (var p in vivos) try { p.Dispose(); } catch { } }
-                        KitLugia.Core.Logger.Log($"🧹 RAM Limiter: '{limit.ProcessName}' desativado — teto de memória liberado.");
+                        if (!limit.WorkingSetCeilingApplied)
+                            KitLugia.Core.Logger.Log($"🧹 RAM Limiter: '{limit.ProcessName}' desativado — teto de memória liberado.");
                     }
                     if (limit.MemPriorityApplied)
                     {
                         var vivos = Process.GetProcessesByName(limit.ProcessName);
-                        try { ApplyMemPriority(vivos, Win32Api.MEMORY_PRIORITY_NORMAL); }
+                        try { limit.MemPriorityApplied = !ApplyMemPriority(vivos, Win32Api.MEMORY_PRIORITY_NORMAL); }
                         finally { foreach (var p in vivos) try { p.Dispose(); } catch { } }
-                        limit.MemPriorityApplied = false;
                     }
                     continue;
                 }
@@ -7131,6 +7980,13 @@ private static void RescueOrphanedBoostState()
                         // Processo parou: o estado do governador é da sessão anterior.
                         limit.StormBackoffLevel = 0;
                         limit.LastFaultsPerSec = 0;
+                        limit.LastFaultTotal = 0;
+                        limit.LastFaultTime = DateTime.MinValue;
+                        limit.BaselineFaultsPerSec = 0;
+                        limit.MemPriorityApplied = false;
+                        limit.WorkingSetCeilingApplied = false;
+                        limit.AdaptivePressureActive = false;
+                        ClearGovernorCpuSamples(limit.ProcessName);
                         continue;
                     }
 
@@ -7156,12 +8012,23 @@ private static void RescueOrphanedBoostState()
                     limit.IsForeground = anyForeground;
                     if (totalRamMB > limit.PeakRamMB) limit.PeakRamMB = totalRamMB;
 
+                    // Direto não usa teto de Working Set; se veio do Governador, desfaz
+                    // o teto antes de qualquer pausa por foreground.
+                    if (limit.DirectMode && limit.WorkingSetCeilingApplied)
+                        ReleaseWorkingSetCeilings(processes, limit);
+
                     // Modos Direto/Governador pausam em foreground. O Adaptativo ainda
                     // precisa passar pelo controlador para registrar a amostra e, se já
                     // havia reduzido a prioridade antes do alt-tab, restaurá-la agora.
                     // O próprio shouldDeprioritize continua exigindo !anyForeground.
                     if (anyForeground && !limit.AdaptiveMode)
                     {
+                        // Pausar não significa deixar o estado antigo preso no processo:
+                        // ao ganhar foco, devolve prioridade e teto antes de sair do ciclo.
+                        if (limit.MemPriorityApplied)
+                            limit.MemPriorityApplied = !ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL);
+                        if (limit.WorkingSetCeilingApplied)
+                            ReleaseWorkingSetCeilings(processes, limit);
                         foreach (var proc in processes) try { proc.Dispose(); } catch { }
                         continue;
                     }
@@ -7216,13 +8083,12 @@ private static void RescueOrphanedBoostState()
                     if (limit.AdaptiveMode)
                     {
                         if (limit.WorkingSetCeilingApplied)
-                            foreach (var proc in processes) ReleaseWorkingSetCeiling(proc, limit);
+                            ReleaseWorkingSetCeilings(processes, limit);
                         if (limit.MemPriorityApplied)
                         {
                             // Encerra o estado legado antes de capturar a prioridade
                             // original do modo adaptativo; evita salvar VERY_LOW como baseline.
-                            ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL);
-                            limit.MemPriorityApplied = false;
+                            limit.MemPriorityApplied = !ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL);
                         }
                         bool lowPressure = AdaptiveProcessMemoryController.IsSystemUnderLowMemoryPressure();
                         bool shouldDeprioritize = exceedsLimit && lowPressure && !anyForeground;
@@ -7275,17 +8141,22 @@ private static void RescueOrphanedBoostState()
                     }
                     else if (!exceedsLimit && limit.MemPriorityApplied)
                     {
-                        ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL);
-                        limit.MemPriorityApplied = false;
+                        limit.MemPriorityApplied = !ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_NORMAL);
                     }
 
-                    // Cooldown com backoff de storm (cada nível dobra a espera, até 8x).
+                    // Direto usa somente seu próprio intervalo configurado (mínimo 2 s).
+                    // O backoff progressivo pertence ao Governador e não pode atrasar o Direto.
+                    DateTime now = DateTime.Now;
+                    TimeSpan diretoCd = TimeSpan.FromMilliseconds(Math.Max(2000, _ramLimiterIntervalMs));
+                    bool directIntervalPassed = (now - limit.LastDirectAttemptTime) >= diretoCd;
+
+                    // Cooldown/backoff dinâmico continua exclusivo do Governador.
                     TimeSpan cooldown = GetTrimCooldown(limit);
                     if (limit.StormBackoffLevel > 0)
                         cooldown = TimeSpan.FromMilliseconds(cooldown.TotalMilliseconds * (1 << limit.StormBackoffLevel));
-                    bool cooldownPassed = (DateTime.Now - limit.LastTrimTime) >= cooldown;
+                    bool governorCooldownPassed = (now - limit.LastTrimTime) >= cooldown;
 
-                    if (exceedsLimit && cooldownPassed)
+                    if (exceedsLimit && (limit.DirectMode ? directIntervalPassed : governorCooldownPassed))
                     {
                         // ── MODO DIRETO original do KitLugia: passou do valor, limpa o grupo. ──
                         // Mantém o comportamento histórico: esvazia todas as instâncias do
@@ -7293,34 +8164,31 @@ private static void RescueOrphanedBoostState()
                         // Proteções: nunca em foreground e cooldown mínimo de 2 s.
                         if (limit.DirectMode)
                         {
-                            TimeSpan diretoCd = TimeSpan.FromMilliseconds(Math.Max(2000, _ramLimiterIntervalMs));
-                            if ((DateTime.Now - limit.LastTrimTime) >= diretoCd)
+                            // A tentativa tem relógio próprio: falha de acesso não consome o
+                            // timestamp do último trim bem-sucedido nem bloqueia retry.
+                            limit.LastDirectAttemptTime = now;
+                            var limpos = new System.Collections.Generic.HashSet<int>();
+                            foreach (var proc in processes)
                             {
-                                var limpos = new System.Collections.Generic.HashSet<int>();
-                                foreach (var proc in processes)
+                                IntPtr he = IntPtr.Zero;
+                                try
                                 {
-                                    IntPtr he = IntPtr.Zero;
-                                    try
-                                    {
-                                        he = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, false, proc.Id);
-                                        if (he != IntPtr.Zero && EmptyWorkingSet(he))
-                                            limpos.Add(proc.Id);
-                                    }
-                                    catch { }
-                                    finally { if (he != IntPtr.Zero) CloseHandle(he); }
+                                    he = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, false, proc.Id);
+                                    if (he != IntPtr.Zero && IsSameProcessInstance(he, proc) && EmptyWorkingSet(he))
+                                        limpos.Add(proc.Id);
                                 }
-                                if (!limit.MemPriorityApplied)
-                                {
-                                    if (ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_VERY_LOW))
-                                        limit.MemPriorityApplied = true;
-                                }
-                                if (limpos.Count > 0)
-                                {
-                                    limit.WorkingSetCeilingApplied = false; // direto não usa teto
-                                    LogTrimOcasional(limit, totalRamMB, limpos.Count);
-                                }
-                                limit.LastTrimTime = DateTime.Now;
+                                catch { }
+                                finally { if (he != IntPtr.Zero) CloseHandle(he); }
+                            }
+                            if (!limit.MemPriorityApplied &&
+                                ApplyMemPriority(processes, Win32Api.MEMORY_PRIORITY_VERY_LOW))
+                                limit.MemPriorityApplied = true;
+
+                            if (limpos.Count > 0)
+                            {
+                                limit.LastTrimTime = now;
                                 limit.ConsecutiveTrimCount++;
+                                LogTrimOcasional(limit, totalRamMB, limpos.Count);
                             }
                             foreach (var proc in processes) try { proc.Dispose(); } catch { }
                             continue;
@@ -7529,7 +8397,7 @@ private static void RescueOrphanedBoostState()
                         // ficaria espremido dentro do teto antigo ate o fim da sessao.
                         if (limit.WorkingSetCeilingApplied)
                         {
-                            foreach (var proc in processes) ReleaseWorkingSetCeiling(proc, limit);
+                            ReleaseWorkingSetCeilings(processes, limit);
                         }
                         if (limit.ConsecutiveTrimCount > 0)
                             limit.ConsecutiveTrimCount = 0;
@@ -7553,22 +8421,45 @@ private static void RescueOrphanedBoostState()
         /// releitura de pagina do disco: exatamente o stutter que o RAM Limiter existe para
         /// evitar. E desligar o limite na tela deixava o teto grudado ate o fim da sessao.
         /// </summary>
-        private void ReleaseWorkingSetCeiling(Process proc, ProcessRamLimit limit)
+        private static bool ReleaseWorkingSetCeiling(Process proc)
         {
             try
             {
                 IntPtr handle = OpenProcess(
                     PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
                     false, proc.Id);
-                if (handle == IntPtr.Zero) return;
+                if (handle == IntPtr.Zero) return false;
                 try
                 {
-                    if (SetProcessWorkingSetSizeEx(handle, (IntPtr)(-1), (IntPtr)(-1), 0))
-                        limit.WorkingSetCeilingApplied = false;
+                    return SetProcessWorkingSetSizeEx(handle, (IntPtr)(-1), (IntPtr)(-1), 0);
                 }
                 finally { CloseHandle(handle); }
             }
-            catch { }
+            catch { return false; }
+        }
+
+        private static bool ReleaseWorkingSetCeilings(Process[] processes, ProcessRamLimit limit)
+        {
+            if (processes.Length == 0)
+            {
+                limit.WorkingSetCeilingApplied = false;
+                return true;
+            }
+
+            bool allRestored = true;
+            foreach (var process in processes)
+                if (!ReleaseWorkingSetCeiling(process)) allRestored = false;
+
+            limit.WorkingSetCeilingApplied = !allRestored;
+            return allRestored;
+        }
+
+        private static void ClearGovernorCpuSamples(string processName)
+        {
+            string prefix = processName + ":";
+            foreach (var cacheKey in _govCpuPrev.Keys.ToArray())
+                if (cacheKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    _govCpuPrev.TryRemove(cacheKey, out _);
         }
 
         private void ApplyProcessCpuLimits()
@@ -7719,7 +8610,8 @@ private static void RescueOrphanedBoostState()
                 {
                     if (limit.IsProBalanceThrottled)
                     {
-                        RestoreEngineProcess(key);
+                        RestoreEngineProcess(limit);
+                        if (cfg?.ProBalanceMode == "HardCap") ReleaseCpuJob(key);
                         limit.IsProBalanceThrottled = false;
                         limit.ProBalanceSampleCount = 0;
                     }
@@ -7729,7 +8621,14 @@ private static void RescueOrphanedBoostState()
                 Process[] processes;
                 try { processes = Process.GetProcessesByName(limit.ProcessName); }
                 catch { continue; }
-                if (processes.Length == 0) { foreach (var p in processes) p.Dispose(); continue; }
+                if (processes.Length == 0)
+                {
+                    if (limit.IsProBalanceThrottled) RestoreEngineProcess(limit);
+                    limit.IsProBalanceThrottled = false;
+                    limit.ProBalanceSampleCount = 0;
+                    foreach (var p in processes) p.Dispose();
+                    continue;
+                }
 
                 try
                 {
@@ -7813,8 +8712,15 @@ private static void RescueOrphanedBoostState()
                                     {
                                         foreach (var proc in processes)
                                         {
-                                            try { if (proc.PriorityClass >= ProcessPriorityClass.Normal) proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-                                            try { Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_VERY_LOW); } catch { }
+                                            var baseline = CaptureEngineProcessBaseline(limit, proc);
+                                            if (baseline?.PriorityClass.HasValue == true)
+                                            {
+                                                try { if (proc.PriorityClass >= ProcessPriorityClass.Normal) proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                                            }
+                                            if (baseline?.MemoryPriority.HasValue == true)
+                                            {
+                                                try { Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_VERY_LOW); } catch { }
+                                            }
                                         }
                                         limit.IsProBalanceThrottled = true;
                                         limit.ProBalanceCooldownUntil = now.AddSeconds(ProBalanceCooldownSec);
@@ -7824,7 +8730,7 @@ private static void RescueOrphanedBoostState()
                                 }
                                 else if (limit.IsProBalanceThrottled && (now >= limit.ProBalanceCooldownUntil || !over))
                                 {
-                                    RestoreEngineProcess(key);
+                                    RestoreEngineProcess(limit);
                                     limit.IsProBalanceThrottled = false;
                                     limit.ProBalanceSampleCount = 0;
                                     KitLugia.Core.Logger.Log($"🔼 ProBalance {cfg.ProBalanceMode}: {limit.ProcessName} restaurado para Normal");
@@ -7835,7 +8741,7 @@ private static void RescueOrphanedBoostState()
                     }
                     else if (limit.IsProBalanceThrottled)
                     {
-                        RestoreEngineProcess(key);
+                        RestoreEngineProcess(limit);
                         if (cfg.ProBalanceMode == "HardCap") ReleaseCpuJob(key);
                         limit.IsProBalanceThrottled = false;
                         limit.ProBalanceSampleCount = 0;
@@ -7847,30 +8753,103 @@ private static void RescueOrphanedBoostState()
         }
 
         /// <summary>
-        /// Restaura prioridade Normal + memória Normal de um processo que estava throttled
-        /// pelo ProBalance por processo (todos os processos com aquele nome).
+        /// Captura o baseline de cada instância antes do throttle Classic. A restauração
+        /// é por PID + CreationTime e só reverte valores que ainda correspondem ao que
+        /// o ProBalance aplicou, preservando alterações manuais posteriores.
         /// </summary>
-        private void RestoreEngineProcess(string key)
+        private static ProBalanceProcessBaseline? CaptureEngineProcessBaseline(ProcessRamLimit limit, Process proc)
         {
-            try
+            lock (limit.ProBalanceBaselineLock)
             {
-                foreach (var proc in Process.GetProcesses())
+                try
                 {
+                    long creationTicks = proc.StartTime.ToUniversalTime().Ticks;
+                    if (creationTicks <= 0) return null;
+                    if (limit.ProBalanceBaselines.TryGetValue(proc.Id, out var existing))
+                    {
+                        if (existing.CreationTimeUtcTicks == creationTicks) return existing;
+                        // PID reciclado: remove apenas o baseline antigo sob o lock do limite.
+                        TryRemoveProBalanceBaseline(limit, proc.Id, existing);
+                    }
+                    ProcessPriorityClass? priority = null;
+                    uint? memoryPriority = null;
+                    try { priority = proc.PriorityClass; } catch { }
                     try
                     {
-                        if (proc.ProcessName.Equals(key, StringComparison.OrdinalIgnoreCase) ||
-                            proc.ProcessName.Equals(key + ".exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            try { if (proc.PriorityClass == ProcessPriorityClass.BelowNormal) proc.PriorityClass = ProcessPriorityClass.Normal; } catch { }
-                            try { Win32Api.SetThreadMemoryPriority(proc.Handle, Win32Api.MEMORY_PRIORITY_NORMAL); } catch { }
-                        }
+                        if (Win32Api.TryGetProcessMemoryPriority(proc.Handle, out uint value)) memoryPriority = value;
                     }
                     catch { }
-                    finally { try { proc.Dispose(); } catch { } }
+                    if (!priority.HasValue && !memoryPriority.HasValue) return null;
+                    var baseline = new ProBalanceProcessBaseline
+                    {
+                        CreationTimeUtcTicks = creationTicks,
+                        PriorityClass = priority,
+                        MemoryPriority = memoryPriority
+                    };
+                    if (limit.ProBalanceBaselines.TryAdd(proc.Id, baseline)) return baseline;
+                    return limit.ProBalanceBaselines.TryGetValue(proc.Id, out var captured) &&
+                        captured.CreationTimeUtcTicks == creationTicks ? captured : null;
+                }
+                catch (Exception ex) { ConditionalLog.LogOnce("CaptureEngineProcessBaseline", ex); return null; }
+            }
+        }
+
+        private static void RestoreEngineProcess(ProcessRamLimit limit)
+        {
+            lock (limit.ProBalanceBaselineLock)
+            {
+                foreach (var pair in limit.ProBalanceBaselines.ToArray())
+                {
+                    bool removeBaseline = false;
+                    try
+                    {
+                        using var proc = Process.GetProcessById(pair.Key);
+                        var baseline = pair.Value;
+                        if (proc.StartTime.ToUniversalTime().Ticks != baseline.CreationTimeUtcTicks)
+                        {
+                            removeBaseline = true; // PID reciclado: não tocar na nova instância.
+                            continue;
+                        }
+
+                        bool restorePending = false;
+
+                        if (baseline.PriorityClass.HasValue)
+                        {
+                            try
+                            {
+                                if (proc.PriorityClass == ProcessPriorityClass.BelowNormal)
+                                {
+                                    proc.PriorityClass = baseline.PriorityClass.Value;
+                                    if (proc.PriorityClass != baseline.PriorityClass.Value) restorePending = true;
+                                }
+                                // Se não está mais BelowNormal, outro agente/usuário mudou
+                                // a prioridade: preserva a alteração e não tenta sobrescrever.
+                            }
+                            catch { restorePending = true; }
+                        }
+                        if (baseline.MemoryPriority.HasValue)
+                        {
+                            if (!Win32Api.TryGetProcessMemoryPriority(proc.Handle, out uint currentMemoryPriority))
+                                restorePending = true;
+                            else if (currentMemoryPriority == Win32Api.MEMORY_PRIORITY_VERY_LOW)
+                            {
+                                if (!Win32Api.TrySetProcessMemoryPriority(proc.Handle, baseline.MemoryPriority.Value))
+                                    restorePending = true;
+                            }
+                            // Valor diferente de VERY_LOW indica alteração externa: preservar.
+                        }
+                        removeBaseline = !restorePending;
+                    }
+                    catch (ArgumentException) { removeBaseline = true; } // processo encerrou
+                    catch { removeBaseline = false; } // acesso transitório: manter para retry
+                    finally { if (removeBaseline) TryRemoveProBalanceBaseline(limit, pair.Key, pair.Value); }
                 }
             }
-            catch { ConditionalLog.LogOnce("RestoreEngineProcess", null); }
         }
+
+        private static bool TryRemoveProBalanceBaseline(ProcessRamLimit limit, int pid, ProBalanceProcessBaseline baseline) =>
+            ((System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<int, ProBalanceProcessBaseline>>)limit.ProBalanceBaselines)
+                .Remove(new System.Collections.Generic.KeyValuePair<int, ProBalanceProcessBaseline>(pid, baseline));
 
         /// <summary>
         /// Retorna o cooldown dinâmico baseado no comportamento do processo.
@@ -7903,8 +8882,29 @@ private static void RescueOrphanedBoostState()
         /// <summary>
         /// Inicia o monitor avançado de processos com análise comportamental
         /// </summary>
+        private void RefreshAdvancedMonitorLifecycle()
+        {
+            if (!IsInitialized || Volatile.Read(ref _disposeStarted) != 0) return;
+
+            void ApplyState()
+            {
+                if (Volatile.Read(ref _disposeStarted) != 0) return;
+                if (!_isInSafeMode && (_enableSmartAlerts || _enableBehaviorAnalysis))
+                    StartAdvancedMonitor();
+                else
+                    StopAdvancedMonitor();
+            }
+
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
+            if (dispatcher.CheckAccess()) ApplyState();
+            else dispatcher.BeginInvoke((System.Action)ApplyState, DispatcherPriority.Background);
+        }
+
         public void StartAdvancedMonitor()
         {
+            if (!IsInitialized || Volatile.Read(ref _disposeStarted) != 0 || _isInSafeMode ||
+                (!_enableSmartAlerts && !_enableBehaviorAnalysis)) return;
             if (_advancedMonitorTimer != null) return; // Já iniciado
             
             _advancedMonitorTimer = new DispatcherTimer
@@ -7922,6 +8922,7 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         public void StopAdvancedMonitor()
         {
+            if (_advancedMonitorTimer == null) return;
             _advancedMonitorTimer?.Stop();
             _advancedMonitorTimer = null;
             KitLugia.Core.Logger.Log("🔥 Monitor Avançado parado");
@@ -7932,6 +8933,7 @@ private static void RescueOrphanedBoostState()
         /// </summary>
         private void AdvancedMonitor_Tick(object? sender, EventArgs e)
         {
+            if (Volatile.Read(ref _disposeStarted) != 0 || _advancedMonitorTimer == null) return;
             // Mesmo padrao do MonitorTick e do RAM Limiter: o ciclo vai para o POOL.
             // UpdateProcessCache() faz Process.GetProcesses() (~350-400 processos) + 2
             // syscalls por processo (WorkingSet64 e TotalProcessorTime) e, a cada 5 ticks,
@@ -7939,14 +8941,22 @@ private static void RescueOrphanedBoostState()
             // do DispatcherTimer isso trava a thread de UI (e infla para segundos quando o
             // sistema esta carregado, que e exatamente quando o usuario precisa da UI).
             if (Interlocked.Exchange(ref _advancedMonitorBusy, 1) == 1) return;
+            var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
+                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _advancedMonitorCycleTask, completion.Task);
             _ = System.Threading.Tasks.Task.Run(() =>
             {
                 try
                 {
+                    if (Volatile.Read(ref _disposeStarted) != 0 || _advancedMonitorTimer == null) return;
                     UpdateSystemStats();
+                    if (Volatile.Read(ref _disposeStarted) != 0 || _advancedMonitorTimer == null) return;
                     UpdateProcessCache();
+                    if (Volatile.Read(ref _disposeStarted) != 0 || _advancedMonitorTimer == null) return;
                     AnalyzeProcessBehaviors();
+                    if (Volatile.Read(ref _disposeStarted) != 0 || _advancedMonitorTimer == null) return;
                     CheckSmartAlerts();
+                    if (Volatile.Read(ref _disposeStarted) != 0 || _advancedMonitorTimer == null) return;
                     UpdateTrayIconAdvanced();
                 }
                 catch (Exception ex)
@@ -7956,6 +8966,7 @@ private static void RescueOrphanedBoostState()
                 finally
                 {
                     Interlocked.Exchange(ref _advancedMonitorBusy, 0);
+                    completion.TrySetResult(true);
                 }
             });
         }
@@ -8019,37 +9030,48 @@ private static void RescueOrphanedBoostState()
 
                 var processes = Process.GetProcesses();
                 _activeProcessCount = 0;
-                var livePids = new System.Collections.Generic.HashSet<int>();
+                var snapshotPids = new System.Collections.Generic.HashSet<int>();
+                var currentInstancesByPid = new Dictionary<int, ProcessInstanceKey>();
 
                 foreach (var proc in processes)
                 {
                     try
                     {
+                        int processId = proc.Id;
+                        snapshotPids.Add(processId);
                         if (string.IsNullOrEmpty(proc.ProcessName)) continue;
 
                         string name = proc.ProcessName.ToLowerInvariant();
+                        long processStartTicks = 0;
+                        try { processStartTicks = proc.StartTime.ToUniversalTime().Ticks; }
+                        catch { /* processos protegidos podem não expor StartTime */ }
+                        // Sem CreationTime não existe identidade segura para um PID
+                        // reciclável. Não manter cache/alertas ambíguos para essa instância.
+                        if (processStartTicks <= 0) continue;
+                        var instanceKey = new ProcessInstanceKey(processId, processStartTicks);
                         bool isResponding = true;
                         if (sampleResponding)
                         {
                             isResponding = proc.Responding;
                         }
-                        else if (_processCache.TryGetValue(name, out var prevInfo))
+                        else if (_processCache.TryGetValue(instanceKey, out var prevInfo))
                         {
                             isResponding = prevInfo.IsResponding;
                         }
 
                         var processInfo = new ProcessInfo
                         {
-                            ProcessId = proc.Id,
+                            ProcessId = processId,
+                            ProcessStartTimeUtcTicks = processStartTicks,
                             ProcessName = name,
                             WorkingSetMB = proc.WorkingSet64 / (1024 * 1024),
                             IsResponding = isResponding,
-                            CpuUsage = GetProcessCpuUsage(proc)
+                            CpuUsage = GetProcessCpuUsage(proc, instanceKey)
                         };
 
-                        _processCache.AddOrUpdate(processInfo.ProcessName, processInfo, (_, _) => processInfo);
+                        _processCache[instanceKey] = processInfo;
                         _activeProcessCount++;
-                        livePids.Add(proc.Id);
+                        currentInstancesByPid[processId] = instanceKey;
                     }
                     catch
                     {
@@ -8061,12 +9083,26 @@ private static void RescueOrphanedBoostState()
                     }
                 }
 
-                // Poda do _cpuTimeCache (keyed por PID: sem poda, PIDs mortos
-                // acumulam para sempre). Barato: remove quem nao esta vivo.
-                foreach (var pid in _cpuTimeCache.Keys)
+                // Remove snapshots de processos encerrados. Sem esta poda, um último
+                // Working Set/CPU alto podia continuar a disparar alertas depois do exit.
+                foreach (var instanceKey in _processCache.Keys)
                 {
-                    if (!livePids.Contains(pid))
-                        _cpuTimeCache.TryRemove(pid, out _);
+                    if (!snapshotPids.Contains(instanceKey.ProcessId) ||
+                        !currentInstancesByPid.TryGetValue(instanceKey.ProcessId, out var currentKey) || currentKey != instanceKey)
+                    {
+                        _processCache.TryRemove(instanceKey, out _);
+                        _processAlerts.TryRemove(instanceKey, out _);
+                        RemoveSmartAlertCooldowns(instanceKey);
+                    }
+                }
+
+                // Poda de amostras de CPU por instância; não reutiliza baseline quando
+                // o Windows recicla um PID para outro processo.
+                foreach (var instanceKey in _cpuTimeCache.Keys)
+                {
+                    if (!snapshotPids.Contains(instanceKey.ProcessId) ||
+                        !currentInstancesByPid.TryGetValue(instanceKey.ProcessId, out var currentKey) || currentKey != instanceKey)
+                        _cpuTimeCache.TryRemove(instanceKey, out _);
                 }
 
                 // Poda conservadora dos behaviors (keyed por nome): nomes de
@@ -8086,6 +9122,12 @@ private static void RescueOrphanedBoostState()
                 KitLugia.Core.Logger.LogError("UpdateProcessCache", ex.Message);
             }
         }
+
+        private void RemoveSmartAlertCooldowns(ProcessInstanceKey instanceKey)
+        {
+            _processAlertThrottle.RemoveInstance(new ProcessAlertIdentity(instanceKey.ProcessId,
+                instanceKey.CreationTimeUtcTicks));
+        }
         
         /// <summary>
         /// Analisa comportamento dos processos ao longo do tempo
@@ -8098,10 +9140,11 @@ private static void RescueOrphanedBoostState()
             {
                 foreach (var kvp in _processCache)
                 {
-                    var processName = kvp.Key;
                     var currentInfo = kvp.Value;
+                    var processName = currentInfo.ProcessName;
+                    var instanceKey = kvp.Key;
                     
-                    var behavior = _processBehaviors.GetOrAdd(processName, _ => new ProcessBehavior
+                    var behavior = _processBehaviors.GetOrAdd(instanceKey, _ => new ProcessBehavior
                     {
                         ProcessName = processName,
                         FirstSeen = DateTime.Now,
@@ -8134,7 +9177,10 @@ private static void RescueOrphanedBoostState()
                     if (ramAnomaly || cpuAnomaly)
                     {
                         behavior.AnomalyCount++;
-                        KitLugia.Core.Logger.Log($"⚠️ Anomalia detectada: {processName} RAM:{currentInfo.WorkingSetMB}MB CPU:{currentInfo.CpuUsage:F1}%");
+                        KitLugia.Core.Logger.LogOnce(
+                            $"behavior-anomaly|{instanceKey.ProcessId}|{instanceKey.CreationTimeUtcTicks}",
+                            $"⚠️ Anomalia detectada: {processName} RAM:{currentInfo.WorkingSetMB}MB CPU:{currentInfo.CpuUsage:F1}%",
+                            heartbeatSeconds: 300, signature: "anomaly");
                     }
                 }
             }
@@ -8153,55 +9199,114 @@ private static void RescueOrphanedBoostState()
             
             try
             {
+                _processAlertThrottle.PruneExpired(DateTime.UtcNow);
                 foreach (var kvp in _processCache)
                 {
-                    var processName = kvp.Key;
                     var info = kvp.Value;
+                    var processName = info.ProcessName;
+                    var instanceKey = kvp.Key;
                     
-                    var alert = _processAlerts.GetOrAdd(processName, _ => new ProcessAlert
+                    var alert = _processAlerts.GetOrAdd(instanceKey, _ => new ProcessAlert
                     {
                         ProcessName = processName,
-                        LastAlertTime = DateTime.MinValue
+                        ProcessId = info.ProcessId,
+                        ProcessStartTimeUtcTicks = info.ProcessStartTimeUtcTicks
                     });
                     
-                    bool shouldAlert = false;
-                    string alertType = "";
+                    var requestedCategories = new List<ProcessAlertCategory>(3);
+                    string ramAlertText = string.Empty;
+                    string cpuAlertText = string.Empty;
+                    string unresponsiveAlertText = string.Empty;
                     
-                    // Alerta de RAM
-                    if (info.WorkingSetMB > _highRamThresholdMB)
+                    // Cada categoria pode ser silenciada sem desligar as demais.
+                    if (EnableRamAlerts && info.WorkingSetMB > _highRamThresholdMB)
                     {
-                        shouldAlert = true;
-                        alertType = $"RAM Alta: {info.WorkingSetMB}MB > {_highRamThresholdMB}MB";
+                        requestedCategories.Add(ProcessAlertCategory.Ram);
+                        ramAlertText = $"RAM Alta: {info.WorkingSetMB}MB > {_highRamThresholdMB}MB";
                     }
                     
-                    // Alerta de CPU
-                    if (info.CpuUsage > _highCpuThresholdPercent)
+                    // CPU precisa permanecer acima do limite por 3 amostras (~6 s).
+                    // Um pico isolado não gera som; depois do alerta, só rearma quando
+                    // o processo cai abaixo de 85% do limite (histerese), evitando
+                    // repetir o mesmo aviso a cada janela de cooldown enquanto trabalha.
+                    bool cpuAboveThreshold = EnableCpuAlerts && info.CpuUsage > _highCpuThresholdPercent;
+                    if (!EnableCpuAlerts)
                     {
-                        shouldAlert = true;
-                        alertType += (string.IsNullOrEmpty(alertType) ? "" : ", ") + $"CPU Alta: {info.CpuUsage:F1}% > {_highCpuThresholdPercent}%";
+                        alert.CpuAboveThresholdSamples = 0;
+                        alert.CpuAlertLatched = false;
+                    }
+                    else if (cpuAboveThreshold)
+                        alert.CpuAboveThresholdSamples = Math.Min(3, alert.CpuAboveThresholdSamples + 1);
+                    else if (info.CpuUsage < _highCpuThresholdPercent * 0.85)
+                    {
+                        alert.CpuAboveThresholdSamples = 0;
+                        alert.CpuAlertLatched = false;
+                    }
+
+                    bool cpuAlert = cpuAboveThreshold &&
+                                    alert.CpuAboveThresholdSamples >= 3 &&
+                                    !alert.CpuAlertLatched;
+                    if (cpuAlert)
+                    {
+                        requestedCategories.Add(ProcessAlertCategory.Cpu);
+                        cpuAlertText = $"CPU Alta sustentada: {info.CpuUsage:F1}% > {_highCpuThresholdPercent}%";
                     }
                     
                     // Processo não responsivo
-                    if (!info.IsResponding)
+                    if (EnableUnresponsiveAlerts && !info.IsResponding)
                     {
-                        shouldAlert = true;
-                        alertType += (string.IsNullOrEmpty(alertType) ? "" : ", ") + "Não Responsivo";
+                        requestedCategories.Add(ProcessAlertCategory.Unresponsive);
+                        unresponsiveAlertText = "Não Responsivo";
                     }
                     
-                    // Envia alerta se passou o cooldown (5 minutos)
-                    if (shouldAlert && DateTime.Now - alert.LastAlertTime > TimeSpan.FromMinutes(5))
+                    var nowUtc = DateTime.UtcNow;
+                    string throttleReason = string.Empty;
+                    var reservedCategories = new List<string>();
+                    bool notificationSlotAcquired = requestedCategories.Count > 0 &&
+                        _processAlertThrottle.TryReserveBatch(
+                            new ProcessAlertIdentity(instanceKey.ProcessId, instanceKey.CreationTimeUtcTicks),
+                            requestedCategories.Select(category => category.ToString()).ToArray(), nowUtc,
+                            out reservedCategories, out throttleReason);
+                    if (notificationSlotAcquired)
                     {
-                        alert.LastAlertTime = DateTime.Now;
+                        var alertParts = new List<string>(reservedCategories.Count);
+                        if (reservedCategories.Contains(nameof(ProcessAlertCategory.Ram))) alertParts.Add(ramAlertText);
+                        if (reservedCategories.Contains(nameof(ProcessAlertCategory.Cpu)))
+                        {
+                            alertParts.Add(cpuAlertText);
+                            alert.CpuAlertLatched = true;
+                        }
+                        if (reservedCategories.Contains(nameof(ProcessAlertCategory.Unresponsive))) alertParts.Add(unresponsiveAlertText);
+                        string alertType = string.Join(", ", alertParts);
                         alert.AlertCount++;
+
+                        string categoriesKey = string.Join(",", requestedCategories.Distinct()
+                            .Select(category => category.ToString()).OrderBy(value => value));
+                        KitLugia.Core.Logger.ResetLogState(
+                            $"process-alert-throttled|{instanceKey.ProcessId}|{instanceKey.CreationTimeUtcTicks}|{categoriesKey}");
                         
                         KitLugia.Core.Logger.Log($"🚨 Alerta: {processName} - {alertType}");
                         
                         // Mostra notificação no tray (se habilitado)
-                        if (_trayIcon != null && _trayIcon.Visible)
+                        string balloonText = $"{processName}: {alertType}";
+                        PostTrayUi(() =>
                         {
-                            _trayIcon.ShowBalloonTip(3000, "KitLugia Monitor", 
-                                $"{processName}: {alertType}", ToolTipIcon.Warning);
-                        }
+                            var tray = _trayIcon;
+                            KitLugia.GUI.NotificationHistoryManager.Add(
+                                "KitLugia Monitor", balloonText, KitLugia.GUI.Controls.NotificationType.Info);
+                            if (tray != null && tray.Visible)
+                            {
+                                tray.ShowBalloonTip(3000, "KitLugia Monitor", balloonText, ToolTipIcon.Warning);
+                            }
+                        });
+                    }
+                    else if (requestedCategories.Count > 0)
+                    {
+                        string categoriesKey = string.Join(",", requestedCategories.Distinct().Select(category => category.ToString()).OrderBy(value => value));
+                        KitLugia.Core.Logger.LogOnce(
+                            $"process-alert-throttled|{instanceKey.ProcessId}|{instanceKey.CreationTimeUtcTicks}|{categoriesKey}",
+                            $"[SMART ALERT] Alerta de {processName} aguardando {throttleReason}; condição continua monitorada.",
+                            heartbeatSeconds: 300, signature: throttleReason);
                     }
                 }
             }
@@ -8218,15 +9323,9 @@ private static void RescueOrphanedBoostState()
         {
             try
             {
-                if (_trayIcon == null) return;
-                
                 var ramPercent = RamUsagePercent;
                 var cpuPercent = _currentCpuUsage;
-                
-                // Ícone dinâmico baseado no uso
-                var iconText = $"RAM:{ramPercent:F0}% CPU:{cpuPercent:F0}%";
-                _trayIcon.Text = iconText;
-                
+
                 // Atualiza tooltip detalhado
                 var tooltip = $"KitLugia Monitor Avançado\n" +
                            $"RAM: {(_totalSystemRamMB - _availableRamMB)}MB / {_totalSystemRamMB}MB ({ramPercent:F1}%)\n" +
@@ -8234,7 +9333,12 @@ private static void RescueOrphanedBoostState()
                            $"Processos Ativos: {_activeProcessCount}\n" +
                            $"Limites RAM: {_processRamLimits.Count} configurados";
                            
-                _trayIcon.Text = tooltip.Length > 63 ? tooltip.Substring(0, 60) + "..." : tooltip;
+                string trayText = tooltip.Length > 63 ? tooltip.Substring(0, 60) + "..." : tooltip;
+                PostTrayUi(() =>
+                {
+                    var tray = _trayIcon;
+                    if (tray != null && tray.Visible) tray.Text = trayText;
+                });
             }
             catch (Exception ex)
             {
@@ -8635,9 +9739,19 @@ private static void RescueOrphanedBoostState()
         
 
         
+        private readonly record struct ProcessInstanceKey(int ProcessId, long CreationTimeUtcTicks);
+
+        private enum ProcessAlertCategory
+        {
+            Ram,
+            Cpu,
+            Unresponsive
+        }
+
         public class ProcessInfo
         {
             public int ProcessId { get; set; }
+            public long ProcessStartTimeUtcTicks { get; set; }
             public string ProcessName { get; set; } = "";
             public long WorkingSetMB { get; set; }
             public long VirtualMemoryMB { get; set; }
@@ -8652,6 +9766,10 @@ private static void RescueOrphanedBoostState()
         public class ProcessAlert
         {
             public string ProcessName { get; set; } = "";
+            public int ProcessId { get; set; }
+            public long ProcessStartTimeUtcTicks { get; set; }
+            public int CpuAboveThresholdSamples { get; set; }
+            public bool CpuAlertLatched { get; set; }
             public DateTime LastAlertTime { get; set; }
             public int AlertCount { get; set; }
             public string LastAlertType { get; set; } = "";
@@ -8671,6 +9789,12 @@ private static void RescueOrphanedBoostState()
             public TimeSpan TotalRuntime => LastSeen - FirstSeen;
         }
         
+        public sealed class ProBalanceProcessBaseline
+        {
+            public long CreationTimeUtcTicks { get; init; }
+            public ProcessPriorityClass? PriorityClass { get; init; }
+            public uint? MemoryPriority { get; init; }
+        }
 
         public class ProcessRamLimit
         {
@@ -8683,6 +9807,8 @@ private static void RescueOrphanedBoostState()
             public long LastKnownMB { get; set; } = 0;
             public long PeakRamMB { get; set; } = 0;
             public DateTime LastTrimTime { get; set; } = DateTime.MinValue;
+            [System.Text.Json.Serialization.JsonIgnore]
+            public DateTime LastDirectAttemptTime { get; set; } = DateTime.MinValue;
             public int ConsecutiveTrimCount { get; set; } = 0;
             /// true enquanto houver um teto de working set aplicado nos processos deste limite
             /// (precisa ser liberado quando o processo volta abaixo do limite ou o limite e desligado).
@@ -8694,6 +9820,10 @@ private static void RescueOrphanedBoostState()
             public int ProBalanceSampleCount { get; set; } = 0;          // amostras consecutivas acima do threshold
             public DateTime ProBalanceCooldownUntil { get; set; } = DateTime.MinValue; // fim do cooldown (modo Clássico)
             public bool IsProBalanceThrottled { get; set; } = false;     // throttled neste momento
+            [System.Text.Json.Serialization.JsonIgnore]
+            public System.Collections.Concurrent.ConcurrentDictionary<int, ProBalanceProcessBaseline> ProBalanceBaselines { get; } = new();
+            [System.Text.Json.Serialization.JsonIgnore]
+            public object ProBalanceBaselineLock { get; } = new();
 
             // ── Resting State Tracker ──
             // Aprende o "estado natural" do app ao longo do tempo.

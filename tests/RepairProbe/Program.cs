@@ -7,6 +7,34 @@ using KitLugia.Core;
 
 var reparos = GeneralRepairManager.GetAllRepairs();
 
+// Uso: RepairProbe --dll-probe -> inventário read-only de exports DllRegisterServer.
+int dllProbe = Array.IndexOf(args, "--dll-probe");
+if (dllProbe >= 0)
+{
+    string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+    var roots = new[] { Path.Combine(windows, "System32"), Path.Combine(windows, "SysWOW64") }
+        .Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase);
+    int inspected = 0, candidates = 0, invalid = 0;
+    foreach (string root in roots)
+    {
+        foreach (string dll in Directory.EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly))
+        {
+            inspected++;
+            try
+            {
+                if (SystemDllRegistrationRepair.ExportsDllRegisterServer(dll))
+                {
+                    candidates++;
+                    Console.WriteLine($"CANDIDATA {dll}");
+                }
+            }
+            catch { invalid++; }
+        }
+    }
+    Console.WriteLine($"DLL probe read-only: {inspected} inspecionadas; {candidates} exportam DllRegisterServer; {invalid} ilegíveis/inválidas.");
+    return candidates > 0 ? 0 : 1;
+}
+
 // Uso: RepairProbe --run "Flush DNS (Limpar Cache)"  -> executa UM reparo escolhido
 // (serve para provar que o lambda do Core não estoura; use só nomes inofensivos).
 int iRun = Array.IndexOf(args, "--run");

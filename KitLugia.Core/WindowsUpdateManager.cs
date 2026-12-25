@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.ServiceProcess;
 using Microsoft.Win32;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace KitLugia.Core
 {
@@ -29,6 +31,9 @@ namespace KitLugia.Core
 
     public static class WindowsUpdateManager
     {
+        private const string PauseSnapshotPath = @"Software\KitLugia\WindowsUpdatePauseSnapshot";
+        private static readonly string[] PauseUxNames = { "IsPaused", "PauseMax", "PauseEnd", "PauseFeatureUpdatesStartTime", "PauseFeatureUpdatesEndTime", "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime" };
+        private static readonly string[] PausePolicyNames = { "PauseFeatureUpdates", "PauseFeatureUpdatesStartTime", "PauseFeatureUpdatesEndTime", "PauseQualityUpdates", "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime" };
         public static WindowsUpdateStatus GetStatus()
         {
             var status = new WindowsUpdateStatus();
@@ -102,58 +107,69 @@ namespace KitLugia.Core
             return status;
         }
 
-        public static void PauseUpdates(int days)
+        public static (bool Success, string Message) PauseUpdates(int days)
         {
             EnsureElevated();
-            RunProcess("net", "stop wuauserv /y");
-            RunProcess("net", "stop usosvc /y");
-
-            using var ux = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings");
-            ux?.SetValue("IsPaused", 1, RegistryValueKind.DWord);
-            ux?.SetValue("PauseMax", days, RegistryValueKind.DWord);
-            ux?.SetValue("PauseEnd", DateTime.UtcNow.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            ux?.SetValue("PauseFeatureUpdatesStartTime", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            ux?.SetValue("PauseFeatureUpdatesEndTime", DateTime.UtcNow.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            ux?.SetValue("PauseQualityUpdatesStartTime", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            ux?.SetValue("PauseQualityUpdatesEndTime", DateTime.UtcNow.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-
-            using var policies = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate");
-            policies?.SetValue("PauseFeatureUpdates", 1, RegistryValueKind.DWord);
-            policies?.SetValue("PauseFeatureUpdatesStartTime", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            policies?.SetValue("PauseFeatureUpdatesEndTime", DateTime.UtcNow.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            policies?.SetValue("PauseQualityUpdates", 1, RegistryValueKind.DWord);
-            policies?.SetValue("PauseQualityUpdatesStartTime", DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-            policies?.SetValue("PauseQualityUpdatesEndTime", DateTime.UtcNow.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ"), RegistryValueKind.String);
-
-            RunProcess("net", "start wuauserv /y");
-            RunProcess("net", "start usosvc /y");
+            if (days is < 1 or > 35) return (false, "O período de pausa deve ficar entre 1 e 35 dias.");
+            return WithUpdateServicesStopped(() =>
+            {
+                try
+                {
+                    DateTime now = DateTime.UtcNow;
+                    string start = now.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    string end = now.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ");
+                    using var ux = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings");
+                    using var policies = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate");
+                    if (ux == null || policies == null) return (false, "Não foi possível abrir as chaves de pausa do Windows Update.");
+                    var uxApplied = new Dictionary<string, (object Value, RegistryValueKind Kind)>
+                    {
+                        ["IsPaused"] = (1, RegistryValueKind.DWord), ["PauseMax"] = (days, RegistryValueKind.DWord),
+                        ["PauseEnd"] = (end, RegistryValueKind.String), ["PauseFeatureUpdatesStartTime"] = (start, RegistryValueKind.String),
+                        ["PauseFeatureUpdatesEndTime"] = (end, RegistryValueKind.String), ["PauseQualityUpdatesStartTime"] = (start, RegistryValueKind.String),
+                        ["PauseQualityUpdatesEndTime"] = (end, RegistryValueKind.String)
+                    };
+                    var policyApplied = new Dictionary<string, (object Value, RegistryValueKind Kind)>
+                    {
+                        ["PauseFeatureUpdates"] = (1, RegistryValueKind.DWord), ["PauseFeatureUpdatesStartTime"] = (start, RegistryValueKind.String),
+                        ["PauseFeatureUpdatesEndTime"] = (end, RegistryValueKind.String), ["PauseQualityUpdates"] = (1, RegistryValueKind.DWord),
+                        ["PauseQualityUpdatesStartTime"] = (start, RegistryValueKind.String), ["PauseQualityUpdatesEndTime"] = (end, RegistryValueKind.String)
+                    };
+                    if (!SavePauseSnapshot(ux, policies, uxApplied, policyApplied))
+                        return (false, "Não foi possível salvar o estado anterior das preferências de pausa. Nenhuma preferência foi alterada.");
+                    foreach (var pair in uxApplied) ux.SetValue(pair.Key, pair.Value.Value, pair.Value.Kind);
+                    foreach (var pair in policyApplied) policies.SetValue(pair.Key, pair.Value.Value, pair.Value.Kind);
+                    bool verified = uxApplied.All(pair => RegistryValueKindMatches(ux, pair.Key, pair.Value.Kind) &&
+                            RegistryValueMatches(ux.GetValue(pair.Key), pair.Value.Value, pair.Value.Kind)) &&
+                        policyApplied.All(pair => RegistryValueKindMatches(policies, pair.Key, pair.Value.Kind) &&
+                            RegistryValueMatches(policies.GetValue(pair.Key), pair.Value.Value, pair.Value.Kind));
+                    return verified ? (true, $"Updates pausados por {days} dias.") : (false, "O Registro não confirmou todas as preferências de pausa.");
+                }
+                catch (Exception ex) { return (false, $"Falha ao pausar updates: {ex.Message}"); }
+            });
         }
 
-        public static void ResumeUpdates()
+        public static (bool Success, string Message) ResumeUpdates()
         {
             EnsureElevated();
-            RunProcess("net", "stop wuauserv /y");
-            RunProcess("net", "stop usosvc /y");
+            return WithUpdateServicesStopped(() =>
+            {
+                try
+                {
+                    if (TryRestorePauseSnapshot(out bool hadSnapshot, out string snapshotMessage))
+                        return (true, snapshotMessage);
+                    if (hadSnapshot) return (false, snapshotMessage);
 
-            using var ux = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings");
-            ux?.DeleteValue("IsPaused", throwOnMissingValue: false);
-            ux?.DeleteValue("PauseMax", throwOnMissingValue: false);
-            ux?.DeleteValue("PauseEnd", throwOnMissingValue: false);
-            ux?.DeleteValue("PauseFeatureUpdatesStartTime", throwOnMissingValue: false);
-            ux?.DeleteValue("PauseFeatureUpdatesEndTime", throwOnMissingValue: false);
-            ux?.DeleteValue("PauseQualityUpdatesStartTime", throwOnMissingValue: false);
-            ux?.DeleteValue("PauseQualityUpdatesEndTime", throwOnMissingValue: false);
-
-            using var policies = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate");
-            policies?.DeleteValue("PauseFeatureUpdates", throwOnMissingValue: false);
-            policies?.DeleteValue("PauseFeatureUpdatesStartTime", throwOnMissingValue: false);
-            policies?.DeleteValue("PauseFeatureUpdatesEndTime", throwOnMissingValue: false);
-            policies?.DeleteValue("PauseQualityUpdates", throwOnMissingValue: false);
-            policies?.DeleteValue("PauseQualityUpdatesStartTime", throwOnMissingValue: false);
-            policies?.DeleteValue("PauseQualityUpdatesEndTime", throwOnMissingValue: false);
-
-            RunProcess("net", "start wuauserv /y");
-            RunProcess("net", "start usosvc /y");
+                    // Compatibilidade com pausas criadas por versões antigas, que não
+                    // mantinham snapshot. Remove somente os valores conhecidos do Kit.
+                    using var ux = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", true);
+                    using var policies = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", true);
+                    foreach (string name in PauseUxNames) ux?.DeleteValue(name, throwOnMissingValue: false);
+                    foreach (string name in PausePolicyNames) policies?.DeleteValue(name, throwOnMissingValue: false);
+                    bool verified = (ux?.GetValue("IsPaused") == null) && (policies?.GetValue("PauseFeatureUpdates") == null) && (policies?.GetValue("PauseQualityUpdates") == null);
+                    return verified ? (true, "Updates retomados (fallback de compatibilidade para pausa antiga sem snapshot).") : (false, "O Registro ainda contém flags de pausa.");
+                }
+                catch (Exception ex) { return (false, $"Falha ao retomar updates: {ex.Message}"); }
+            });
         }
 
         public static void SetTargetVersion(string version, string? releaseId = null)
@@ -177,17 +193,239 @@ namespace KitLugia.Core
             policies?.DeleteValue("ProductVersion", throwOnMissingValue: false);
         }
 
-        public static void RefreshScan()
+        public static (bool Success, string Message) RefreshScan()
         {
             EnsureElevated();
-            RunProcess("UsoClient", "StartScan");
-            RunProcess("UsoClient", "RefreshSettings");
+            var scan = RunProcessChecked("UsoClient", "StartScan");
+            if (!scan.Success) return scan;
+            var refresh = RunProcessChecked("UsoClient", "RefreshSettings");
+            return refresh.Success ? (true, "Scan de updates solicitado e configurações atualizadas.") : refresh;
         }
 
-        public static void ScanInstallWait()
+        public static (bool Success, string Message) ScanInstallWait()
         {
             EnsureElevated();
-            RunProcess("UsoClient", "ScanInstallWait");
+            return RunProcessChecked("UsoClient", "ScanInstallWait");
+        }
+
+        private static (bool Success, string Message) WithUpdateServicesStopped(Func<(bool Success, string Message)> action)
+        {
+            var restart = new List<string>();
+            var failures = new List<string>();
+            string operationMessage = string.Empty;
+            try
+            {
+                foreach (string name in new[] { "wuauserv", "usosvc" })
+                {
+                    try
+                    {
+                        using var service = new ServiceController(name);
+                        if (service.Status == ServiceControllerStatus.Running)
+                        {
+                            restart.Add(name);
+                            service.Stop();
+                            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                        }
+                        else if (service.Status == ServiceControllerStatus.StopPending)
+                            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                    }
+                    catch (Exception ex) { failures.Add($"Parada de {name}: {ex.Message}"); break; }
+                }
+
+                if (failures.Count == 0)
+                {
+                    var result = action();
+                    if (!result.Success) failures.Add(result.Message);
+                    else operationMessage = result.Message;
+                }
+            }
+            catch (Exception ex) { failures.Add(ex.Message); }
+            finally
+            {
+                foreach (string name in restart)
+                {
+                    try
+                    {
+                        using var service = new ServiceController(name);
+                        if (service.Status != ServiceControllerStatus.Running)
+                        {
+                            service.Start();
+                            service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+                        }
+                    }
+                    catch (Exception ex) { failures.Add($"Reinício de {name}: {ex.Message}"); }
+                }
+            }
+            return failures.Count == 0 ? (true, string.IsNullOrWhiteSpace(operationMessage)
+                    ? "Operação concluída e serviços restaurados ao estado anterior."
+                    : operationMessage + " Serviços restaurados ao estado anterior.")
+                : (false, string.Join(" | ", failures));
+        }
+
+        private static bool SavePauseSnapshot(RegistryKey ux, RegistryKey policies,
+            IReadOnlyDictionary<string, (object Value, RegistryValueKind Kind)> uxApplied,
+            IReadOnlyDictionary<string, (object Value, RegistryValueKind Kind)> policyApplied)
+        {
+            try
+            {
+                using var root = Registry.CurrentUser.CreateSubKey(PauseSnapshotPath);
+                if (root == null) return false;
+                if (Convert.ToInt32(root.GetValue("Complete", 0)) == 1) return true; // preserva o primeiro baseline
+                using var uxGroup = root.CreateSubKey("UX");
+                using var policyGroup = root.CreateSubKey("Policies");
+                if (uxGroup == null || policyGroup == null) return false;
+                if (!SaveRegistryKeySnapshot(ux, uxGroup, uxApplied) ||
+                    !SaveRegistryKeySnapshot(policies, policyGroup, policyApplied))
+                    return false;
+                root.SetValue("Version", 1, RegistryValueKind.DWord);
+                root.SetValue("Complete", 1, RegistryValueKind.DWord);
+                return Convert.ToInt32(root.GetValue("Complete", 0)) == 1;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("WindowsUpdate", $"Falha ao salvar baseline das preferências de pausa: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool SaveRegistryKeySnapshot(RegistryKey source, RegistryKey group,
+            IReadOnlyDictionary<string, (object Value, RegistryValueKind Kind)> appliedValues)
+        {
+            using var original = group.CreateSubKey("Original");
+            using var applied = group.CreateSubKey("Applied");
+            if (original == null || applied == null) return false;
+            foreach (var pair in appliedValues)
+            {
+                object? originalValue = source.GetValue(pair.Key, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                bool present = originalValue != null;
+                original.SetValue("Present_" + pair.Key, present ? 1 : 0, RegistryValueKind.DWord);
+                if (present)
+                {
+                    RegistryValueKind originalKind = source.GetValueKind(pair.Key);
+                    original.SetValue("Kind_" + pair.Key, (int)originalKind, RegistryValueKind.DWord);
+                    original.SetValue(pair.Key, originalValue!, originalKind);
+                }
+                applied.SetValue("Kind_" + pair.Key, (int)pair.Value.Kind, RegistryValueKind.DWord);
+                applied.SetValue(pair.Key, pair.Value.Value, pair.Value.Kind);
+            }
+            return true;
+        }
+
+        private static bool TryRestorePauseSnapshot(out bool hadSnapshot, out string message)
+        {
+            hadSnapshot = false;
+            message = string.Empty;
+            try
+            {
+                using var root = Registry.CurrentUser.OpenSubKey(PauseSnapshotPath, writable: true);
+                if (root == null) return false;
+                hadSnapshot = true;
+                if (Convert.ToInt32(root.GetValue("Complete", 0)) != 1)
+                { message = "O backup das preferências de pausa está incompleto; os valores atuais foram preservados."; return false; }
+
+                using var ux = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", writable: true);
+                using var policies = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", writable: true);
+                using var uxGroup = root.OpenSubKey("UX");
+                using var policyGroup = root.OpenSubKey("Policies");
+                if (ux == null || policies == null || uxGroup == null || policyGroup == null)
+                { message = "Não foi possível abrir todas as chaves necessárias para restaurar a pausa anterior."; return false; }
+
+                string uxError = string.Empty;
+                string policyError = string.Empty;
+                int uxSkipped = 0;
+                int policySkipped = 0;
+                bool uxRestored = RestoreRegistryKeySnapshot(ux, uxGroup, PauseUxNames, out uxSkipped, out uxError);
+                bool policyRestored = RestoreRegistryKeySnapshot(policies, policyGroup, PausePolicyNames, out policySkipped, out policyError);
+                if (!uxRestored || !policyRestored)
+                {
+                    message = string.Join(" | ", new[] { uxError, policyError }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    return false;
+                }
+
+                int skipped = uxSkipped + policySkipped;
+                uxGroup.Dispose();
+                policyGroup.Dispose();
+                root.DeleteSubKeyTree("UX", throwOnMissingSubKey: false);
+                root.DeleteSubKeyTree("Policies", throwOnMissingSubKey: false);
+                root.DeleteValue("Complete", throwOnMissingValue: false);
+                root.DeleteValue("Version", throwOnMissingValue: false);
+                message = skipped == 0
+                    ? "Preferências de pausa anteriores restauradas."
+                    : $"Preferências anteriores restauradas; {skipped} valor(es) alterado(s) externamente foram preservados.";
+                return true;
+            }
+            catch (Exception ex) { message = ex.Message; return false; }
+        }
+
+        private static bool RestoreRegistryKeySnapshot(RegistryKey target, RegistryKey group,
+            IReadOnlyList<string> names, out int skipped, out string error)
+        {
+            skipped = 0;
+            error = string.Empty;
+            using var original = group.OpenSubKey("Original");
+            using var applied = group.OpenSubKey("Applied");
+            if (original == null || applied == null) { error = "Snapshot de Registro incompleto."; return false; }
+            try
+            {
+                foreach (string name in names)
+                {
+                    object? expected = applied.GetValue(name);
+                    if (expected == null) { error = $"Snapshot sem valor aplicado: {name}."; return false; }
+                    var expectedKind = (RegistryValueKind)Convert.ToInt32(applied.GetValue("Kind_" + name, (int)RegistryValueKind.String));
+                    if (!RegistryValueKindMatches(target, name, expectedKind) ||
+                        !RegistryValueMatches(target.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames), expected, expectedKind))
+                    { skipped++; continue; } // valor modificado pelo usuário/Windows depois da pausa
+
+                    bool wasPresent = Convert.ToInt32(original.GetValue("Present_" + name, 0)) == 1;
+                    if (wasPresent)
+                    {
+                        object? originalValue = original.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                        var originalKind = (RegistryValueKind)Convert.ToInt32(original.GetValue("Kind_" + name, (int)RegistryValueKind.String));
+                        if (originalValue == null) { error = $"Snapshot sem valor original: {name}."; return false; }
+                        target.SetValue(name, originalValue, originalKind);
+                        if (!RegistryValueMatches(target.GetValue(name), originalValue, originalKind))
+                        { error = $"Falha ao confirmar restauração de {name}."; return false; }
+                    }
+                    else
+                    {
+                        target.DeleteValue(name, throwOnMissingValue: false);
+                        if (target.GetValue(name) != null) { error = $"Falha ao remover {name}."; return false; }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
+        }
+
+        private static bool RegistryValueMatches(object? actual, object? expected, RegistryValueKind kind)
+        {
+            if (actual == null || expected == null) return actual == expected;
+            try
+            {
+                return kind switch
+                {
+                    RegistryValueKind.DWord or RegistryValueKind.QWord => Convert.ToInt64(actual) == Convert.ToInt64(expected),
+                    RegistryValueKind.Binary => actual is byte[] a && expected is byte[] e && a.SequenceEqual(e),
+                    RegistryValueKind.MultiString => actual is string[] a && expected is string[] e && a.SequenceEqual(e, StringComparer.Ordinal),
+                    RegistryValueKind.String or RegistryValueKind.ExpandString => string.Equals(Convert.ToString(actual), Convert.ToString(expected), StringComparison.Ordinal),
+                    _ => Equals(actual, expected)
+                };
+            }
+            catch { return false; }
+        }
+
+        private static bool RegistryValueKindMatches(RegistryKey key, string name, RegistryValueKind expectedKind)
+        {
+            try { return key.GetValueKind(name) == expectedKind; }
+            catch { return false; }
+        }
+
+        private static (bool Success, string Message) RunProcessChecked(string file, string args)
+        {
+            var (exitCode, output, error) = ProcessRunner.Run(file, args, 30000);
+            if (exitCode != 0)
+                return (false, $"{file} {args} falhou (código {exitCode}): {error} {output}".Trim());
+            return (true, string.IsNullOrWhiteSpace(output) ? $"{file} concluído." : output.Trim());
         }
 
         private static void EnsureElevated()
@@ -200,27 +438,13 @@ namespace KitLugia.Core
 
         private static void RunProcess(string file, string args)
         {
-            try
-            {
-                using var proc = Process.Start(new ProcessStartInfo(file, args)
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
-                proc?.WaitForExit(30000);
-            }
-            catch { }
+            var result = RunProcessChecked(file, args);
+            if (!result.Success) Logger.LogWarning("WindowsUpdate", result.Message);
         }
 
         public static async System.Threading.Tasks.Task RunProcessAsync(string file, string args, int timeoutMs = 30000)
         {
-            await System.Threading.Tasks.Task.Run(() =>
-            {
-                try
-                {
-                    using var proc = Process.Start(new ProcessStartInfo(file, args)
-                    { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
-                    proc?.WaitForExit(timeoutMs);
-                }
-                catch { }
-            });
+            await System.Threading.Tasks.Task.Run(() => ProcessRunner.Run(file, args, timeoutMs));
         }
     }
 }

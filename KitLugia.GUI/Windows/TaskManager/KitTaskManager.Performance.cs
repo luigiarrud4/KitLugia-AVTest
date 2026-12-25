@@ -183,12 +183,12 @@ namespace KitLugia.GUI.Windows.TaskManager
 
                     // ── Métricas VIVAS por adaptador de GPU ──
                     // PDH: engines (3D/Copy/Encode/Decode) + VRAM em uso, casados pelo LUID.
-                    // nvidia-smi: temperatura (throttle de 2s dentro do próprio Core).
+                    // D3DKMT: temperatura principal do adaptador; nvidia-smi é fallback.
                     try
                     {
                         var liveByLuid = GpuMonitor.GetAdapterLive();
                         var snap = _hwGpusSnapshot;
-                        var temps = GpuMetrics.GetNvidiaSmi();
+                        IReadOnlyList<GpuMetrics.SmiRowPublic>? fallbackTemps = null;
                         var map = new Dictionary<int, GpuAdapterLive>();
                         for (int gi = 0; gi < snap.Length; gi++)
                         {
@@ -204,12 +204,21 @@ namespace KitLugia.GUI.Windows.TaskManager
                                 lv.TotalCommittedBytes = src.TotalCommittedBytes;
                                 has = true;
                             }
-                            foreach (var sm in temps)
+                            if (GpuTemperatureReader.TryRead(a.LuidLow, unchecked((int)a.LuidHigh), out double nativeTemp))
                             {
-                                if (!GpuMetrics.NamesMatch(sm.Name, a.Name)) continue;
-                                lv.TemperatureC = sm.TemperatureC;
-                                if (lv.TemperatureC >= 0) has = true;
-                                break;
+                                lv.TemperatureC = nativeTemp;
+                                has = true;
+                            }
+                            else
+                            {
+                                fallbackTemps ??= GpuMetrics.GetNvidiaSmi();
+                                foreach (var sm in fallbackTemps)
+                                {
+                                    if (!GpuMetrics.NamesMatch(sm.Name, a.Name)) continue;
+                                    lv.TemperatureC = sm.TemperatureC;
+                                    if (lv.TemperatureC >= 0) has = true;
+                                    break;
+                                }
                             }
                             if (has) map[gi] = lv;
                         }
@@ -697,7 +706,7 @@ namespace KitLugia.GUI.Windows.TaskManager
                     _perfGpuDedRun = AddLiveLine("Memória da GPU dedicada:");
                     _perfGpuSharedRun = AddLiveLine("Memória da GPU compartilhada:");
                     _perfGpuTotalRun = AddLiveLine("Memória da GPU (total):");
-                    // Temperatura VIVA (nvidia-smi; AMD/Intel não expõem)
+                    // Temperatura VIVA (D3DKMT universal para drivers compatíveis; nvidia-smi fallback)
                     _perfGpuTempRun = AddLiveLine("Temperatura:");
                     // ── DADOS ESTÁTICOS ──
                     StaticRow("Versão do driver:", g.DriverVersion);
@@ -1187,7 +1196,18 @@ namespace KitLugia.GUI.Windows.TaskManager
             SetMetricText(TxtGpuUsage, _lastGpuPct >= 0 ? $"{_lastGpuPct:F0}%" : "N/A", _lastGpuPct >= 0 ? GetHeatColor(_lastGpuPct, 70, 90) : _brushGray);
             // TMOG: frequência/temperatura/potência agora vêm do snapshot coletado no worker
             SetMetricText(TxtCpuFreq, s.FreqMhz > 0 ? $"{s.FreqMhz / 1000.0:F2} GHz" : "—", _brushGray);
-            SetMetricText(TxtCpuTemp, s.TempC >= 0 ? $"{s.TempC:F0} °C" : "—", s.TempC >= 0 ? GetHeatColor((float)s.TempC, 75, 90) : _brushGray);
+            var cpuTempHealth = NativeMetricsHelper.CpuTemperatureHealth;
+            bool cpuTempUnchanged = cpuTempHealth == CpuTemperatureHealthState.Unchanged;
+            bool cpuTempAvailable = s.TempC >= 0 && cpuTempHealth != CpuTemperatureHealthState.Unavailable;
+            SetMetricText(TxtCpuTemp,
+                cpuTempAvailable ? $"{s.TempC:F0} °C{(cpuTempUnchanged ? " · N/D" : "")}" : "N/D",
+                cpuTempAvailable && !cpuTempUnchanged ? GetHeatColor((float)s.TempC, 75, 90) : _brushGray);
+            if (TxtCpuTemp != null)
+                TxtCpuTemp.ToolTip = cpuTempUnchanged
+                    ? "Sem variação na leitura por pelo menos 45 segundos. O valor é preservado, mas a fonte pode estar fixa ou sem atualização."
+                    : cpuTempAvailable
+                        ? "Temperatura obtida pela zona térmica disponibilizada pelo firmware."
+                        : "Fonte de temperatura indisponível.";
             SetMetricText(TxtCpuPower, s.PowerW >= 0 ? $"{s.PowerW:F1} W" : "—", s.PowerW >= 0 ? GetHeatColor((float)s.PowerW, 45, 80) : _brushGray);
             ChartNetText = FormatBytesSpeed(netMB * 1024 * 1024);
 

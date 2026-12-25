@@ -39,6 +39,7 @@ class Lab
     static int Main(string[] argv)
     {
         bool phase2 = argv.Contains("--phase2");
+        bool logicOnly = argv.Contains("--logic-only");
         _log.Init();
 
         Console.WriteLine("TrayIslcLab - exercita o purge de standby do TrayIconService");
@@ -82,7 +83,17 @@ class Lab
         int exit = 1;
         try
         {
-            exit = RunScenarios(phase2);
+            if (logicOnly)
+            {
+                RunForegroundLogicScenarios();
+                RunTimerResolutionLeaseScenarios();
+                exit = 0;
+            }
+            else
+            {
+                exit = RunScenarios(phase2);
+                if (exit == 0) RunTimerResolutionLeaseScenarios();
+            }
         }
         catch (Exception ex)
         {
@@ -100,6 +111,49 @@ class Lab
         Console.WriteLine($"log completo: {_log.Path}");
         Environment.Exit(_fail == 0 ? 0 : 1);
         return _fail == 0 ? 0 : 1;
+    }
+
+    static void RunTimerResolutionLeaseScenarios()
+    {
+        const string gameOwner = "Harness.GameBoost";
+        const string tweakOwner = "Tweaks.TimerResolution";
+        try
+        {
+            var gameAcquire = KitLugia.Core.SystemTweaks.AcquireTimerResolution(gameOwner);
+            Check("T1 GameBoost adquire timer", gameAcquire.Success, gameAcquire.Message);
+
+            var tweakAcquire = KitLugia.Core.SystemTweaks.AcquireTimerResolution(tweakOwner);
+            Check("T2 Tweaks compartilha a solicitacao ativa", tweakAcquire.Success, tweakAcquire.Message);
+            Check("T2 owner Tweaks aparece ativo", KitLugia.Core.SystemTweaks.IsTimerResolutionOptimized());
+
+            var gameRelease = KitLugia.Core.SystemTweaks.ReleaseTimerResolution(gameOwner);
+            Check("T3 liberar GameBoost nao desativa Tweaks", gameRelease.Success &&
+                  KitLugia.Core.SystemTweaks.IsTimerResolutionOptimized(), gameRelease.Message);
+
+            var tweakRelease = KitLugia.Core.SystemTweaks.ReleaseTimerResolution(tweakOwner);
+            Check("T4 ultimo owner libera a solicitacao", tweakRelease.Success &&
+                  !KitLugia.Core.SystemTweaks.IsTimerResolutionOptimized(), tweakRelease.Message);
+        }
+        finally
+        {
+            KitLugia.Core.SystemTweaks.ReleaseTimerResolution(gameOwner);
+            KitLugia.Core.SystemTweaks.ReleaseTimerResolution(tweakOwner);
+        }
+    }
+
+    static void RunForegroundLogicScenarios()
+    {
+        var method = typeof(TrayIconService).GetMethod("ShouldPauseStandbyPurge",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Check("F1 helper de foreground encontrado", method != null);
+        if (method == null) return;
+
+        bool kitEmFoco = (bool)method.Invoke(null, new object[] { true, 123u, 123u });
+        bool jogoEmFoco = (bool)method.Invoke(null, new object[] { true, 456u, 123u });
+        bool opcaoDesligada = (bool)method.Invoke(null, new object[] { false, 123u, 123u });
+        Check("F2 janela do Kit em foco pausa", kitEmFoco, $"resultado={kitEmFoco}");
+        Check("F3 jogo/app em foco nao bloqueia o ISLC", !jogoEmFoco, $"resultado={jogoEmFoco}");
+        Check("F4 opcao desligada nunca pausa", !opcaoDesligada, $"resultado={opcaoDesligada}");
     }
 
     static int RunScenarios(bool phase2)
@@ -219,20 +273,22 @@ class Lab
             Check("S4 o motivo cita o intervalo",
                   svc.IslcLastSkipReason.Contains("intervalo"), $"'{svc.IslcLastSkipReason}'");
 
-            // ---- S5: foreground ----
-            svc.IslcMinIntervalSeconds = 0;
-            svc.IslcRespectForeground = true;
-            bool temFoco = GetForegroundWindow() != IntPtr.Zero;
-            svc.IslcCleanCount = 0;
-            svc.IslcLastSkipReason = "";
-            inv(50);
-            Check("S5 foreground bloqueia", !temFoco || svc.IslcCleanCount == 0,
-                  $"foco={temFoco}, count={svc.IslcCleanCount}, motivo='{svc.IslcLastSkipReason}'");
+            // ---- S5: foreground do Kit pausa; jogo/app em foco continua elegivel ----
+            var shouldPause = t.GetMethod("ShouldPauseStandbyPurge", BindingFlags.NonPublic | BindingFlags.Static);
+            Check("S5 helper de foreground encontrado", shouldPause != null);
+            if (shouldPause != null)
+            {
+                bool kitEmFoco = (bool)shouldPause.Invoke(null, new object[] { true, 123u, 123u });
+                bool jogoEmFoco = (bool)shouldPause.Invoke(null, new object[] { true, 456u, 123u });
+                bool opcaoDesligada = (bool)shouldPause.Invoke(null, new object[] { false, 123u, 123u });
+                Check("S5 janela do Kit em foco pausa", kitEmFoco, $"resultado={kitEmFoco}");
+                Check("S5 jogo/app em foco nao bloqueia o ISLC", !jogoEmFoco, $"resultado={jogoEmFoco}");
+                Check("S5 opcao desligada nunca pausa", !opcaoDesligada, $"resultado={opcaoDesligada}");
+            }
 
             // ---- S6: guarda de reentrancia (G10) ----
-            // IslcRespectForeground = false de proposito: com foreground ligado o
-            // filtro de foreground dispara ANTES da guarda e o teste passaria sem
-            // exercitar a guarda (foi exatamente o que aconteceu na 1a rodada).
+            // IslcRespectForeground = false de proposito: isola a guarda de reentrancia
+            // sem depender de qual janela esta em primeiro plano durante o harness.
             svc.IslcRespectForeground = false;
             var fPurging = t.GetField("_isPurgingStandby", BindingFlags.NonPublic | BindingFlags.Instance);
             if (fPurging != null)
@@ -367,9 +423,6 @@ class Lab
     }
     [DllImport("ntdll.dll")]
     static extern int NtQuerySystemInformation(int c, IntPtr p, int l, out int r);
-    [DllImport("user32.dll")]
-    static extern IntPtr GetForegroundWindow();
-
     static MLI Read()
     {
         int sz = Marshal.SizeOf<MLI>();

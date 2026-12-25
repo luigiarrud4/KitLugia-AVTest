@@ -182,7 +182,7 @@ namespace KitLugia.GUI.Pages
                 new("Bing Search", "Desativa busca Bing no menu Iniciar.", "Privacidade e Telemetria", "SystemTweaks",
                     () => SystemTweaks.IsBingDisabled(),
                     () => { SystemTweaks.ApplyBingTweak(); return true; },
-                    () => { SystemTweaks.RevertRegistryValue(@"HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"); return true; }),
+                    () => { SystemTweaks.EnableWebSearch(); return true; }),
 
                 new("Telemetria (DiagTrack)", "Desativa o serviço de telemetria Connected User Experiences.", "Privacidade e Telemetria", "SystemTweaks",
                     () => SystemTweaks.IsDiagTrackDisabled(),
@@ -429,7 +429,7 @@ namespace KitLugia.GUI.Pages
                 new("Windows Defender", "Desativa Windows Defender via política de grupo.", "Serviços do Windows", "SystemTweaks",
                     () => SystemTweaks.IsMSDefenderDisabled(),
                     () => { SystemTweaks.DisableMSDefender(); return true; },
-                    () => { SystemTweaks.EnableMSDefender(); return true; }),
+                    () => SystemTweaks.EnableMSDefender().Success),
 
                 new("OneDrive", "Desinstala o OneDrive completamente do sistema.", "Serviços do Windows", "SystemTweaks",
                     () => SystemTweaks.IsOneDriveUninstalled(),

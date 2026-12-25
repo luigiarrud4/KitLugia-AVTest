@@ -125,6 +125,38 @@ internal static class Program
         Console.WriteLine("=== gbengine - verificacao por knob (V1 / V2 / V3 / V4 / Auto) ===");
 
         var svc = new TrayIconService();
+        Console.WriteLine("\n--- ProBalance opcional por motor ---");
+        var proBalanceGetter = typeof(TrayIconService).GetMethod(nameof(TrayIconService.IsCurrentEngineProBalanceEnabled))!;
+        var proBalanceFields = new (TrayIconService.GameBoostEngine Engine, string Field, bool Default)[]
+        {
+            (TrayIconService.GameBoostEngine.Auto, "_proBalanceAutoEnabled", true),
+            (TrayIconService.GameBoostEngine.V1_Balanced, "_proBalanceV1Enabled", false),
+            (TrayIconService.GameBoostEngine.V2_StableFPS, "_proBalanceV2Enabled", true),
+            (TrayIconService.GameBoostEngine.V3_Extreme, "_proBalanceV3Enabled", true),
+            (TrayIconService.GameBoostEngine.V4_ExtremePro, "_proBalanceV4Enabled", false),
+        };
+        var previousEngine = TrayIconService.CurrentEngine;
+        foreach (var item in proBalanceFields)
+        {
+            var field = typeof(TrayIconService).GetField(item.Field, PRIV)!;
+            bool original = (bool)field.GetValue(svc)!;
+            TrayIconService.SetEngine(item.Engine);
+            field.SetValue(svc, item.Default);
+            Check($"{item.Engine}: preferência inicial independente", (bool)proBalanceGetter.Invoke(svc, null)! == item.Default,
+                $"default={(bool)proBalanceGetter.Invoke(svc, null)!}");
+            field.SetValue(svc, !item.Default);
+            Check($"{item.Engine}: pode desligar/ligar individualmente", (bool)proBalanceGetter.Invoke(svc, null)! == !item.Default,
+                $"alterado={!item.Default}");
+            field.SetValue(svc, original);
+        }
+        var customConfig = new CustomEngineConfig { ProBalance = false };
+        TrayIconService.SetCustomEngine(customConfig);
+        Check("Personalizado: ProBalance desligado", !(bool)proBalanceGetter.Invoke(svc, null)!, "false");
+        customConfig.ProBalance = true;
+        Check("Personalizado: ProBalance pode ser ligado", (bool)proBalanceGetter.Invoke(svc, null)!, "true");
+        TrayIconService.ClearCustomEngine();
+        TrayIconService.SetEngine(previousEngine);
+
         var fOriginais = typeof(TrayIconService).GetField("_originalPriorities", PRIV)!;
         var mPromote = typeof(TrayIconService).GetMethod("PromoteBoost", PRIV)!;
         var mModern = typeof(TrayIconService).GetMethod("ApplyBoostModern", PRIV)!;

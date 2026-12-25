@@ -83,6 +83,20 @@ internal static class Program
             KitLugia.Core.MemoryOptimizer.CleaningMode.Leve,
             new KitLugia.Core.MemoryOptimizer.AdvancedCleaningSettings(WorkingSet: false));
         Check(!disabledOptionsResult.Success, "nenhuma operacao habilitada retorna falha explicita (sem falso sucesso)");
+        var defaultCleaningSettings = new KitLugia.Core.MemoryOptimizer.AdvancedCleaningSettings();
+        Check(defaultCleaningSettings.WorkingSet && defaultCleaningSettings.SystemFileCache &&
+              defaultCleaningSettings.StandbyPriority0 && defaultCleaningSettings.CombineLists,
+              "preset seguro inclui Working Set, cache, standby prioridade 0 e combine");
+        Check(defaultCleaningSettings.RegistryCache && defaultCleaningSettings.ModifiedFileCache &&
+              !defaultCleaningSettings.StandbyList && !defaultCleaningSettings.ModifiedList,
+              "preset padrão inclui Registry/Modified File Cache sem purgar standby completa ou Modified List");
+        var memoryOptimizerType = typeof(KitLugia.Core.MemoryOptimizer);
+        var fileCacheClass = memoryOptimizerType.GetField("SystemFileCacheInformationEx", BindingFlags.NonPublic | BindingFlags.Static);
+        var registryCacheClass = memoryOptimizerType.GetField("SystemRegistryReconciliationInformation", BindingFlags.NonPublic | BindingFlags.Static);
+        Check(fileCacheClass?.GetRawConstantValue() is int fileCacheValue && fileCacheValue == 81,
+              "System File Cache usa SystemFileCacheInformationEx (classe nativa 81)");
+        Check(registryCacheClass?.GetRawConstantValue() is int registryCacheValue && registryCacheValue == 155,
+              "Registry Cache usa SystemRegistryReconciliationInformation (classe nativa 155)");
         var cacheInfoType = typeof(KitLugia.Core.MemoryOptimizer).GetNestedType("SYSTEM_FILECACHE_INFORMATION", BindingFlags.NonPublic);
         Check(cacheInfoType != null && System.Runtime.InteropServices.Marshal.SizeOf(cacheInfoType) == (IntPtr.Size == 8 ? 64 : 36),
               "SYSTEM_FILECACHE_INFORMATION respeita SIZE_T/alinhamento nativo da arquitetura");

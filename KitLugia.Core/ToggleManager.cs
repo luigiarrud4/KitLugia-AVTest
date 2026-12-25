@@ -251,13 +251,15 @@ namespace KitLugia.Core
             {
                 if (enable)
                 {
-                    OOShutUpManager.ApplyPreset(OOShutUpManager.PrivacyLevel.Recommended);
-                    Logger.Log("Modo privacidade recomendado ativado");
+                    var result = OOShutUpManager.ApplyPreset(OOShutUpManager.PrivacyLevel.Recommended);
+                    if (!result.Success) throw new InvalidOperationException(result.Message);
+                    Logger.Log(result.Message);
                 }
                 else
                 {
-                    OOShutUpManager.RestoreDefaults();
-                    Logger.Log("Configurações de privacidade restauradas para padrão");
+                    var result = OOShutUpManager.RestoreDefaults();
+                    if (!result.Success) throw new InvalidOperationException(result.Message);
+                    Logger.Log(result.Message);
                 }
             }
             catch (Exception ex)

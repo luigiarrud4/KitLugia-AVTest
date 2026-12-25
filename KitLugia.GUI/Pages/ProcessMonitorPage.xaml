@@ -294,7 +294,7 @@
                                     <TextBlock Text="🧠 Otimização de RAM" FontSize="13" FontWeight="Bold" Foreground="White" Margin="0,0,0,10"/>
                                     <CheckBox x:Name="MemoryCompression" Content="🗜️ Compressão de RAM" Foreground="White" Margin="0,5" IsChecked="True" Checked="MemoryOptimization_Checked"/>
                                     <CheckBox x:Name="IntelligentCleanup" Content="🧹 Limpeza Inteligente" Foreground="White" Margin="0,5" IsChecked="True" Checked="MemoryOptimization_Checked"/>
-                                    <CheckBox x:Name="StandbyListOptimization" Content="💤 Otimizar Standby List" Foreground="White" Margin="0,5" Checked="MemoryOptimization_Checked"/>
+                                    <CheckBox x:Name="StandbyListOptimization" Content="💤 Purgar Standby List" Foreground="White" Margin="0,5" Checked="MemoryOptimization_Checked" ToolTip="Solicita ao Windows a purga da Standby List usando a API nativa e informa falhas de privilégio; não suspende o computador."/>
                                 </StackPanel>
                             </Border>
 
@@ -302,9 +302,9 @@
                             <Border Background="#2D2D30" CornerRadius="5" Padding="15">
                                 <StackPanel>
                                     <TextBlock Text="🤖 Detecção Automática" FontSize="13" FontWeight="Bold" Foreground="White" Margin="0,0,0,10"/>
-                                    <CheckBox x:Name="AutoDetectSteam" Content="🎮 Detectar Steam (downloads/atualizações)" Foreground="White" Margin="0,5" IsChecked="True" Checked="AutoDetection_Checked"/>
-                                    <CheckBox x:Name="AutoDetectEpic" Content="🎮 Detectar Epic Games (downloads/atualizações)" Foreground="White" Margin="0,5" IsChecked="True" Checked="AutoDetection_Checked"/>
-                                    <CheckBox x:Name="AutoDetectHighNetwork" Content="📡 Alta atividade de rede = Ultra modo" Foreground="White" Margin="0,5" IsChecked="True" Checked="AutoDetection_Checked"/>
+                                    <CheckBox x:Name="AutoDetectSteam" Content="🎮 Detectar Steam (downloads/atualizações)" Foreground="White" Margin="0,5" IsChecked="True" Checked="AutoDetection_Checked" Unchecked="AutoDetection_Unchecked"/>
+                                    <CheckBox x:Name="AutoDetectEpic" Content="🎮 Detectar Epic Games (downloads/atualizações)" Foreground="White" Margin="0,5" IsChecked="True" Checked="AutoDetection_Checked" Unchecked="AutoDetection_Unchecked"/>
+                                    <CheckBox x:Name="AutoDetectHighNetwork" Content="📡 Alta atividade de rede = Ultra modo" Foreground="White" Margin="0,5" IsChecked="True" Checked="AutoDetection_Checked" Unchecked="AutoDetection_Unchecked"/>
                                 </StackPanel>
                             </Border>
                         </StackPanel>

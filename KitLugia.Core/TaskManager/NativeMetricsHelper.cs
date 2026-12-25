@@ -505,6 +505,17 @@ namespace KitLugia.Core.TaskManager
 
         private static IntPtr _thermalQuery, _thermalCounter;
         private static bool _thermalTried;
+        private static readonly object _thermalLock = new();
+        private static readonly CpuTemperatureHealthTracker _cpuTemperatureHealth = new();
+
+        /// <summary>Estado de atualização da última leitura térmica da CPU.</summary>
+        public static CpuTemperatureHealthState CpuTemperatureHealth => _cpuTemperatureHealth.State;
+
+        private static double? TrackCpuTemperature(double? value)
+        {
+            _cpuTemperatureHealth.Observe(value, DateTime.UtcNow);
+            return value;
+        }
 
         // CPU package power (W) — paridade TMOG "CPU Power": o provider RAPL expõe
         // ENERGIA CUMULATIVA (nanojoules desde boot; PKG+PP0 == _Total confirmado).
@@ -590,48 +601,51 @@ namespace KitLugia.Core.TaskManager
         /// <summary>Temperatura CPU via PDH Thermal Zone (Kelvin→°C); null = sensor indisponível.</summary>
         public static double? GetCpuTemperatureC()
         {
-            try
+            lock (_thermalLock)
             {
-                if (!_thermalTried)
+                try
                 {
-                    _thermalTried = true;
-                    if (PdhOpenQueryW(null, 0, out _thermalQuery) == 0)
+                    if (!_thermalTried)
                     {
-                        // O nome do objeto/contador é LOCALIZADO no banco do PDH — o caminho
-                        // em inglês puro falha no pt-BR (typeperf: "nenhum contador válido").
-                        // 1º candidato = mapeado via Perflib (vale p/ qualquer idioma).
-                        string obj = LocalizePerfName("Thermal Zone Information");
-                        string ctr = LocalizePerfName("Temperature");
-                        string[] wildcards =
+                        _thermalTried = true;
+                        if (PdhOpenQueryW(null, 0, out _thermalQuery) == 0)
                         {
-                            $@"\{obj}(*)\{ctr}",                            // locale atual (Perflib)
-                            @"\Thermal Zone Information(*)\Temperature",    // inglês direto
-                            @"\Informações de Zona Termal(*)\Temperatura",  // pt-BR conhecido
-                        };
-                        foreach (var wildcard in wildcards)
-                        {
-                            uint len = 0;
-                            PdhExpandWildCardPathW(null, wildcard, null, ref len, 0);
-                            if (len <= 1) continue;
-                            var sb = new System.Text.StringBuilder((int)len);
-                            if (PdhExpandWildCardPathW(null, wildcard, sb, ref len, 0) != 0) continue;
-                            var first = sb.ToString().Split('\0', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                            if (string.IsNullOrEmpty(first)) continue;
-                            if (PdhAddCounterW(_thermalQuery, first, 0, out _thermalCounter) == 0 && _thermalCounter != IntPtr.Zero)
-                                break; // caminho expandido já é localizado
-                            _thermalCounter = IntPtr.Zero;
+                            // O nome do objeto/contador é LOCALIZADO no banco do PDH — o caminho
+                            // em inglês puro falha no pt-BR (typeperf: "nenhum contador válido").
+                            // 1º candidato = mapeado via Perflib (vale p/ qualquer idioma).
+                            string obj = LocalizePerfName("Thermal Zone Information");
+                            string ctr = LocalizePerfName("Temperature");
+                            string[] wildcards =
+                            {
+                                $@"\{obj}(*)\{ctr}",                            // locale atual (Perflib)
+                                @"\Thermal Zone Information(*)\Temperature",    // inglês direto
+                                @"\Informações de Zona Termal(*)\Temperatura",  // pt-BR conhecido
+                            };
+                            foreach (var wildcard in wildcards)
+                            {
+                                uint len = 0;
+                                PdhExpandWildCardPathW(null, wildcard, null, ref len, 0);
+                                if (len <= 1) continue;
+                                var sb = new System.Text.StringBuilder((int)len);
+                                if (PdhExpandWildCardPathW(null, wildcard, sb, ref len, 0) != 0) continue;
+                                var first = sb.ToString().Split('\0', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                                if (string.IsNullOrEmpty(first)) continue;
+                                if (PdhAddCounterW(_thermalQuery, first, 0, out _thermalCounter) == 0 && _thermalCounter != IntPtr.Zero)
+                                    break; // caminho expandido já é localizado
+                                _thermalCounter = IntPtr.Zero;
+                            }
                         }
+                        if (_thermalCounter != IntPtr.Zero) PdhCollectQueryData(_thermalQuery);
                     }
-                    if (_thermalCounter != IntPtr.Zero) PdhCollectQueryData(_thermalQuery);
+                    if (_thermalCounter == IntPtr.Zero) return TrackCpuTemperature(null);
+                    if (PdhCollectQueryData(_thermalQuery) != 0) return TrackCpuTemperature(null);
+                    if (PdhGetFormattedCounterValue(_thermalCounter, PDH_FMT_DOUBLE, IntPtr.Zero, out var v) != 0) return TrackCpuTemperature(null);
+                    if (v.DoubleValue < 0 || v.DoubleValue > 1000) return TrackCpuTemperature(null);
+                    double c = v.DoubleValue > 200 ? v.DoubleValue - 273.15 : v.DoubleValue; // Kelvin → °C
+                    return TrackCpuTemperature(c);
                 }
-                if (_thermalCounter == IntPtr.Zero) return null;
-                if (PdhCollectQueryData(_thermalQuery) != 0) return null;
-                if (PdhGetFormattedCounterValue(_thermalCounter, PDH_FMT_DOUBLE, IntPtr.Zero, out var v) != 0) return null;
-                if (v.DoubleValue < 0 || v.DoubleValue > 1000) return null;
-                double c = v.DoubleValue > 200 ? v.DoubleValue - 273.15 : v.DoubleValue; // Kelvin → °C
-                return c;
+                catch { return TrackCpuTemperature(null); }
             }
-            catch { return null; }
         }
 
         [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

@@ -154,7 +154,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Registry Cache (0x40)" FontWeight="SemiBold" FontSize="13" Foreground="White"/>
-                            <TextBlock Text="Limpeza isolada n&#xE3;o suportada por uma API est&#xE1;vel do Windows. Op&#xE7;&#xE3;o desativada." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
+                            <TextBlock Text="Solicita ao Windows a reconcilia&#xE7;&#xE3;o dos hives do Registro (Windows 8.1 ou superior). O resultado depende do sistema." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
                         </StackPanel>
                         <CheckBox x:Name="ChkRegistryCache" Grid.Column="1" Style="{StaticResource AdvancedToggle}" IsChecked="True"/>
                     </Grid>
@@ -166,7 +166,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
                             <TextBlock Text="Modified File Cache (0x80)" FontWeight="SemiBold" FontSize="13" Foreground="White"/>
-                            <TextBlock Text="N&#xE3;o h&#xE1; comando suportado para limpar esta lista isoladamente. Op&#xE7;&#xE3;o desativada." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
+                            <TextBlock Text="Solicita FlushFileBuffers nos volumes montados para gravar dados pendentes. Pode gerar I/O e falhar em volumes protegidos ou ocupados." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
                         </StackPanel>
                         <CheckBox x:Name="ChkModifiedFileCache" Grid.Column="1" Style="{StaticResource AdvancedToggle}" IsChecked="True"/>
                     </Grid>
@@ -184,8 +184,8 @@
                     
                     <TextBlock Text="Limite de Auto-Reduct (%)" FontSize="11" Foreground="#888" Margin="0,0,0,3"/>
                     <Grid Margin="0,0,0,10">
-                        <Slider x:Name="SliderAutoReductLimit" Minimum="50" Maximum="95" Value="90" TickFrequency="5" IsSnapToTickEnabled="True" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtAutoReductLimit" Text="90%" Foreground="{DynamicResource AccentColor}" FontWeight="Bold" HorizontalAlignment="Right" Margin="0,-20,0,0" FontSize="12"/>
+                        <Slider x:Name="SliderAutoReductLimit" Minimum="50" Maximum="95" Value="80" TickFrequency="5" IsSnapToTickEnabled="True" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TxtAutoReductLimit" Text="80%" Foreground="{DynamicResource AccentColor}" FontWeight="Bold" HorizontalAlignment="Right" Margin="0,-20,0,0" FontSize="12"/>
                     </Grid>
                     
                     <TextBlock Text="Intervalo de Auto-Reduct (segundos)" FontSize="11" Foreground="#888" Margin="0,0,0,3"/>

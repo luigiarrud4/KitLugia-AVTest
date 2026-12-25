@@ -1,264 +1,360 @@
 ﻿<Page x:Class="KitLugia.GUI.Pages.SettingsPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:controls="clr-namespace:KitLugia.GUI.Controls"
       Title="Configura&#xE7;&#xF5;es"
+      TextOptions.TextFormattingMode="Display"
+      TextOptions.TextRenderingMode="ClearType"
+      SnapsToDevicePixels="True"
+      UseLayoutRounding="True"
       TextElement.FontFamily="Segoe UI Variable Display, Segoe UI, Segoe UI Emoji, Segoe UI Symbol, Arial">
-    
+
+    <Page.Resources>
+        <!-- Botões de navegação precisam manter contraste no tema escuro, sem depender
+             do template padrão do Windows (que renderizava texto preto sem superfície). -->
+        <Style TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="#252525"/>
+            <Setter Property="Foreground" Value="#F2F2F2"/>
+            <Setter Property="BorderBrush" Value="#454545"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,7"/>
+            <Setter Property="Margin" Value="0,0,8,8"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="ButtonSurface" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ButtonSurface" Property="Background" Value="#353535"/>
+                                <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="ButtonSurface" Property="Background" Value="#1B1B1B"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="{DynamicResource AccentColor}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Page.Resources>
+
     <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="30">
-            
+        <StackPanel Margin="30" MaxWidth="980" HorizontalAlignment="Left">
+
             <!-- Header -->
-            <TextBlock Text="&#x2699;&#xFE0F; CONFIGURA&#xC7;&#xD5;ES" 
-                       FontSize="24" 
-                       FontWeight="Bold" 
+            <TextBlock Text="&#x2699;&#xFE0F; CONFIGURA&#xC7;&#xD5;ES"
+                       FontSize="24"
+                       FontWeight="Bold"
                        Margin="0,0,0,20"
                        Foreground="{DynamicResource AccentColor}"/>
-            
+
             <!-- Se&#xE7;&#xE3;o: Inicializa&#xE7;&#xE3;o -->
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
-                    <TextBlock Text="INICIALIZA&#xC7;&#xC3;O" 
-                               FontSize="13" 
-                               FontWeight="Bold" 
+                    <TextBlock Text="INICIALIZA&#xC7;&#xC3;O"
+                               FontSize="13"
+                               FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}"
-                               Margin="0,0,0,15"/>
-                    
+                               Margin="0,0,0,12"/>
+
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Registra o KitLugia para abrir junto com o Windows (chave Run do usuário). O ícone fica na bandeja ao iniciar."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Iniciar com Windows" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Inicia o Kit Lugia automaticamente" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Abre o Kit junto com o Windows." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleStartup" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}"/>
-                    </Grid>
-                    
-                    <Grid Margin="0,5">
-                        <TextBlock Text="&#x1F4C1; Fechar (X) sempre minimiza para o tray — para sair por completo use o tray &#x2192; Sair Completamente" FontSize="11" Foreground="#7CFC00" TextWrapping="Wrap"/>
-                    </Grid>
-                    
-                    <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="Anima&#xE7;&#xE3;o de Intro" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Mostrar anima&#xE7;&#xE3;o de introdu&#xE7;&#xE3;o ao abrir" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-                        </StackPanel>
-                        <CheckBox x:Name="ToggleIntroAnimation" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleStartup" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
                     </Grid>
 
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="Dura&#xE7;&#xE3;o da Intro" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock x:Name="IntroDurationText" Text="3.0 segundos" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Liga ou desliga a animação de abertura do KitLugia. A duração só vale quando a animação está ativada."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Anima&#xE7;&#xE3;o de Intro" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Mostra a anima&#xE7;&#xE3;o ao abrir o Kit." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <Slider x:Name="IntroDurationSlider" Grid.Column="1" Width="150" Minimum="1.0" Maximum="10.0" Value="3.0" TickFrequency="0.5" IsSnapToTickEnabled="True" Margin="10,0,0,0"/>
+                        <CheckBox x:Name="ToggleIntroAnimation" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
                     </Grid>
+
+                    <Grid Margin="0,5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Tempo total da animação de abertura (1 a 10 segundos). Vale apenas quando 'Animação de Intro' está ligada."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Dura&#xE7;&#xE3;o da Intro" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock x:Name="IntroDurationText" Text="3.0 segundos" FontSize="12" Foreground="#B8B8B8"/>
+                        </StackPanel>
+                        <Slider x:Name="IntroDurationSlider" Grid.Column="2" Width="150" Minimum="1.0" Maximum="10.0" Value="3.0" TickFrequency="0.5" IsSnapToTickEnabled="True" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <TextBlock Text="&#x1F4C1; Fechar (X) minimiza para a bandeja. Para sair de verdade, use o &#xED;cone da bandeja &#x2192; Sair Completamente."
+                               FontSize="11" Foreground="#7CFC00" TextWrapping="Wrap" Margin="0,8,0,0"/>
                 </StackPanel>
             </Border>
-            
+
             <!-- Se&#xE7;&#xE3;o: M&#xF3;dulos do Kit -->
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
-                    <TextBlock Text="M&#xD3;DULOS DO KIT" 
-                               FontSize="13" 
-                               FontWeight="Bold" 
+                    <TextBlock Text="M&#xD3;DULOS DO KIT"
+                               FontSize="13"
+                               FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}"
-                               Margin="0,0,0,15"/>
-                    
+                               Margin="0,0,0,12"/>
+
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="Monitor de RAM" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Monitoramento em tempo real e limpeza autom&#xE1;tica" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Limpa a RAM automaticamente quando o uso passa do limite configurado na página de Memória/ISLC. Também é possível ajustar limite e intervalo lá."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Limpeza autom&#xE1;tica de RAM" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Limpa a RAM quando o uso passa do limite." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleRAMMonitor" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleRAMMonitor" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="GameBoost Pro: prioridade e afinidade para o jogo em primeiro plano, com ajustes de CPU e memória. As opções finas ficam na página GameBoost."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="GameBoost Pro" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Otimiza&#xE7;&#xE3;o avan&#xE7;ada para jogos" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Prioriza desempenho em jogos." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleGameBoost" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleGameBoost" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Turbo Boot: remove o atraso artificial que o Explorer aplica ao abrir os programas na inicialização."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Turbo Boot" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Ignora delay de inicializa&#xE7;&#xE3;o de apps" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Remove atrasos ao abrir programas." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleTurboBoot" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}"/>
+                        <CheckBox x:Name="ToggleTurboBoot" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Turbo Shutdown: reduz o tempo de espera para encerrar aplicativos no desligamento. Pode fechar programas sem salvar; use com atenção."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Turbo Shutdown" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Fecha apps antes de desligar" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Acelera o desligamento do Windows." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleTurboShutdown" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}"/>
+                        <CheckBox x:Name="ToggleTurboShutdown" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Standby Clean: limpa listas de standby da memória quando o Windows entra em repouso, evitando acúmulo de cache antigo."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Standby Clean" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Evita ac&#xFA;mulo de lixo no Windows" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Evita ac&#xFA;mulo de cache na mem&#xF3;ria." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleStandbyClean" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleStandbyClean" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <Grid Margin="0,5">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Turbo Explorer automático: quando o explorer.exe reinicia (login ou crash), o Kit reaplica o ajuste de visual na primeira pasta aberta. O monitor fica suspenso depois de aplicar."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Turbo Explorer autom&#xE1;tico" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Reaplica o ajuste quando o Explorer reinicia." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ToggleExplorerAutoTurbo" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <Grid Margin="0,5">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Download Boost: detecta downloads ativos e aplica o perfil de rede do GameBoost. O nível e o limiar ficam na página GameBoost."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Download Boost" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Prioriza a rede durante downloads." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ToggleDownloadBoost" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
                     </Grid>
                 </StackPanel>
             </Border>
-            
-            <!-- Se&#xE7;&#xE3;o: &#xC1;udio (anti-stutter — recupera&#xE7;&#xE3;o autom&#xE1;tica do motor de &#xE1;udio) -->
+
+            <!-- Se&#xE7;&#xE3;o: &#xC1;udio -->
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <TextBlock Text="&#xC1;UDIO"
                                FontSize="13"
                                FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}"
-                               Margin="0,0,0,15"/>
+                               Margin="0,0,0,12"/>
 
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Escuta os estalos do áudio em segundo plano (só leitura do buffer, nada é gravado). Quando o Windows confirma 2 estalos em 90s, o motor de áudio é ressincronizado sozinho."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Anti-Stutter de &#xC1;udio" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Escuta os estalos do sistema em segundo plano e ressincroniza o motor de &#xE1;udio sozinho quando eles se repetem (2 estalos confirmados pelo Windows em 90s). Nada &#xE9; gravado &#x2014; s&#xF3; leitura do buffer de sa&#xED;da."
-                                       FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Corrige estalos do &#xE1;udio automaticamente." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleAudioAntiStutter" Grid.Column="1"
+                        <CheckBox x:Name="ToggleAudioAntiStutter" Grid.Column="2"
                                   Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
                     </Grid>
 
-                    <TextBlock x:Name="TxtAudioStutterStatus" Text="" FontSize="11" Foreground="{DynamicResource TextMuted}"
-                               TextWrapping="Wrap" Margin="0,9,0,0"/>
+                    <TextBlock x:Name="TxtAudioStutterStatus" Text="" FontSize="12" Foreground="#B8B8B8"
+                               TextWrapping="Wrap" Margin="0,8,0,0"/>
                 </StackPanel>
             </Border>
 
-            <!-- Se&#xE7;&#xE3;o: Monitoramento avan&#xE7;ado (alertas e detec&#xE7;&#xE3;o) -->
+            <!-- Se&#xE7;&#xE3;o: Monitoramento avan&#xE7;ado -->
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <TextBlock Text="MONITORAMENTO AVAN&#xC7;ADO"
                                FontSize="13"
                                FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}"
-                               Margin="0,0,0,15"/>
+                               Margin="0,0,0,12"/>
 
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Alertas inteligentes: avisos na bandeja quando um processo passa do limite de RAM/CPU ou para de responder. Vem desligado; ligue só se quiser esses avisos. Não altera os toasts nem o histórico do Kit."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Alertas inteligentes" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Avisa quando um processo passa dos limites de RAM/CPU ou trava. Ative e ajuste os limites abaixo."
-                                       FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Avisa quando um app exagera em RAM ou CPU. Desligado por padrão." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleSmartAlerts" Grid.Column="1"
+                        <CheckBox x:Name="ToggleSmartAlerts" Grid.Column="2"
                                   Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"
-                                  IsChecked="True" Click="OnToggleSmartAlerts"/>
+                                  IsChecked="False" Click="OnToggleSmartAlerts"/>
                     </Grid>
 
-                    <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                            <TextBlock Text="Limiar de RAM por processo" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock x:Name="TxtHighRamStatus" Text="" FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                    <Border x:Name="AlertTypesGroup" Margin="0,12,0,0" Padding="10,8,0,6"
+                            CornerRadius="6" Background="#151515" Opacity="0.55"
+                            BorderBrush="#3A3A3A" BorderThickness="2,0,0,0">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <TextBlock Text="TIPOS DE ALERTA" FontSize="11" FontWeight="Bold" Foreground="#B8B8B8" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="TxtAlertTypesHint" Text="&#x2014; desligados enquanto 'Alertas inteligentes' estiver off"
+                                           FontSize="11" FontWeight="SemiBold" Foreground="#D9B64A"
+                                           VerticalAlignment="Center" Margin="8,0,0,0"/>
+                            </StackPanel>
+                            <Grid Margin="0,4">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <controls:InfoButton Grid.Column="0" ToolTipText="Avisa quando um processo ultrapassa o limite de RAM configurado abaixo (mínimo 512 MB). Espera de 5 minutos por processo e no máximo um balão por minuto."/>
+                                <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                                    <TextBlock Text="RAM alta por processo" FontWeight="SemiBold" Foreground="White"/>
+                                    <TextBlock Text="Avisa quando um app passa do limite de RAM." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ToggleRamAlerts" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
+                            </Grid>
+                            <!-- Limiar de RAM: so aparece quando o alerta de RAM esta ligado -->
+                            <Grid x:Name="PanelRamThreshold" Margin="40,0,0,6" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Avisar acima de" FontSize="12" Foreground="#B8B8B8" VerticalAlignment="Center"/>
+                                <TextBox x:Name="TxtHighRamThreshold" Grid.Column="1" Width="100" Margin="8,0"
+                                         Style="{StaticResource NumberInputStyle}"
+                                         VerticalAlignment="Center" TextAlignment="Right"
+                                         Text="2048" MaxLength="6"
+                                         GotKeyboardFocus="NumberBox_GotKeyboardFocus"
+                                         KeyDown="NumberBox_KeyDown"
+                                         LostFocus="TxtHighRamThreshold_LostFocus"/>
+                                <TextBlock Grid.Column="2" Text="MB por processo (m&#xED;n. 512)" FontSize="12" Foreground="#B8B8B8" VerticalAlignment="Center"/>
+                            </Grid>
+                            <Grid Margin="0,4">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <controls:InfoButton Grid.Column="0" ToolTipText="Avisa após 3 leituras seguidas acima do limite de CPU configurado abaixo (10–100%). Picos isolados são ignorados."/>
+                                <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                                    <TextBlock Text="CPU alta sustentada" FontWeight="SemiBold" Foreground="White"/>
+                                    <TextBlock Text="Avisa ap&#xF3;s 3 leituras acima do limite; picos isolados s&#xE3;o ignorados." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ToggleCpuAlerts" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
+                            </Grid>
+                            <!-- Limiar de CPU: so aparece quando o alerta de CPU esta ligado -->
+                            <Grid x:Name="PanelCpuThreshold" Margin="40,0,0,6" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Avisar acima de" FontSize="12" Foreground="#B8B8B8" VerticalAlignment="Center"/>
+                                <TextBox x:Name="TxtHighCpuThreshold" Grid.Column="1" Width="100" Margin="8,0"
+                                         Style="{StaticResource NumberInputStyle}"
+                                         VerticalAlignment="Center" TextAlignment="Right"
+                                         Text="80" MaxLength="3"
+                                         GotKeyboardFocus="NumberBox_GotKeyboardFocus"
+                                         KeyDown="NumberBox_KeyDown"
+                                         LostFocus="TxtHighCpuThreshold_LostFocus"/>
+                                <TextBlock Grid.Column="2" Text="% de CPU (10&#x2013;100)" FontSize="12" Foreground="#B8B8B8" VerticalAlignment="Center"/>
+                            </Grid>
+                            <Grid Margin="0,4">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <controls:InfoButton Grid.Column="0" ToolTipText="Avisa quando o Windows informa que a janela de um processo parou de responder. Espera de 5 minutos por processo."/>
+                                <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Processo n&#xE3;o responsivo" FontWeight="SemiBold" Foreground="White"/>
+                                    <TextBlock Text="Avisa quando um app para de responder." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ToggleUnresponsiveAlerts" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
+                            </Grid>
+                            <TextBlock Text="Cada tipo espera 5 min por processo. No máximo 1 balão por minuto no total."
+                                       FontSize="11" Foreground="#8F8F8F" Margin="0,2,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <TextBox x:Name="TxtHighRamThreshold" Grid.Column="1" Width="90"
-                                 Style="{StaticResource DarkTextBoxStyle}"
-                                 VerticalAlignment="Center" TextAlignment="Right"
-                                 Text="2048" LostFocus="TxtHighRamThreshold_LostFocus"/>
-                    </Grid>
+                    </Border>
 
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                            <TextBlock Text="Limiar de CPU por processo" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock x:Name="TxtHighCpuStatus" Text="" FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
-                        </StackPanel>
-                        <TextBox x:Name="TxtHighCpuThreshold" Grid.Column="1" Width="90"
-                                 Style="{StaticResource DarkTextBoxStyle}"
-                                 VerticalAlignment="Center" TextAlignment="Right"
-                                 Text="80" LostFocus="TxtHighCpuThreshold_LostFocus"/>
-                    </Grid>
-
-                    <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Detecção de vazamento: observa o Working Set crescendo por vários minutos e avisa/registra no log. É uma heurística — crescimento não confirma vazamento."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Detec&#xE7;&#xE3;o de vazamento" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Observa processos que crescem sem parar e avisa (consome um pouco de CPU para medir)."
-                                       FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Observa crescimento constante de mem&#xF3;ria (heur&#xED;stica)." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleAntiLeak" Grid.Column="1"
+                        <CheckBox x:Name="ToggleAntiLeak" Grid.Column="2"
                                   Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"
                                   Checked="OnToggleAntiLeak" Unchecked="OnToggleAntiLeak"/>
                     </Grid>
 
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Análise de comportamento: classifica o uso de CPU por processo (instalador, jogo, ocioso) e registra anomalias no log. Não gera balão próprio."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="An&#xE1;lise de comportamento" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Classifica padro&#xF5;es de uso de CPU por processo (instalador, jogo, ocioso) e registra no log."
-                                       FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Classifica o uso de CPU e registra anomalias no log." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleBehaviorAnalysis" Grid.Column="1"
+                        <CheckBox x:Name="ToggleBehaviorAnalysis" Grid.Column="2"
                                   Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"
-                                  IsChecked="True" Click="OnToggleBehaviorAnalysis"/>
+                                  IsChecked="False" Click="OnToggleBehaviorAnalysis"/>
                     </Grid>
 
                     <Grid Margin="0,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Assistência de foco: adia tarefas de limpeza compatíveis enquanto uma janela em tela cheia (jogo/vídeo) está em foco. Não silencia erros."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Assist&#xEA;ncia de foco" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Silencia tarefas de limpeza do kit enquanto uma janela em tela cheia est&#xE1; em foco (jogo/v&#xED;deo)."
-                                       FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Adia limpezas enquanto um jogo ou v&#xED;deo est&#xE1; em tela cheia." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleFocusAssist" Grid.Column="1"
+                        <CheckBox x:Name="ToggleFocusAssist" Grid.Column="2"
                                   Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"
                                   Checked="OnToggleFocusAssist" Unchecked="OnToggleFocusAssist"/>
                     </Grid>
@@ -268,94 +364,205 @@
             <!-- Se&#xE7;&#xE3;o: Sistema -->
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
-                    <TextBlock Text="SISTEMA" 
-                               FontSize="13" 
-                               FontWeight="Bold" 
+                    <TextBlock Text="SISTEMA"
+                               FontSize="13"
+                               FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}"
-                               Margin="0,0,0,15"/>
-                    
+                               Margin="0,0,0,12"/>
+
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Liga ou desliga os avisos (toasts) do KitLugia. Erros e progresso de tarefas continuam aparecendo; alertas da bandeja são independentes desta opção."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Notifica&#xE7;&#xF5;es" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Mostrar avisos e toasts do kit (erros e progresso sempre aparecem)" FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Mostra os avisos do Kit." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleNotifications" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleNotifications" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Grava logs mais detalhados para diagnóstico. Não altera o comportamento do Kit, só o nível de detalhe dos arquivos de log."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Log Detalhado" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Grava logs detalhados para debugging" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Grava mais detalhes para diagn&#xF3;stico." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleVerboseLogging" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}"/>
+                        <CheckBox x:Name="ToggleVerboseLogging" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
+                    </Grid>
+                    <TextBlock Text="Tarefas em segundo plano têm indicador próprio (até 20 recentes). O Centro de Notificações guarda os 50 avisos mais recentes; nada é salvo ao fechar o Kit."
+                               FontSize="11" Foreground="#8F8F8F" TextWrapping="Wrap" Margin="0,8,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Seção: Proteção de disco (I/O Guard) -->
+            <Border Style="{StaticResource SettingsCard}">
+                <StackPanel>
+                    <TextBlock Text="PROTEÇÃO DE DISCO (SSD)"
+                               FontSize="13"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource AccentColor}"
+                               Margin="0,0,0,12"/>
+
+                    <Grid Margin="0,5">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Quando um processo satura o disco (ex.: Windows Search num NVMe), o Kit o limita ao teto configurado abaixo e baixa a prioridade de I/O dele. A limitação usa ciclos curtos de pausar/retomar o processo (duty-cycle), a mesma técnica de hard throttling de ferramentas como o Process Lasso. Processos críticos do Windows, o app em primeiro plano e o próprio Kit nunca são limitados."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Limitar processos que saturam o disco" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Detecta uso alto de disco e aplica o teto abaixo. Desligado por padrão." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ToggleDiskGuard" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="OnToggleDiskGuard"/>
+                    </Grid>
+
+                    <Grid Margin="0,5">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Teto de uso de disco aplicado aos processos detectados (10 a 90%). 50% significa que o processo só usa o disco em metade de cada ciclo de 200 ms — o suficiente para continuar, sem travar o sistema. Só vale quando a opção acima está ligada."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Limite de uso do disco" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock x:Name="TxtDiskGuardStatus" Text="" FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <TextBox x:Name="TxtDiskGuardLimit" Grid.Column="2" Width="100"
+                                 Style="{StaticResource NumberInputStyle}"
+                                 VerticalAlignment="Center" TextAlignment="Right"
+                                 Text="50" MaxLength="2"
+                                 GotKeyboardFocus="NumberBox_GotKeyboardFocus"
+                                 KeyDown="NumberBox_KeyDown"
+                                 LostFocus="TxtDiskGuardLimit_LostFocus"/>
                     </Grid>
                 </StackPanel>
             </Border>
-            
+
+            <!-- Catálogo central: opções específicas continuam nas páginas proprietárias. -->
+            <Border Style="{StaticResource SettingsCard}">
+                <StackPanel>
+                    <TextBlock Text="CONFIGURA&#xC7;&#xD5;ES POR &#xC1;REA" FontSize="13" FontWeight="Bold" Foreground="{DynamicResource AccentColor}" Margin="0,0,0,8"/>
+
+                    <TextBlock Text="DESEMPENHO E MONITORAMENTO" FontSize="11" FontWeight="Bold" Foreground="#B8B8B8" Margin="0,8,0,4"/>
+                    <TextBlock Text="Memória, limites, limpeza, GameBoost, latência e diagnóstico." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <WrapPanel>
+                        <Button Content="Monitor de processos" Tag="ProcessMonitor" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Memória, ISLC e limites" Tag="TraySettings" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Limpeza avançada de RAM" Tag="AdvancedRamCleanSettings" Click="OpenSettingsArea_Click"/>
+                        <Button Content="GameBoost" Tag="GameBoost" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Otimização" Tag="Optimization" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Stutter e latência" Tag="Stutter" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Diagnóstico" Tag="Diagnostic" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Informações do sistema" Tag="SystemInfo" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Tela e monitor" Tag="Screen" Click="OpenSettingsArea_Click"/>
+                    </WrapPanel>
+
+                    <TextBlock Text="SISTEMA, REDE E SEGURANÇA" FontSize="11" FontWeight="Bold" Foreground="#B8B8B8" Margin="0,12,0,4"/>
+                    <TextBlock Text="Registro, serviços, políticas, rede e segurança." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <WrapPanel>
+                        <Button Content="Tweaks do Windows" Tag="Tweaks" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Tweaks avançados" Tag="ExmTweaks" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Todos os Tweaks" Tag="AllTweaks" Click="OpenSettingsArea_Click"/>
+                        <Button Content="WinTune" Tag="WinTune" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Windows" Tag="Windows" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Rede" Tag="Network" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Privacidade" Tag="Privacy" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Segurança" Tag="Security" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Serviços e inicialização" Tag="Services" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Boot e inicialização" Tag="Winboot" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Drivers" Tag="Drivers" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Atualizações do Windows" Tag="WindowsUpdate" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Ativação" Tag="Activation" Click="OpenSettingsArea_Click"/>
+                    </WrapPanel>
+
+                    <TextBlock Text="MANUTENÇÃO E REPARO" FontSize="11" FontWeight="Bold" Foreground="#B8B8B8" Margin="0,12,0,4"/>
+                    <TextBlock Text="Limpeza, aplicativos, integridade, ferramentas e discos." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <WrapPanel>
+                        <Button Content="Limpeza de arquivos" Tag="Storage" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Aplicativos" Tag="Apps" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Reparos" Tag="Repairs" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Integridade" Tag="Integrity" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Ferramentas" Tag="Tools" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Ferramentas avançadas" Tag="AdvancedTools" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Partições" Tag="Partitions" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Conversor de disco" Tag="DiskConverter" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Reparo BCD" Tag="BcdRepair" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Menu de contexto" Tag="ContextMenu" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Gerenciador de contexto" Tag="ContextMenuManagerPage" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Prévia do contexto" Tag="ContextMenuPreview" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Adicionar ao contexto" Tag="ContextMenuAddPage" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Desbloquear arquivos" Tag="ForceStopUnlock" Click="OpenSettingsArea_Click"/>
+                    </WrapPanel>
+
+                    <TextBlock Text="INSTALAÇÃO, MÍDIA E ATUALIZAÇÃO" FontSize="11" FontWeight="Bold" Foreground="#B8B8B8" Margin="0,12,0,4"/>
+                    <TextBlock Text="Imagens, mídia, instalação e atualização do Kit." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <WrapPanel>
+                        <Button Content="ISO Editor" Tag="IsoEditor" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Rufus" Tag="Rufus" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Servidor" Tag="Server" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Instalação rápida" Tag="QuickInstall" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Shrink" Tag="Shrink" Click="OpenSettingsArea_Click"/>
+                        <Button Content="WinPE" Tag="WinpeTools" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Hops Shrink" Tag="HopsShrink" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Reinstalação preservando dados" Tag="ReinstallPreserve" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Atualizações do Kit" Tag="Update" Click="OpenSettingsArea_Click"/>
+                    </WrapPanel>
+
+                    <TextBlock Text="INTEGRAÇÕES E RECURSOS COMPLEMENTARES" FontSize="11" FontWeight="Bold" Foreground="#B8B8B8" Margin="0,12,0,4"/>
+                    <WrapPanel>
+                        <Button Content="Mac Spoof" Tag="MacSpoof" Click="OpenSettingsArea_Click"/>
+                        <Button Content="Kit Store" Tag="StoreRemake" Click="OpenSettingsArea_Click"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
             <!-- Se&#xE7;&#xE3;o: Modo Desenvolvedor (DEBUG) -->
             <Border Style="{StaticResource SettingsCard}" BorderBrush="#FF6B00">
                 <StackPanel>
-                    <Grid Margin="0,0,0,15">
+                    <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
-                            <TextBlock Text="&#x1F41B; MODO DESENVOLVEDOR" 
-                                       FontSize="13" 
-                                       FontWeight="Bold" 
+                            <TextBlock Text="&#x1F41B; MODO DESENVOLVEDOR"
+                                       FontSize="13"
+                                       FontWeight="Bold"
                                        Foreground="#FF6B00"/>
-                            <TextBlock Text="Mostra ferramentas de diagn&#xF3;stico e debug" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Mostra ferramentas de diagn&#xF3;stico e debug." FontSize="12" Foreground="#B8B8B8"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleDeveloperMode" 
-                                  Grid.Column="1" 
+                        <CheckBox x:Name="ToggleDeveloperMode"
+                                  Grid.Column="1"
                                   Style="{StaticResource ToggleSwitchStyle}"
+                                  VerticalAlignment="Center"
                                   Checked="ToggleDeveloperMode_Checked"
                                   Unchecked="ToggleDeveloperMode_Unchecked"/>
                     </Grid>
-                    
-                    <TextBlock Text="Ferramentas vis&#xED;veis quando ativado:" 
-                               FontSize="11" 
-                               Foreground="{DynamicResource TextMuted}"
-                               Margin="0,0,0,10"/>
+
                     <StackPanel Margin="15,0">
-                        <TextBlock Text="&#x2022; Diagn&#xF3;stico Interno (no menu lateral)" FontSize="11" Foreground="#CCCCCC"/>
-                        <TextBlock Text="&#x2022; Console de Logs (painel inferior)" FontSize="11" Foreground="#CCCCCC"/>
-                        <TextBlock Text="&#x2022; Memory Profiler (na p&#xE1;gina Diagn&#xF3;stico)" FontSize="11" Foreground="#CCCCCC"/>
+                        <TextBlock Text="&#x2022; Diagn&#xF3;stico Interno no menu lateral" FontSize="11" Foreground="#CCCCCC"/>
+                        <TextBlock Text="&#x2022; Console de Logs no painel inferior" FontSize="11" Foreground="#CCCCCC"/>
+                        <TextBlock Text="&#x2022; Memory Profiler na p&#xE1;gina Diagn&#xF3;stico" FontSize="11" Foreground="#CCCCCC"/>
                         <TextBlock Text="&#x2022; Stack traces detalhados de erros" FontSize="11" Foreground="#CCCCCC"/>
                     </StackPanel>
                 </StackPanel>
             </Border>
-            
+
             <!-- Seção: Teste de Navegação -->
             <Border Style="{StaticResource SettingsCard}" BorderBrush="#FF6B00">
                 <StackPanel>
-                    <Grid Margin="0,0,0,15">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="&#x1F50D; TESTE DE PÁGINAS" 
-                                       FontSize="13" 
-                                       FontWeight="Bold" 
-                                       Foreground="#FF6B00"/>
-                            <TextBlock Text="Abre todas as páginas uma por uma para identificar crashes" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
-                        </StackPanel>
-                    </Grid>
+                    <TextBlock Text="&#x1F50D; TESTE DE P&#xC1;GINAS"
+                               FontSize="13"
+                               FontWeight="Bold"
+                               Foreground="#FF6B00"
+                               Margin="0,0,0,4"/>
+                    <TextBlock Text="Abre cada p&#xE1;gina para detectar travamentos." FontSize="12" Foreground="#B8B8B8" Margin="0,0,0,10"/>
                     <TextBlock x:Name="TxtTestStatus" Text="Pronto para testar" FontSize="11" Foreground="#CCCCCC" Margin="0,0,0,10"/>
-                    <Button x:Name="BtnTestPages" Content="▶ Iniciar Teste de Páginas" 
-                            Click="BtnTestPages_Click" 
+                    <Button x:Name="BtnTestPages" Content="▶ Iniciar Teste de Páginas"
+                            Click="BtnTestPages_Click"
                             Height="36"
-                            Background="#FF6B00" 
+                            Background="#FF6B00"
                             Foreground="White"
                             FontWeight="SemiBold"
                             BorderThickness="0"
@@ -368,34 +575,38 @@
             <!-- Seção: Desinstalação -->
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
-                    <TextBlock Text="DESINSTALAÇÃO" 
-                               FontSize="13" 
-                               FontWeight="Bold" 
+                    <TextBlock Text="DESINSTALA&#xC7;&#xC3;O"
+                               FontSize="13"
+                               FontWeight="Bold"
                                Foreground="{DynamicResource AccentColor}"
-                               Margin="0,0,0,15"/>
+                               Margin="0,0,0,12"/>
 
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
-                            <TextBlock Text="Criar Ponto de Restauração" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Cria um ponto de restauração antes de desinstalar programas" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Cria um ponto de restauração do Windows antes de desinstalar programas. Assim é possível voltar o sistema se algo der errado."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Criar Ponto de Restaura&#xE7;&#xE3;o" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Cria um ponto antes de desinstalar programas." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleRestorePoint" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleRestorePoint" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
                     </Grid>
 
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0">
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Pergunta a cada desinstalação se você quer criar um ponto de restauração. Desligue para lembrar a escolha e não perguntar mais."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <TextBlock Text="Perguntar antes de desinstalar" FontWeight="SemiBold" Foreground="White"/>
-                            <TextBlock Text="Mostrar prompt perguntando se deseja criar ponto de restauração" FontSize="11" Foreground="{DynamicResource TextMuted}"/>
+                            <TextBlock Text="Pergunta se deseja criar o ponto de restaura&#xE7;&#xE3;o." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <CheckBox x:Name="ToggleAskRestorePoint" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True"/>
+                        <CheckBox x:Name="ToggleAskRestorePoint" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" IsChecked="True" VerticalAlignment="Center"/>
                     </Grid>
                 </StackPanel>
             </Border>

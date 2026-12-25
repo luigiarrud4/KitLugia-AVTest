@@ -181,7 +181,10 @@ namespace KitLugia.GUI.Controls
             {
                 try
                 {
-                    for (int attempt = 0; attempt < 6; attempt++)
+                    // Explorer, gerenciadores de clipboard e outros apps podem manter
+                    // o clipboard aberto por alguns instantes. WPF pode reportar isso
+                    // como ExternalException (e não somente COMException).
+                    for (int attempt = 0; attempt < 10; attempt++)
                     {
                         try
                         {
@@ -189,10 +192,10 @@ namespace KitLugia.GUI.Controls
                             completion.TrySetResult(true);
                             return;
                         }
-                        catch (COMException ex) when (unchecked((uint)ex.HResult) == 0x800401D0)
+                        catch (ExternalException)
                         {
-                            if (attempt == 5) break;
-                            System.Threading.Thread.Sleep(100 + attempt * 100);
+                            if (attempt == 9) break;
+                            System.Threading.Thread.Sleep(Math.Min(150 + attempt * 150, 600));
                         }
                     }
                     completion.TrySetResult(false);
@@ -213,7 +216,12 @@ namespace KitLugia.GUI.Controls
 
         private static string SaveClipboardFallback(string text)
         {
-            string path = Path.Combine(Path.GetTempPath(), $"KitLugia-Log-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
+            string logDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "KitLugia", "Logs");
+            Directory.CreateDirectory(logDir);
+            string path = Path.Combine(logDir,
+                $"KitLugiaConsole-export-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.txt");
             File.WriteAllText(path, text, Encoding.UTF8);
             return path;
         }
@@ -307,7 +315,7 @@ namespace KitLugia.GUI.Controls
                 else
                 {
                     var fallbackPath = await System.Threading.Tasks.Task.Run(() => SaveClipboardFallback(fullText));
-                    ConsoleManager.WriteStatusLine($"Clipboard ocupado após 6 tentativas. Log completo salvo em: {fallbackPath}");
+                    ConsoleManager.WriteStatusLine($"Clipboard permaneceu ocupado após 10 tentativas. Log completo salvo em: {fallbackPath}");
                 }
             }
             catch (Exception ex)

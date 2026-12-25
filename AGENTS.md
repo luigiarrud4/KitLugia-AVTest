@@ -13004,3 +13004,557 @@ O contrato atual dos três modos está documentado em `docs/RAM_LIMITER_MODOS_E_
 - Não reintroduzir a estratégia intermediária inspirada no Firemin no Direto sem nova decisão explícita do usuário. A documentação anterior dessa experiência foi marcada como histórica.
 - O alvo é Working Set agregado, não teto rígido de Private Bytes/commit. `EmptyWorkingSet` não corrige vazamentos nem impede que páginas retornem ao Working Set.
 - `tests/RamLimiterBench` deve permanecer estático e nunca executar trim/prioridade/purge em processos reais.
+
+
+### Sessao 16/12/2026 — reposicionamento do Cache L3 na TweaksPage
+
+Pedido: devolver a linha Cache L3 da CPU para o grupo Hardware & Rede, junto aos ajustes de hardware (posição anterior ao RmCacheLoc), em vez de deixá-la em Ajustes principais.
+
+- Movida somente a linha XAML """Cache L3 da CPU""" (InfoButton, StatusL3Cache e ChkL3Cache) para o início do StackPanel de Hardware & Rede, antes de RmCacheLoc.
+- Removida a linha da posição em Ajustes principais; Cache L2 e VRAM permanecem onde estão.
+- Nenhum handler, estado de registro ou lógica de aplicação L3 foi alterado.
+- Build Release e diff-check pendentes.
+
+
+### Sessao 16/12/2026 — restauracao integral do layout Hardware & Rede
+
+Correção do ajuste anterior: apenas mover L3 não restaurava a estrutura antiga; o bloco Ajustes principais (L2 + VRAM) continuava no topo, como visto na captura 22-37-55.
+
+- Usado o histórico do Git (v2.0.64 / commit 148ce60 e checkpoint 81b8e70) como referência: L2 e VRAM pertenciam ao grupo Hardware & Rede.
+- Removido integralmente o cabeçalho Ajustes principais e o bloco do topo.
+- Recolocado Cache L2 no grupo Hardware & Rede, seguido do Cache L3 e do bloco VRAM dinâmica, mantendo os controles e nomes x:Name existentes.
+- Nenhuma lógica C# ou handler foi alterado.
+- Build Release em C:\kltmpbuild\restore-hardware-layout: 0 avisos, 0 erros; git diff --check aprovado.
+
+
+### Sessao 16/12/2026 — refinamento de duplicatas e alinhamento VRAM na TweaksPage
+
+- Captura 23-05-49 revisada contra os padrões das linhas de GPU & Scheduling e Hardware & Rede.
+- Removida a segunda frase auxiliar do seletor de GPU que repetia a informação de que a seção VRAM lista adaptadores físicos; o título da seção VRAM já comunica isso.
+- Removido o status duplicado na linha dinâmica da GPU: o badge continua sendo a única indicação Aplicado/Padrão. A linha secundária mostra Configurado: N MB somente quando existe valor aplicado, além de RAM e recomendação; quando está no padrão, não repete Padrão.
+- Nenhuma lógica de Registro, detecção de GPU, handler ou estado do toggle foi alterada.
+- Primeira validação: XML XAML válido, git diff --check aprovado, build Release isolado em C:\kltmpbuild\tweaks-layout-pass1 com 0 avisos/0 erros; UiShotHarness capturou 3 páginas relacionadas sem falhas.
+- Segunda validação visual: UiShotHarness repetido em viewport ampliado, 3/3 capturas sem exceções; inspecionadas as capturas da página e conferidos novamente os dois pontos de duplicação no XAML/code-behind.
+- Não houve alteração de preferências/tweaks no Registro, commit, deploy ou substituição da instalação.
+
+
+### Sessao 16/12/2026 — separacao das informacoes duplicadas L2/L3
+
+- A captura 00-21-37 mostrou que a linha informativa do Cache L2 ainda exibia simultaneamente L2 e L3, embora o grupo tivesse uma entrada separada para Cache L3.
+- Mantido no bloco L2 somente CPU + tamanho L2 + valor do registro SecondLevelDataCache.
+- Adicionado InfoL3Cache à própria entrada Cache L3, exibindo tamanho L3 + valor do registro ThirdLevelDataCache. Assim cada informação aparece junto ao controle correspondente, sem duplicar L3 na linha L2.
+- Nenhuma lógica de aplicação, leitura/gravação do Registro, status ou toggle foi modificada.
+- Validação: XML XAML válido; build Release isolado C:\kltmpbuild\tweaks-cache-entries-pass1 com 0 avisos/0 erros; UiShotHarness repetido duas vezes, 3/3 páginas em ambas, sem falhas; git diff --check aprovado.
+- Capturas do harness confirmam estabilidade da página, mas a viewport do harness não alcança Hardware & Rede; a revisão do bloco inferior foi feita diretamente no XAML e na captura real fornecida.
+- Sem commit, deploy ou alteração de tweaks no Registro.
+
+
+### Sessao 16/12/2026 — reorganizacao GPU & Hardware na TweaksPage
+
+- Capturas 00-27-37 e 00-28-00 confirmaram que o card roxo GPU & Scheduling ja concentra os controles de GPU, enquanto o card azul Hardware & Rede estava com quatro entradas iniciais.
+- Mantidos no inicio de Hardware & Rede somente Cache L2 e Cache L3 da CPU.
+- Movidos VRAM dedicada por GPU (incluindo VramContainer/VramSeparator dinâmicos) e RmCacheLoc (NVIDIA) para dentro do card roxo GPU & Scheduling, após GPU Power Latency.
+- Mantidos nomes x:Name, handlers, estado e lógica de Registro; cada controle e cada título movido aparece exatamente uma vez no XAML.
+- Aparência dos itens movidos harmonizada com o card roxo: bordas/status e separadores em tons violetas; toggles continuam usando ToggleSwitchStyle compartilhado.
+- Validação: XAML XML válido; build Release isolado C:\kltmpbuild\gpu-tweaks-rehome-pass1 com 0 avisos/0 erros; UiShotHarness executado duas vezes, 3/3 capturas por execução, sem falhas; git diff --check aprovado.
+- A captura do harness valida renderização geral, mas a viewport gerada não alcança a seção inferior; estrutura e unicidade dos controles movidos foram conferidas diretamente no XAML. A janela real ainda não foi reaberta para validação manual.
+- Sem commit, deploy ou alteração dos valores ativos no Registro.
+
+
+### Sessao 16/12/2026 — consolidacao da entrada Cache de CPU (L2/L3)
+
+- As tres capturas 00-31-34, 00-31-52 e 00-32-17 definem o layout: GPU & Scheduling com seletor + VRAM + ajustes de GPU; Hardware & Rede com uma unica entrada Cache de CPU (L2/L3).
+- Comparado com o arquivo historico TweaksPage.xaml.cs.caveman: o layout de referencia sempre foi uma linha combinada; L3 e informativo, e o toggle aplica somente SecondLevelDataCache (L2).
+- Removidas as entradas independentes Cache L2 e Cache L3, os respectivos status/toggle L3 e o handler ChkL3Cache_Click da UI atual. Mantido apenas ChkL2Cache/StatusL2Cache como controle.
+- A linha InfoCpu agora mostra CPU, tamanho L2, tamanho L3 e valor Registry (SecondLevelDataCache), no formato da captura. A descrição de manutenção não anuncia mais um toggle L3 separado.
+- Nenhuma alteração na lógica do Registro, nas rotinas Core de cache L3, na manutenção de estados legados, nem nos ajustes GPU/VRAM. Valores já existentes no Registro não foram alterados.
+- Dupla validação: build Release isolado em C:\kltmpbuild\cache-single-entry com 0 avisos/0 erros; XAML XML válido; ausência de nomes/referências da segunda entrada; git diff --check aprovado; UiShotHarness executado duas vezes (3/3 páginas capturadas em ambas).
+- O harness confirma a renderização geral, mas não alcança Hardware & Rede na captura; a estrutura inferior foi conferida diretamente no XAML contra as capturas reais fornecidas. Sem commit, deploy ou alteração da instalação.
+
+
+Adendo da mesma sessao — alinhamento final com as tres capturas de referencia:
+- VRAM dedicada por GPU reposicionada para imediatamente abaixo do seletor, antes de FrameQueueMode (ordem da captura 00-31-34/00-31-52).
+- RmCacheLoc (NVIDIA) retirado do card roxo e devolvido ao card azul Hardware & Rede, logo depois de Cache de CPU (L2/L3), como na captura 00-32-17.
+- O card GPU & Scheduling agora segue a ordem: seletor -> VRAM -> FrameQueue -> Preemption -> GPU Idle -> GPU Power Latency. Hardware & Rede começa: Cache de CPU (L2/L3) -> RmCacheLoc -> Nagle -> demais ajustes.
+- RmCacheLoc manteve x:Name e handler; apenas estrutura e estilo visual foram alinhados ao card azul. VRAM manteve seu container, refresh, handler e lógica intactos.
+- Build Release final: 0 avisos/0 erros. UiShotHarness final executado duas vezes: 3/3 páginas capturadas em cada execução, sem falhas. A seção inferior foi validada por inspeção XAML estrutural, pois o harness não rola até Hardware & Rede.
+
+## 2026-12-16 — ISLC / Tray / Timer
+
+- `TrayIconService` keeps the standby monitor active in tray; `RunMonitorCycle` calls `CheckAndCleanStandby` only when `StandbyCleanEnabled` is enabled. `MemoryOptimizer` already implements the ISLC-style class-80 standby/free-page metrics, privilege-gated purge, and status reporting.
+- Fixed foreground gating: a nonzero `GetForegroundWindow()` was true during normal desktop use and blocked almost every purge. The option now pauses only while KitLugia itself is foreground, so a game can remain eligible under both memory-pressure gates. UI wording and `TrayIslcLab` logic tests updated.
+- Centralized `timeBeginPeriod(1)` ownership in `SystemTweaks`: Tweaks and GameBoost share one process request; `timeEndPeriod(1)` runs only after the last owner releases it. This prevents GameBoost from cancelling the Tweaks request. Removed the incorrect `NtSetTimerResolution` restore-by-request behavior.
+- Corrected GameBoost timer tooltip: Kit's timer request applies to KitLugia's process, not the target game. The target game's own request is handled separately by leaving `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` disabled.
+- Verification: GUI Release build 0 warnings/errors; `IslcPageVis` 38/0; `TrayIslcLab --logic-only` 9/0. Details in `docs/ISLC_TRAY_TIMER_REVIEW_2026-12-16.md`.
+### Sessão 16/12 — Engenharia reversa FixWin 11.2 + expansão da Central AIO
+
+Pedido: analisar `C:\Users\Lugia\Downloads\11FixWin11\FixWin 11.2`, comparar com a Central AIO do KitLugia, integrar o que faltava e registrar o gatilho automático da skill para “engenharia reversa” / “IDA Pro”.
+
+- O `FixWin 11.2.exe` local é assembly .NET `FixWin, Version=11.2.0.0`, WinForms/VB.NET. Decompilado com ILSpy em `%TEMP%\FixWin112-Decompiled`; versão e SHA-256 estão em `docs\ENGENHARIA_REVERSA_FIXWIN_11_2_2026-12-16.md`.
+- Comparação: FixWin tem 6 categorias (Explorer, Internet, System Fixes, System Tools, Troubleshooters, Additional Fixes) e Quick Fixes que apenas chamam ações já existentes. Kit já cobria Winsock/TCP-IP, DNS, Firewall, Defender, Store, WMI, Update/SoftwareDistribution/catroot2, caches, Lixeira e solução de problemas.
+- Política de Grupo: FixWin remove só `GroupPolicyUsers`/`GroupPolicy` e chama `gpupdate`. Kit mantém o fluxo completo próprio (árvores Policies HKLM/HKCU, diretórios GPO, `secedit` e `gpupdate`). Não substituir pelo fluxo menor do FixWin.
+- WMI: FixWin chama diretamente `/resetrepository`; Kit verifica, tenta `/salvagerepository` e usa `/resetrepository` apenas como último recurso. Preservar o fluxo do Kit.
+- Nove ações novas em `GeneralRepairManager`: restaurar opção da Lixeira; corrigir Aero Snap/Peek; restaurar aviso do Sticky Notes; reconstruir Jump Lists preservando backup; ativar hibernação; reativar notificações; reativar Windows Script Host; resetar preferências do Notepad clássico; reconstruir catroot2 isoladamente com backup e preservação do estado original de CryptSvc.
+- Não portar `ClearPageFileAtShutdown=1` (pode alongar muito o desligamento), registro indiscriminado de todas as DLLs, reset da base SRU sem validação, tutoriais manuais como se fossem reparos automáticos, nem troubleshooters MSDT obsoletos.
+- Documento completo: `docs\ENGENHARIA_REVERSA_FIXWIN_11_2_2026-12-16.md`.
+- Skill KitLugia: “engenharia reversa”, “IDA Pro” e “ida pro” acionam a skill automaticamente em tarefas do KitLugia; usar IDA Pro quando disponível ou ILSpy para assemblies .NET, comparar antes de editar e documentar decisões.
+- Ainda validar: build Release da GUI e revisão de diff. Nenhuma ação de reparo foi executada no Windows durante a análise.
+
+## 2026-12-16 — timer do tray no Windows 11
+
+- Complemento da correção de timer: enquanto houver owner de `timeBeginPeriod(1)`, `SystemTweaks` usa `SetProcessInformation(ProcessPowerThrottling)` com `ControlMask=PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` e `StateMask=0` no próprio Kit. Isso desativa a política que manda ignorar pedidos de timer quando a janela fica minimizada/ocluída. Ao sair o último owner, `ControlMask=0` devolve o gerenciamento padrão ao Windows.
+- Teste `TrayIslcLab --logic-only` executado após a mudança: 9 OK / 0 falhas; a mensagem confirmou que o override de segundo plano foi aceito nesta máquina.
+- Referência oficial: Microsoft Learn `SetProcessInformation` e `timeBeginPeriod`; o primeiro documenta o override e o segundo as regras per-process/Windows 11.
+#### Adendo da comparação FixWin — ações adicionais identificadas
+
+A leitura completa dos handlers de File Explorer/Additional Fixes revelou mais cinco correções portáveis, também integradas em `GeneralRepairManager`: Restaurar Opções do Explorador (`DisallowCpl`/`NoFolderOptions`), Mostrar Arquivos e Pastas Ocultos (`Hidden`/`ShowSuperHidden`/`CheckedValue`), Desbloquear Proteção do Sistema (`DisableSR`/`DisableConfig`), Exibir Estimativa de Tempo Restante da Bateria (três valores `EnergyEstimation*`, com limitação por build/firmware) e Corrigir JPEG Salvo como JFIF (MIME `image/jpeg` → `.jpg`). O total integrado desta análise passou de 9 para 14 ações; a lista atualizada está no documento da engenharia reversa.
+#### Validação final — FixWin 11.2
+
+- O total atual da Central AIO passou de 109 para 123 reparos (14 ações adicionadas), distribuídos em 11 categorias. `RepairProbe` confirmou zero nomes duplicados, zero ações sem `Execute` e zero descrições vazias; 27 verificações somente de leitura foram executadas. Os estados “PROBLEMA” listados pelo probe são estados/tweaks atuais ainda não aplicados, não falhas do harness.
+- Build Release da GUI após a integração: **0 avisos / 0 erros**. `git diff --check` não apontou whitespace inválido; Git apenas avisou que o arquivo preexistente LF será normalizado para CRLF em futuras operações Git (o arquivo original já era LF sem BOM e foi preservado assim).
+- A contagem de nove ações no primeiro registro acima descreve o primeiro lote; com o adendo, o total final desta análise é **14**.
+- Nenhum dos reparos foi executado contra o Windows host. Sem deploy, commit ou push.
+
+## 2026-12-16 — ISLC thresholds scale with installed RAM
+
+- ISLC tuning is now mandatory automatic mode. Legacy registry `IslcAutoTune=0` and manually saved limits are overridden in memory; the compatibility key is written back as enabled on the next settings save.
+- Threshold formulas: Standby = `max(1024 MB, physical RAM / 8)`; Zero+Free = `max(512 MB, physical RAM / 16)`. Removed fixed upper caps (previously 16 GB / 4 GB), so 128/256 GB machines scale to 16/32 GB Standby and 8/16 GB Zero+Free.
+- Interval remains RAM-tiered: 60 s up to 16 GB, 30 s up to 64 GB, 15 s above 64 GB. `CheckAndCleanStandby` recalculates every monitor cycle so thresholds track installed physical RAM.
+- Tray settings UI marks automatic calculation as always active and keeps all three values read-only. `tests/IslcPageVis` now checks formulas at 4/8/16/32/64/128/256 GB and legacy false migration.
+- Verification: GUI Release build 0 warnings/errors; `IslcPageVis` 46/0; `TrayIslcLab --logic-only` 9/0. Details in `docs/ISLC_TRAY_TIMER_REVIEW_2026-12-16.md`.
+
+## 2026-12-16 — Auditoria completa do catálogo público FixWin 11.2
+
+- A lista publicada foi cruzada item a item com `GeneralRepairManager.GetAllRepairs()` e com os handlers decompilados do FixWin 11.2. O catálogo da Central AIO passou de 109 reparos iniciais para 135 reparos em 11 categorias após as 26 ações adicionadas nas duas etapas desta auditoria.
+- Novas ações da etapa complementar: ícone da Lixeira (DefaultIcon cheio/vazio), erro Class not registered via ExplorerFrame.dll, MMC Snap-ins, permissões Office após upgrade, VSS/0x8004230c, Windows Media Player clássico, Telnet Client, preparação WSL, preparação Windows Sandbox, entrada duplicada OneDrive e controle reversível da sincronização OneDrive.
+- Também corrigidos Aero Shake, remoção da política NonEnum da Lixeira em HKCU/HKLM e reset GPO: valida `C:\Windows\inf\defltbase.inf` antes de alterar políticas (o `.ini` não existe neste host), usa caminho de registro com escaping correto e verifica o exit code do `secedit`.
+- Itens deliberadamente não portados: desabilitar WerSvc como suposto reparo, remoção genérica do filtro Wi-Fi `dni_dne`, registro indiscriminado de todas as DLLs, `ClearPageFileAtShutdown=1`, reset da base SRU/Data Usage sem coordenar serviços e ações do IE legado. Touchpad/teclado/senha/Edge no FixWin são links de artigos, não rotinas do executável.
+- Verificação: GUI Release build 0 avisos/0 erros; `RepairProbe` 135 reparos, 11 categorias, zero nomes duplicados, zero ações sem Execute, zero descrições vazias e 33 verificações sem exceção. `DISM /Get-FeatureInfo` consultou os nomes dos recursos sem habilitá-los. Nenhuma ação `Execute` foi disparada.
+- O host já tem `HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive\DisableFileSync=1`; a nova ação de reativação detecta esse bloqueio legado, que foi preservado durante a auditoria.
+- Detalhamento completo em `docs/ENGENHARIA_REVERSA_FIXWIN_11_2_2026-12-16.md`. A skill KitLugia contém gatilhos automáticos para “engenharia reversa”, “IDA Pro” e “ida pro”.
+
+# Sessao 16/12 — Registro inteligente de DLLs COM do Windows
+
+Pedido: substituir a ideia indiscriminada do FixWin “Registrar todas as DLLs do Windows” por uma rotina inteligente, que ignore DLLs incompatíveis/sem ponto de registro, não prenda a interface e limite o uso de recursos.
+
+- Novo `KitLugia.Core/SystemDllRegistrationRepair.cs`, integrado à Central AIO como `Registrar DLLs COM do Windows (Inteligente)` (Sistema; perigoso com confirmação; lento).
+- Triagem PE32/PE32+ estática da tabela de exports: só considera DLLs que exportam `DllRegisterServer`; não carrega DLLs nem executa `DllMain` durante a triagem.
+- Escopo limitado ao nível superior de `%WINDIR%\System32` e `%WINDIR%\SysWOW64`, com `regsvr32.exe` correspondente à arquitetura.
+- Registro serializado em processos separados, prioridade `BelowNormal`, timeout de 5 s por DLL, pausa de 100 ms e limite global de 120 s. Timeout encerra a árvore do processo e continua somente se a saída for confirmada; se não for possível confirmar, aborta a fila para não acumular processos travados.
+- `RepairsPage` já executa `RepairAction.Execute` via `Task.Run`, portanto a triagem/registro não bloqueia a UI. Cada tentativa e o resumo são registrados no log.
+- `tests/RepairProbe --dll-probe` testa somente o leitor PE em modo read-only; na máquina examinada: 6.364 DLLs inspecionadas, 1.252 exports encontrados, zero arquivos ilegíveis. Nenhum `regsvr32` foi executado durante a validação.
+- Validação: build Release da GUI 0 avisos/0 erros; RepairProbe 136 reparos, 11 categorias, sem nomes duplicados, Execute nulo ou descrições vazias; `git diff --check` sem erros de whitespace.
+- Documentação detalhada e limites em `docs/ENGENHARIA_REVERSA_FIXWIN_11_2_2026-12-16.md`.
+
+Importante: exportar `DllRegisterServer` comprova que a DLL implementa a entrada de auto-registro, mas não garante que o registro seja sempre necessário ou isento de efeitos colaterais. Por isso a ação é explícita, exige confirmação e não roda automaticamente. Não houve deploy nem alteração real de registro COM nesta sessão.
+## 2026-12-16 — RESET EXPLODE × KitLugia / PawnIO
+
+- Comparação somente de leitura entre a cópia local do RESET EXPLODE e KitLugia (branch aaa). RESET EXPLODE usa LibreHardwareMonitorLib 0.9.6 e oferece instalar PawnIO pelo WinGet após confirmação; PawnIO não está embutido nos drivers seriais do executável.
+- PawnIO é um driver kernel assinado com módulos Pawn assinados/restritos e interface IOCTL; evitar WinRing0 por vulnerabilidade conhecida CVE-2020-14979.
+- KitLugia atualmente lê CPU Temperature via PDH Thermal Zone/ACPI e CPU Power via PDH Power Meter/Energy; não possui LibreHardwareMonitor/PawnIO nem leitura CPU Package/Tctl/Tdie identificada.
+- Comparação e recomendações documentadas em docs/RESET_EXPLODE_VS_KITLUGIA_PAWNIO_AUDIT_2026-12-16.md. Nenhum código funcional foi alterado.
+
+## 2026-12-16 — Temperatura GPU do Task Manager via D3DKMT
+
+- Engenharia reversa do `Taskmgr.exe` 10.0.28000.3779 identificou `KMTQAITYPE_ADAPTERPERFDATA` (62), `D3DKMT_ADAPTER_PERFDATA.Temperature` no offset 0x38 e unidade de 0,1 °C. O Task Manager abre o adaptador pelo LUID DXGI, consulta e fecha o handle.
+- Novo `KitLugia.Core/TaskManager/GpuTemperatureReader.cs` reproduz o fluxo com layout explícito de 64 bytes, liberação em `finally`, validação de leitura e tratamento de driver/API indisponível.
+- `GpuMetrics` prioriza D3DKMT e mantém `nvidia-smi` como fallback. KitTaskManager coleta D3DKMT no worker por adaptador; SystemInfo consome a cascata compartilhada; Dashboard preenche `CpuTemp` via PDH Thermal Zone e `GpuTemp` via `GpuMetrics`. O acesso ao handle PDH estático da temperatura CPU ganhou lock para chamadas concorrentes.
+- Host real: RTX 5070 Ti / LUID `luid_0x00000000_0x00016974`; D3DKMT 49,8 °C, `nvidia-smi` 49,79 °C, Dashboard GPU 50,1 °C; card e painel do KitTaskManager exibiram 50 °C.
+- Builds Core e GUI Release: 0 avisos / 0 erros. `tests/GpuHarness`: ALL-PASS, incluindo comparação D3DKMT x `GpuMetrics`, integração do Dashboard e painel WPF. O teste DirectX também concluiu com FL 12.2.
+- Documento: `docs/TASKMGR_GPU_TEMPERATURE_D3DKMT_2026-12-16.md`. Sem commit, deploy ou publicação.
+
+## 2026-12-16 — Investigação da temperatura CPU (ACPI fallback / ASUS WMI / Intel PMT-IPF)
+- A leitura 27,85 °C de `TZ00_0` é um fallback fixo do firmware: SSDT `Ther_Rvp` retorna `0x0BC2` quando `ECON` está falso; `0x0BC2` = 3010 décimos de Kelvin = 27,85 °C. `H_EC._STA` retorna zero e `ECRD` não fornece dados.
+- ASUS WMI está operacional para `GetFanPolicy`, mas leituras somente-leitura `RIOB`, `RSIO` e `RHWM` dos registradores/portas de hardware monitor retornaram zero. O GUID ASUS EC Sensors `466747A0-70EC-11DE-8A39-0800200C9A66` não está nas tabelas DSDT/SSDT desta BIOS.
+- Intel PMT (`DEV_A77D`) já está instalado/assinado e ativo, mas seu IOCTL de consulta em modo de usuário retorna `ERROR_INVALID_FUNCTION`; a interface sampler é kernel-only. IPF/DTT não tem driver CPU compatível vinculado ao i5-14600KF e seu endpoint `ipfsrv` não está ativo.
+- `RDMSR` para os DTS Intel requer CPL 0; não há fonte CPU Package/DTS válida em modo de usuário nesta instalação sem um driver/interface oficial compatível.
+- Decisão: não tratar 27,85 °C como temperatura CPU. O Kit deve mostrar indisponível quando só existir esse fallback; não instalar HWMonitor/HWiNFO/PawnIO/WinRing0/RTCore/AsIO nem fazer acesso aleatório a EC/SMBus.
+- Evidência e testes detalhados: `docs/CPU_TEMPERATURE_SOURCE_INVESTIGATION_2026-12-16.md`.
+## 2026-12-16 — Temperatura CPU: indicador de leitura sem atualização
+
+- A leitura ACPI `TZ00_0` continua sendo exibida numericamente (nesta máquina, aproximadamente 28 °C), mas não é tratada como CPU Package validada: a SSDT `Ther_Rvp` devolve fallback fixo `0x0BC2` quando `ECON` está falso.
+- Novo `CpuTemperatureHealthTracker` mantém o valor e classifica a fonte como `Unavailable`, `Updating` ou `Unchanged`. Mudança mínima de 0,25 °C reinicia o período; 45 s sem mudança marca `Unchanged`.
+- KitTaskManager e SystemInfo mostram `28 °C · N/D` em cinza após esse período; se a leitura variar, voltam ao estado normal. Se a consulta falhar, mostram apenas `N/D`. O estado é heurístico e não prova defeito: uma temperatura real também pode permanecer estável.
+- `GpuHarness` valida transições e `CpuTemperatureHarness` faz amostragem real por 50 s nesta máquina.
+- Pesquisa complementar: BIOS da PRIME Z790M-PLUS lista CPU Temperature e CPU Package Temperature; o driver Linux `asus_ec_sensors` usa EC + mutex ACPI, mas a PRIME Z790M-PLUS não está na whitelist. ASUS lista IPF 2.2.10204.8, porém as release notes Intel indicam Arrow Lake e orientam que Core 14ª geração ou anterior não instale esse IPF; não instalar nem iniciar os drivers parados.
+- Sem driver de terceiros, sem escrita EC/SMBus/SIO, sem mudança BIOS/registro/serviços. Detalhes: `docs/CPU_TEMPERATURE_SOURCE_INVESTIGATION_2026-12-16.md`.
+- Validação final da UI: `GpuHarness` chamou `UpdatePerformanceGraphsSafe` por 50 s e confirmou no `TxtCpuTemp` real `28 °C · N/D`, estado `Unchanged` e brush cinza; resultado `ALL-PASS`.
+- BIOS ASUS 1846 (23/11/2026) está disponível acima da 1836 instalada, mas o changelog só cita estabilidade/desempenho, DRAM e segurança, sem correção térmica/ACPI. Não atualizar BIOS apenas para tentar obter CPU Package.
+
+
+## 2026-12-16 — TweaksPage: alinhamento e estabilidade dos toggles
+
+- Nos cards dourado (Jogos e Gráficos) e roxo (GPU & Scheduling), as colunas de estado e switch agora têm larguras fixas por card; os textos ficam alinhados e não empurram nem encobrem o toggle quando mudam entre estados.
+- Os switches de Game Mode, MPO e Timer executam leitura/escrita em background e exibem Aplicando... durante a operação.
+- RefreshGpuSectionAsync atualiza somente os quatro estados de GPU. A lista dinâmica de VRAM não é reconstruída após cada clique, preservando seus controles e evitando flicker.
+- Verificação: GUI Release build 0 avisos/0 erros; UiShotHarness capturou AllTweaksPage, ExmTweaksPage e TweaksPage (3/3, sem falhas); captura final conferida visualmente; git diff --check limpo nos dois arquivos da página.
+
+
+## 2026-12-16 — TweaksPage: texto de manutenção e badges GPU
+
+- O texto secundário de Manter Tweaks Ativos Após Reboot usa TextWrapping=Wrap, para não ser cortado antes do toggle em larguras menores.
+- Os estados do card roxo GPU & Scheduling voltaram ao padrão compacto do card azul Hardware & Rede: colunas Auto, badges dimensionadas pelo conteúdo e switches sem largura fixa. Isso evita reservar 130 px para mensagens curtas como Ativado e Desativado.
+- Validação: captura UiShotHarness de TweaksPage conferida; 3 páginas capturadas, 0 falhas. GUI Release: 0 avisos/0 erros; git diff --check limpo.
+
+## 2026-12-16 — TweaksPage: VRAM dinâmica e feedback de aplicação
+
+- Comparação com a cópia de referência `C:\Users\Lugia\Downloads\KitLugia-AVTest-2.0.68\KitLugia-AVTest-2.0.68`: a versão 2.0.68 incluía `Gpus = GetAllGpuInfo()` e `TotalRam = GetTotalSystemRamGB()` em `RefreshGpuSectionAsync()` e chamava `BuildVramRowsFromData()` após cada alteração. A versão atual havia removido essa leitura/reconstrução, deixando o card VRAM com snapshot antigo.
+- Restaurado o refresh de GPUs/RAM e a reconstrução do card após aplicar/remover VRAM. A linha volta a exibir sempre `VRAM: <valor ou Padrão> | RAM: <total> | Recomendado: <valor>`.
+- Durante o clique, o switch fica temporariamente desabilitado e o badge/linha mostram `Aplicando...` / `Gravando DedicatedSegmentSize...`; `Task.Yield()` permite que o WPF renderize esse feedback antes da operação em background.
+- Validação: GUI Release build 0 avisos/0 erros; UiShotHarness 3 capturas/0 falhas e TweaksPage conferida visualmente; VramProbe read-only 1 OK/0 falhas, RTX 5070 Ti detectada e `DedicatedSegmentSize=2048 MB`, RAM 31,8 GB, recomendação 2048 MB; `git diff --check` limpo.
+- Não foi alternado o switch durante o teste para evitar escrita deliberada no registro da GPU. Sem deploy, commit ou push.
+## 2026-12-16 — Auditoria adicional da TweaksPage
+
+- Auditoria estática de XAML/code-behind/Core/TweakRegistry identificou defeitos preexistentes: reverter Activity Feed apaga a subárvore compartilhada Windows\System (inclui SmartScreen e RSoP); seletor GPU não é consumido pelos quatro handlers de scheduling, cujas chaves são globais; manutenção VRAM usa um booleano global embora a UI seja por GPU; handlers GPU/VBS/MemoryUsage podem reportar/persistir sucesso sem confirmação; SmartScreen async sem try/finally; Reserved Storage pode deixar o checkbox desabilitado após exceção; Top Achados só verifica 2 de 15 operações.
+- 75 eventos XAML distintos, todos com métodos existentes. VramToggle_Click é conectado dinamicamente.
+- Detalhes, evidências, severidade e ordem de correção em `docs/TWEAKSPAGE_AUDITORIA_REGRESSO_2026-12-16.md`.
+- Auditoria somente leitura: nenhuma operação no Registro; nenhuma alteração executável, deploy, commit ou push.
+## 2026-12-17 — TweaksPage: correções da auditoria de regressões
+
+- Corrigidos os sete grupos auditados: Activity Feed agora remove somente seus três valores; seletor falso de GPU removido porque os quatro tweaks de scheduling são globais; VRAM agora persiste Enabled/SizeMb por PnP codificado e resolve novamente o caminho GUID do driver a cada operação/boot; scheduling confirma gravação/remoção; VBS e MemoryUsage respeitam Success; SmartScreen usa try/catch/finally e confirmação; Reserved Storage sempre reabilita o controle; todos os 15 Top Achados exigem verificador real.
+- Preservado o contrato de VRAM: `Control\Video\{GUID}\0000` continua sendo a resolução prioritária; GUID deve existir e ser validado por DeviceInstance/MatchingDeviceId/DriverDesc/AdapterString; `CreateSubKey` recria o slot ausente sob o GUID validado. Sem GUID inventado/chave global. Preferências por adaptador usam PnP como identidade estável; o caminho do Registro é resolvido novamente para sobreviver a mudanças de slot/driver.
+- Compatibilidade: antigo `Vram=1` migra uma vez para adaptadores detectados; `ApplyAutomaticVramTweak` mantém o comportamento de otimização explícita em todas as GPUs, `ApplyMaintainedVramTweaks` reaplica somente GPUs opt-in no boot e `RevertVramTweaks` mantém reversão ampla histórica.
+- Corrigido também `IsFrameQueueModeSet`: valor ausente é padrão, não Low Latency. Experimentation MS restaura somente seus valores e não apaga PolicyManager/System compartilhada. Verificação de Activity Feed/App Launch/Speech exige todos os valores.
+- Validação: Release build 0 avisos/0 erros; UiShotHarness 3 capturas/0 falhas e TweaksPage conferida visualmente; VramProbe read-only 1 OK/0 falhas, RTX 5070 Ti identificada via Control\\Video GUID e DedicatedSegmentSize=2048 MB; diff check limpo. Nenhum toggle que escreve no Registro foi acionado.
+- Relatório completo em `docs/TWEAKSPAGE_AUDITORIA_REGRESSO_2026-12-16.md`. Sem deploy, commit ou push.
+
+## 2026-12-21 — GameBoostPro: ProBalance por motor e plano Bitsum
+
+- ProBalance agora tem preferência independente para Automático, V1, V2, V3 e V4, persistida no Registro. Padrões preservam o comportamento anterior: Auto/V2/V3 ligados; V1/V4 desligados. Perfis personalizados mantêm a opção salva no próprio perfil.
+- O checkbox da GameBoostPage acompanha o motor selecionado. O dispatcher central só executa ProBalance quando a opção daquele motor está ligada; desligar restaura todos os processos contidos, inclusive os do Auto. A troca de perfil personalizado para motor fixo limpa a configuração personalizada antes de selecionar o motor.
+- Ativar GameBoost inicializa `Bitsum Highest Performance` por `Toolbox.ImportAndActivateBitsumPlan()`. O GUID do plano anterior é guardado em `HKCU\Software\KitLugia\TraySettings` e restaurado ao desligar somente se Bitsum continuar ativo; mudanças manuais de plano são preservadas. Falhas de restauração mantêm o backup para nova tentativa.
+- O shutdown normal, falha de inicialização, fim de sessão e recuperação no próximo arranque cobrem o ciclo do plano de energia.
+- Validação: GUI Release 0 avisos/0 erros; `tests/gbengine` e `tests/gbauto` ALL-PASS; `UiShotHarness --only GameBoostPage` 1/1; `git diff --check` limpo. Não foi alterado o plano ativo real durante os testes. Detalhes em `docs/GAMEBOOST_PROBALANCE_BITSUM_INTEGRATION_2026-12-21.md`.
+- Sem deploy, commit ou push.
+
+Adendo da validação de 21/12: `powercfg /list` e `/getactivescheme` confirmaram que `Bitsum Highest Performance` já estava ativo (GUID `5e8585a7-cce3-47cd-bfcc-06c70abf6aa9`). O plano real foi mantido sem troca durante os testes.
+
+### Sessao 21/12 — Auto-start com autorreparo durante a execucao
+
+- App.OnStartup inicia `TrayIconService.StartAutoStartWatchdog()`: reconciliacao imediata, nova verificacao apos 2 min e depois a cada 5 min enquanto o Kit estiver aberto.
+- O watchdog usa guarda de timer unico, evita ciclos sobrepostos e passa pela mesma trava de `EnsureAutoStartMethods`.
+- A preferencia `StartWithWindows=0` continua impedindo a recriacao quando o usuario desliga o recurso.
+- A tarefa existente so e aceita se tiver caminho atual, argumento `--tray`, RunLevel Highest e gatilhos Boot + Logon; tarefa incompleta sera reconstruida.
+- Estado observado no host: preferencia 1; Run e tarefa presentes, tarefa Ready e ultimo resultado 0; executavel Release alvo existe. Sem atalho Startup, conforme a estrategia atual de evitar duplicata.
+- Validacao: `dotnet build KitLugia.GUI/KitLugia.GUI.csproj -c Release --no-restore` — 0 avisos / 0 erros. `git diff --check` sem erros.
+- Limite: reparo periodico exige o processo aberto. Se todas as entradas forem removidas enquanto o Kit estiver fechado, o reparo so pode ocorrer na proxima abertura manual.
+- Detalhes em `docs/INICIALIZACAO_AUTOMATICA_AUTOREPARO_2026-12-21.md`.
+
+- Complemento da sessao 21/12: SetAutoStart (toggles da UI) agora compartilha _autoStartLock com a reconciliação periódica; sem preferência explícita, entradas antigas contam como intenção e são migradas. A tarefa também precisa ter --tray e RunLevel=Highest para ser aceita como válida.
+
+### Ajuste 21/12 — auto-start somente no startup
+
+- Pedido do usuario: a verificacao de inicializacao deve ocorrer no primeiro startup, sem varreduras periodicas a cada poucos minutos.
+- Removido integralmente StartAutoStartWatchdog, timer e campos associados. App.OnStartup nao dispara mais uma segunda reconciliacao; MainWindow chama EnsureAutoStartMethods uma vez quando o estado do tray esta pronto.
+- Alteracoes explicitas nos toggles continuam aplicando imediatamente via SetAutoStart, sob _autoStartLock.
+- Build Release GUI: 0 avisos / 0 erros; git diff --check limpo; rg confirmou ausencia de referencias ao watchdog de auto-start.
+- Documento atualizado: docs/INICIALIZACAO_AUTOMATICA_AUTOREPARO_2026-12-21.md.
+
+### Auditoria 21/12 — atividades em segundo plano
+
+- Auditoria somente leitura de timers, workers, ciclo de startup, TrayIconService e monitores. Nenhuma preferência, serviço, processo ou código executável foi alterado.
+- Preferências observadas: GameBoost ligado; RAM Limiter 500 ms com Discord 300 MB, Opera 200 MB e Firefox 500 MB habilitados (Roblox desligado); monitor principal 5 s; standby clean ligado; Explorer Turbo ligado; UI watchdog 500 ms; MemoryCleaner 30 s; AudioAntiStutter, AutoClean e DownloadBoost desligados.
+- ProBalance legado `0` não equivale a desligado: Auto tem preferência por motor e default `true` quando a chave não existe. Timer dedicado de 3 s roda quando GameBoost está inicializado.
+- Explorer watchdog continua acordando a cada 2 s mesmo depois de aplicar o turbo, embora retorne cedo quando o PID atual já foi processado. Monitor Avançado tem preferências ligadas, mas suas chamadas de start encontradas não incluem o cold-start normal.
+- A consulta de processos não encontrou KitLugia em execução no ambiente de inspeção; faltou medição de CPU/RAM ao vivo. Relatório e classificação em `docs/AUDITORIA_PROCESSOS_SEGUNDO_PLANO_2026-12-21.md`.
+
+### Ajuste 21/12 — Turbo Explorer silencioso e watcher sob demanda
+
+- O timer do Turbo Explorer agora pausa após aplicar o F11 na primeira janela de pasta; o processo observado é acompanhado por `Process.Exited` para rearmar o watcher somente após restart do Explorer.
+- O timer só permanece ativo enquanto procura o Explorer ou aguarda a primeira janela após restart. Desativar a preferência encerra timer e observação; reativar reinicia o watcher.
+- Removido fallback visível: se não conseguir aplicar alpha zero, o F11 é cancelado. Janelas que já usam `WS_EX_LAYERED` são ignoradas para preservar seu estado visual; `PostMessage` não ativa a janela nem rouba foco.
+- Build Release GUI aprovado: 0 avisos / 0 erros; `git diff --check` limpo. Teste visual funcional não executado para não interferir nas janelas abertas do Explorer.
+- Documento: `docs/TURBO_EXPLORER_EXECUCAO_SILENCIOSA_2026-12-21.md`.
+
+### Otimização 21/12 — atividades em segundo plano
+
+- `BackgroundTaskTracker`: timer de duração de 1 s agora inicia somente quando a primeira tarefa fica ativa e para quando a última termina/cancela; singleton não mantém tick em idle.
+- `ShowWindowMonitor`: espera o evento nomeado ou o cancelamento via `WaitHandle.WaitAny`, sem acordar a cada segundo quando não há solicitação.
+- `Monitor Avançado`: cold-start agora respeita `EnableSmartAlerts` / `EnableBehaviorAnalysis`; inicia se pelo menos um estiver ativo e para quando ambos desligam. Safe Mode/Dispose têm precedência.
+- `GameBoost/ProBalance`: timer de 3 s agora só existe quando GameBoost e a opção ProBalance do motor atual estão ligados. Troca de motor, modo personalizado e toggle reconciliam o timer imediatamente.
+- Alertas e tooltip do Monitor Avançado agora atualizam `NotifyIcon` no Dispatcher; Behavior Analysis limita alertas repetidos de anomalia por processo a um por 5 min sem parar a coleta.
+- Mantidos RAM Limiter (500 ms configurado, worker sem sobreposição e Direct cooldown mínimo 2 s), monitor principal (5 s), GameBoost hook (fallback 250 ms apenas se hook falhar), MemoryCleaner (30 s com gate/backoff), UI watchdog (500 ms), Explorer Turbo (watcher pausa após aplicar) e standby (com cooldown interno). Nenhuma preferência foi alterada.
+- Validação: GUI Release build 0 avisos/0 erros; `tests/RamLimiterBench` ALL PASS; `tests/gbengine` todos passaram; `tests/gbauto` todos passaram e encerrou o processo de teste `charmap.exe` com prioridade restaurada. `git diff --check` exit 0, com avisos de line-ending em arquivos preexistentes não relacionados.
+- Não foi possível medir idle real: KitLugia não estava em execução no host. As reduções de wakeups são inferidas do código, não medições ETW/PerfMon. RAM Limiter e Monitor Avançado mantêm enumeração periódica por nome/processo para preservar resposta e amostras; não foi criado watcher global.
+- Relatório: `docs/OTIMIZACAO_ATIVIDADES_SEGUNDO_PLANO_2026-12-21.md`.
+
+## 2026-12-22 — Alertas sonoros repetidos de CPU
+
+- Causa: `CheckSmartAlerts()` emitia `NotifyIcon.ShowBalloonTip` para cada processo acima do limiar e repetia o aviso a cada cinco minutos enquanto a CPU permanecesse alta.
+- Correção em `TrayIconService`: exige três amostras consecutivas acima do limiar e rearma após recuperação abaixo de 85% do limiar; reinicia estado quando muda o PID observado. RAM e processo sem resposta mantêm cooldown de cinco minutos.
+- Documento: `docs/ALERTA_CPU_SONORO_2026-12-22.md`.
+- Build Release da GUI: 0 avisos, 0 erros. Teste acústico em sessão interativa ainda depende de validação manual.
+
+## 2026-12-22 — Smart Alerts / AntiLeak / AutoFixTweaks
+
+- Smart Alerts e AntiLeak agora compartilham `ProcessAlertThrottle`: cooldown 5 min por PID+CreationTimeUtcTicks+categoria e espaçamento global de 60 s; reserva atômica, sem cooldown por nome. AntiLeak mantém coleta/baseline durante supressão; amostras e logs usam identidade da instância.
+- Behavior Analysis também usa identidade por instância e `Logger.LogOnce`, removendo cooldown de anomalia por nome.
+- Telemetry Scheduled Tasks serializa Apply/IsApplied para evitar corrida dos dois caminhos de startup; pastas ausentes são N/A, falhas de enumeração são fail-closed e isoladas por pasta. Preferência legado continua independente da manutenção geral.
+- Sleep Study corrigiu parser pt-BR (`Status: Desabilitado`) e só anuncia aplicação/reversão após readback completo dos três canais + AnalyzeSystem.
+- UI Freeze 1158 ms confirmado, mas causa não comprovada; contenção de `_throttleLock` no caminho foreground é hipótese a instrumentar. RAM Limiter usa Working Set agregado e trim seletivo, não teto rígido; GameBoost não teve bug demonstrado no log.
+- Validação: ProcessAlertThrottleAudit 19/19; TweakRegistryAudit 72/72 somente leitura; `dotnet build KitLugia.sln -c Release --no-restore` 0 avisos/erros. Nenhum estado real de Registro/serviço/tarefa/Event Log/plano de energia foi alterado.
+- Relatório: `docs/AUDITORIA_SMART_ALERTS_ANTILEAK_AUTOFIX_2026-12-22.md`.
+
+## 2026-12-22 — Correção complementar do Task Scheduler
+
+- Causa adicional confirmada de Telemetry Scheduled Tasks: os dois caminhos em `TelemetryTaskFolders` terminavam em `\`; `TaskService.GetFolder` devolvia `null` para ambos. Sem a barra final, o host resolve 5 tarefas Application Experience (4 habilitadas) e 2 tarefas CEIP (0 habilitadas). Corrigidos os caminhos e adicionado teste de contrato.
+- O estado atual de TelemetryTasks deve continuar `false` até as quatro tarefas habilitadas serem realmente desativadas; nenhum Apply foi executado por restrição de não modificar o sistema.
+- Atualização no relatório `docs/AUDITORIA_SMART_ALERTS_ANTILEAK_AUTOFIX_2026-12-22.md`.
+---
+
+# Sessao 22/12 - Toggles que nao respondiam: TweaksPage + SecurityPage + ExmTweaksPage
+
+Pedido: "corrija todos os problemas da TweaksPage incluindo os que fazem os botoes nao
+responderem ao clicar nos toggles e procure em outras paginas o mesmo problema".
+
+**CAUSA MEDIDA (sonda `tests/TweaksClickProbe`, que abre a pagina real fora da tela):**
+1. `TweaksPage.LoadCurrentStatus` usava `Dispatcher.Invoke` dentro de `Task.Run` sem
+   `finally`: excecao/retorno antecipado deixava `_isLoading=true` e TODO handler com
+   `if (_isLoading) return;` virava no-op silencioso (o switch mudava de estado visual e
+   nada acontecia). O bloco de UI tambem relia 5 tweaks do Registro NA THREAD DE UI.
+2. 25 handlers da TweaksPage (VBS, Bing, MemoryUsage, BackgroundApps, NDU, ServiceStartup,
+   NoAutoReboot, DiagnosticServices, PowerThrottling, GdiScaling, CoreParking, IoLock,
+   InputQueue, StartupDelay, FastStartup, BootMenu, NumLock, WaitToKill, QuickAppKill,
+   ClearPageFile, VerboseStatus, MenuDelay, VisualFX, IconCache, PCA + MaintainTweaks)
+   rodavam sc.exe/fsutil/bcdedit/salvar-todos-os-tweaks na thread de UI (congelava a pagina
+   por segundos) e nao reliam o estado real: gravacao falha = UI "aplicado" mentindo.
+3. `VramToggle_Click`: se `Tag` nao fosse string o handler saia do `if` sem fazer nada.
+4. `_isLoading` global bloqueava QUALQUER outro toggle enquanto uma operacao rodava. Agora
+   ha `_loadCompleted` (so durante a carga inicial) + cada handler desabilita o proprio
+   controle; se a carga ainda nao terminou o switch e devolvido ao estado anterior.
+5. `SecurityPage.LoadStateAsync` nao tinha try/finally -> uma excecao (WMI/Registro) deixava
+   `_isLoading=true` para sempre: TODOS os toggles da pagina mortos. `BtnMaxSecurity`,
+   `BtnGamingMode` e `BtnRestoreDefaults` tambem nao tinham finally. `ChkSmartScreen_Click`
+   sem try/catch deixava o checkbox desabilitado; `ChkDefender_Click` esquecia de reabilitar
+   no caminho de falha.
+6. `ExmTweaksPage`: os 6 toggles de BCDEDIT rodavam bcdedit (1-4 s) na thread de UI sem
+   try/catch; `ChkX2Apic` nao existia na tabela de carga (nunca restaurava estado);
+   `ChkIncreaseUserVa` lia `SessionViewSize` do Registro mas gravava `increaseuserva` no BCD.
+   5 botoes de limpeza (flush/cache WU/recent/IE/dumps) ficavam `IsEnabled=false` para
+   sempre depois de clicados. Guardas `if (_isLoading) return;` agora devolvem o switch.
+
+**CORRECOES:**
+- `KitLugia.GUI/Pages/TweaksPage.xaml.cs`: helper `ToggleVerifiedAsync` (Task.Run + releitura
+  real + persistencia so do confirmado + catch/finally), handlers migrados, `_loadCompleted`,
+  `LoadCurrentStatus` com finally e sem leitura sincrona no UI thread, `VramToggle_Click`
+  com PnP ausente tratado, catches dos 4 tweaks de GPU sem leitura de Registro na UI thread.
+- `KitLugia.GUI/Pages/SecurityPage.xaml.cs`: try/finally nos 3 botoes de acao, LoadStateAsync
+  com catch/finally, SmartScreen com try/catch/finally, ChkDefender reabilita em falha.
+- `KitLugia.GUI/Pages/ExmTweaksPage.xaml.cs`: 6 BCDEDIT async + verificacao por ReadBcdedit,
+  entradas de carga corrigidas (X2Apic/IncreaseUserVa), 5 botoes reabilitados, guardas
+  devolvem o switch.
+
+**VERIFICACAO:**
+- Build `KitLugia.GUI` Debug: 0 erros (OutDir temporario C:/kltmpbuild3).
+- `tests/UiShotHarness --only Tweaks,Security,ExmTweaks`: 4 paginas capturadas, 0 falhas.
+- `tests/TweaksClickProbe` (novo): `_isLoading=False`, 73 toggles carregados, clique em
+  toggle inofensivo (Timer/MenuDelay) executa e atualiza label.
+- Nenhuma escrita de Registro real durante a validacao (fora os 2 toggles de teste da
+  sonda, restaurados ao estado anterior).
+
+---
+
+# Sessao 23/12 - Alertas do Kit nao nascem mais ligados + SettingsPage simplificada
+
+Pedido: "investigue as notificacoes do kit que nao devem ser ativadas sozinhas (print do
+Monitoramento avancado) e verifique a pagina de configuracoes, deixando mais simples com
+os 'i' de informacao e textos mais faceis".
+
+**1. ALERTAS INTELIGENTES (opt-in):**
+- `TrayIconService`: `_enableSmartAlerts`, `EnableRamAlerts`, `EnableCpuAlerts`,
+  `EnableUnresponsiveAlerts` e `_enableBehaviorAnalysis` nasciam `true`; o
+  `LoadSettings` tambem usava fallback `true` e, sem chave no Registro, os campos
+  ficavam ligados -> o Kit disparava baloes de RAM/CPU sozinho (o print mostrava
+  "RAM alta por processo" ligado). Agora todos nascem `false` e o fallback e' `false`.
+- **Migracao unica** `SmartAlertsOptInMigrated` (gravada em `SaveSettings`): instalacoes
+  antigas que gravaram `Enable*=1` por causa do padrao antigo sao desligadas uma vez;
+  quem quiser reativa em Configuracoes > Monitoramento avancado.
+- Os demais baloes ja eram opt-in: Anti-Leak (`AntiLeak=false`), limpeza global
+  (`AutoCleanEnabled=false`), aviso de minimizado (acao do usuario).
+
+**2. SettingsPage.xaml redesenhada (visual mais limpo + InfoButton):**
+- Cada opcao ganhou um `controls:InfoButton` (dourado) com a explicacao tecnica completa
+  no tooltip; os textos visiveis viraram frases curtas (1 linha).
+- Removidos os paragrafos longos (tipos de alerta, sistema/historico, catalogo por area)
+  que foram para tooltips dos "i".
+- Secoes com o mesmo padrao: icone "i" na coluna 0, titulo/subtitulo na 1, controle na 2.
+- `ToggleSmartAlerts` e `ToggleBehaviorAnalysis` com `IsChecked="False"`.
+- Todos os nomes/handlers preservados (nada de code-behind mudou).
+
+**Verificacao:**
+- Build `KitLugia.GUI` Debug: 0 erros.
+- `UiShotHarness --only Settings`: SettingsPage/AdvancedRamCleanSettingsPage/TraySettingsPage
+  capturadas, 0 falhas; print da SettingsPage conferido (tudo alinhado, sem corte).
+- Registro do host conferido: `EnableSmartAlerts=1`, categorias=0 (estado atual do usuario;
+  a migracao desliga na proxima abertura sem o marcador).
+
+## Ajuste 23/12 (cont.) - icones de informacao da SettingsPage
+- Print do usuario mostrou os "i" espalhados (alguns em cabecalho alinhados a DIREITA, e as
+  linhas "RAM alta por processo"/"CPU alta sustentada" sem icone) e apagados.
+- `SettingsPage.xaml`: todo "i" ficou na COLUNA DA ESQUERDA (inclusive os de cabecalho
+  TIPOS DE ALERTA / SISTEMA / CONFIGURACOES POR AREA / TESTE DE PAGINAS / MODO
+  DESENVOLVEDOR, que antes ficavam no canto direito ou nao existiam); "RAM alta", "CPU alta"
+  e "Processo nao responsivo" ganharam o icone para alinhar a coluna.
+- `Controls/InfoButton.xaml`: Opacity do glifo 0.65 -> 0.9 (hover continua 1.0), resolve o
+  "meio apagado" em todas as paginas que usam o controle.
+- Build Debug 0 erros/0 avisos; UiShotHarness --only Settings 0 falhas; prints (topo e
+  scroll 650) conferidos: todos os "i" na mesma coluna, nada a direita.
+
+## Ajuste 24/12 - legibilidade dos textos da SettingsPage
+- Print do usuario: textos "meio embacados". Causa: descricoes em FontSize=11 com
+  TextMuted (#8A8A8A) e WPF sem TextFormattingMode=Display (antialias "Ideal" borra
+  em tamanho pequeno).
+- `SettingsPage.xaml`: descricoes passaram para FontSize=12 e #B8B8B8; rotulos
+  internos (TIPOS DE ALERTA, textos de status) para #B8B8B8; a Page ganhou
+  `TextOptions.TextFormattingMode="Display"`, `TextOptions.TextRenderingMode="ClearType"`,
+  `SnapsToDevicePixels="True"` e `UseLayoutRounding="True"` (texto nitido).
+- Build Debug 0 erros; UiShotHarness Settings 0 falhas; print conferido (legivel, sem blur).
+
+## Ajuste 24/12 (cont.) - "i" so nas linhas + grupo de alertas conectado ao master
+- Revisao dos "i" (pedido): "i" no cabecalho de secao confundia com icone de linha e
+  repetia informacao. Removidos dos cabecalhos TIPOS DE ALERTA, SISTEMA, CONFIGURACOES
+  POR AREA, TESTE DE PAGINAS e MODO DESENVOLVEDOR. As informacoes viraram notas curtas
+  em cinza (historico de tarefas/notificacoes, cooldown dos alertas) ou ja estavam na
+  descricao. Ficou um padrao unico: "i" dourado somente nas linhas de opcao, na coluna
+  da esquerda.
+- Grupo de alertas: as 3 opcoes dependentes (RAM alta, CPU alta, Processo nao responsivo)
+  ficaram dentro de `AlertTypesGroup` (Border fundo #151515, barra esquerda #3A3A3A) e
+  escurecem juntas (Opacity 0.55) quando "Alertas inteligentes" esta off, com a dica
+  "TIPOS DE ALERTA — desligados enquanto 'Alertas inteligentes' estiver off" (dourada)
+  logo abaixo do toggle que liga o grupo. `UpdateThresholdStatus` controla grupo + dica
+  (removidas as opacidades individuais dos 3 toggles).
+- Build Debug 0 erros/0 avisos; UiShotHarness Settings 0 falhas; print conferido.
+
+## Ajuste 24/12 (cont.) - campos numericos dos limiares no padrao da barra de busca
+- Print do usuario: os campos "2048"/"80" (Limiar de RAM/CPU) usavam `DarkTextBoxStyle`,
+  que anima borda/fundo por 0,2 s no hover/foco (o mesmo "pisca" que fez nascer o
+  SearchTextBoxBaseStyle). Alem disso pareciam texto solido.
+- `Themes/BaseStyles.xaml`: novo `NumberInputStyle` derivado do padrao da barra de busca
+  (#1A1A1A, borda #333 -> #555 hover -> dourada no foco, caret/selection dourados,
+  padding 10, altura 32, SEM animacoes, sem lupa/placeholder).
+- `SettingsPage.xaml`: TxtHighRamThreshold (MaxLength 6) e TxtHighCpuThreshold (3) usam
+  o novo estilo; `GotKeyboardFocus` seleciona todo o valor ao entrar e `KeyDown` com
+  Enter confirma movendo o foco (o commit segue no LostFocus que valida e salva).
+- Build Debug 0 erros/0 avisos; UiShotHarness Settings 0 falhas; crop conferido: campos
+  com caixa arredondada e digitos brancos.
+
+## Ajuste 24/12 (cont.) - limiares de RAM/CPU dentro do grupo de alertas, so visiveis quando ativos
+- Pedido do usuario: os campos "Limiar de RAM/CPU" deviam pertencer ao bloco cinza de
+  alertas, ficar logo abaixo do toggle que os ativa e so aparecer quando o toggle esta ligado.
+- `SettingsPage.xaml`: removidas as duas linhas soltas de limiar embaixo do grupo.
+  Dentro de `AlertTypesGroup`, cada alerta ganhou uma linha-filha indentada (`PanelRamThreshold`
+  apos "RAM alta por processo"; `PanelCpuThreshold` apos "CPU alta sustentada") com
+  "Avisar acima de [campo] MB por processo (min. 512)" / "% de CPU (10-100)". As duas
+  comecam com Visibility=Collapsed.
+- `SettingsPage.xaml.cs`: `UpdateThresholdStatus` apenas controla Grupo/opacidade + dica +
+  visibilidade dos paineis (so quando master E categoria estao on) e IsEnabled dos campos;
+  textos antigos dos status ("Alertas inteligentes desligados - o limite fica guardado")
+  foram removidos da UI.
+- Build Debug 0 erros/0 avisos; UiShotHarness Settings 0 falhas; print conferido: grupo
+  fechado com as 3 opcoes, sem linhas de limiar quando desligado.
+
+## 24/12 - Validacao do usuario e documentacao da SettingsPage
+- Usuario confirmou que a pagina ficou "muito melhor" (alertas opt-in, "i" so nas linhas
+  a esquerda, grupo cinza ligado ao master, limiares aninhados e visiveis so quando o
+  alerta esta ativo, texto legivel e campos numericos sem animacao).
+- Documentacao consolidada em `docs/SETTINGS_PAGE_UX_2026-12-24.md` (layout final por
+  secao, comportamentos do code-behind, arquivos afetados e verificacoes) e nota de
+  atualizacao adicionada em `docs/AUDITORIA_CONFIGURACOES_E_CENTRAL_CONFIG_2026-12-22.md`.
+
+## 24/12 - Dashboard: auditoria da Otimizacao Inteligente (1-clique) vs TweaksPage
+- Pedido: conferir se os comandos do 1-clique sao os mesmos da TweaksPage e se aplica de fato.
+- Documento completo: `docs/DASHBOARD_SMART_OPTIMIZATION_AUDIT_2026-12-24.md`.
+- Corrigido em `KitLugia.Core/OptimizationOrchestrator.cs`, `OptimizationSettings.cs` e
+  `DashboardPage.xaml.cs`:
+  - VRAM agora usa `SetVramTweakForGpu(pnp, ...)` (mesmo caminho da TweaksPage, persiste PnP);
+  - Modo Extreme usa `OptimizeVisualFX()` (mesmo toggle de Visuais da TweaksPage);
+  - Verbose usa `EnableVerboseStatus()` (mesmo metodo), Game Mode idem com texto correto;
+  - cada etapa verifica o estado real e, se algo falhar, o fluxo lanca erro (o toast nao
+    anuncia mais SUCCESS falso);
+  - `ChkTurboShutdown` deixa de inverter o tweak a cada clique (checa IsFastShutdownEnabled);
+  - `RevertAllOptimizationsAsync` agora reverte Game Mode, Verbose e Visuais tambem.
+- Pendencia anotada: coluna "Otimizacao do Criador" tem divergencias (ChkCrDiag dispara
+  DisableDiagTrack com rotulo DPS/Wdi; ChkCrVbs usa DisableVBSCodeIntegrity vs ToggleVbs).
+- Build Debug 0 erros/0 avisos. Nenhuma escrita real no Registro durante a auditoria.
+
+## 24/12 - Dashboard: alinhamento final da coluna "Otimizacao do Criador"
+- ChkCrDiag -> DisableDiagnosticServices/EnableDiagnosticServices (rotulo DPS/Wdi, igual
+  ao toggle de Diagnostico da TweaksPage; antes chamava DisableDiagTrack).
+- ChkCrVbs -> SetVbsEnabled(!marcado) deterministico (mesmo ajuste de VBS da TweaksPage;
+  antes mexia em HVCI com DisableVBSCodeIntegrity).
+- ChkCrGameBar -> novo TrayIconService.SetGameBarPresenceWriterDisabled(bool): renomeia
+  GameBarPresenceWriter.exe -> .bak e restaura, persistindo a flag do auto-fix (antes
+  chamava DisableGameBar, que mexia em Game Mode/GameDVR sem relacao com o rotulo).
+- LoadCreatorTweaksAsync passou a ler IsDiagnosticServicesDisabled e o estado real do
+  GameBarPresenceWriter (flag do Tray ou presenca do .bak).
+- BtnAtivarTodosCriador_Click agora DISPARA o Click de cada checkbox (antes so mudava
+  IsChecked e nao aplicava nada).
+
+## 24/12 - AppsPage: fallbacks de desinstalacao
+- Documento: `docs/APPSPAGE_UNINSTALL_FALLBACKS_2026-12-24.md`.
+- `DeepUninstaller.RunUninstallPhaseAsync` virou cascata: principal -> QuietUninstallString
+  -> msiexec /x {GUID} /qn /norestart -> desinstalador descoberto em modo silencioso.
+  Para em cancelamento do usuario (1602/NSIS 1-2), mantem timeout como pending, e detecta
+  "desinstalador que retorna 0 sem remover" (app ainda registrado + <2s).
+- `IsAppStillRegistered` agora cobre HKCU alem de HKLM/WOW6432Node.
+- `FailedUninstallWindow` ganhou botao "Forcar remocao" (ForceDeleteProgram com restore
+  point + Lixeira/backup) e callback onForceRemoved (AppsPage tira o app da lista).
+- Build Debug 0 erros/0 avisos.
+
+## 24/12 - Protecao de disco (Disk I/O Guard) - pesquisa + implementacao
+- Pesquisa: SetIoRateControlInformationJobObject (limite duro por job) NAO e suportado
+  no Windows 10 1607+/11 (docs Microsoft). Alternativas viaveis: prioridade de I/O por
+  processo (NtSetInformationProcess ProcessIoPriority=33) e hard throttling por
+  duty-cycle (NtSuspendProcess/NtResumeProcess) - a mesma tecnica do Process Lasso.
+- Novo `KitLugia.Core/TaskManager/DiskIoGuard.cs`: loop proprio (so quando habilitado),
+  mede % Disk Time + GetProcessIoCounters por processo (via ProcessIoHelper), detecta
+  os mais pesados (>30 MB/s com disco >=85%), baixa a prioridade de I/O para Muito Baixa
+  e aplica duty-cycle de 200 ms com teto configuravel (padrao 50%). Protege processos
+  criticos, o app em primeiro plano e o Kit. Libera apos 3s abaixo do limiar.
+- `TrayIconService`: DiskGuardEnabled (default false, opt-in) e DiskGuardMaxPercent
+  (default 50, 10-90) em HKCU\Software\KitLugia\TraySettings; ApplyDiskGuardSettings e
+  DiskIoGuard.Stop() no DisposeCore.
+- `SettingsPage.xaml/.cs`: secao "PROTECAO DE DISCO (SSD)" com toggle + campo numerico
+  (NumberInputStyle, 50) + tooltips e status.
+- Doc: `docs/DISK_IO_GUARD_2026-12-24.md` (inclui citacao da limitacao da API).
+- Build Debug 0 erros/0 avisos; UiShotHarness Settings 0 falhas; nenhum processo real
+  suspenso na validacao.
+
+## 24/12 - Monitor de RAM: card "Disco por processo" (recolhivel, minimizado)
+- Novo `KitLugia.Core/TaskManager/DiskMetrics.cs`: % Disk Time, Avg. Disk sec/Transfer
+  (ms) e Disk Bytes/sec via PerformanceCounter("PhysicalDisk", ..., "_Total") reutilizado.
+- `TraySettingsPage.xaml/.cs`: card no rodape "DISCO POR PROCESSO - uso, leitura/escrita,
+  IOPS e latencia", iniciando Collapsed (chevron ▶/▼). Ao expandir, amostra em Task.Run
+  com ProcessIoHelper.SampleProcessIo + DiskMetrics.Read e lista os top 12 processos:
+  PROCESSO | DISCO % | LEITURA | ESCRITA | IOPS. Cabecalho: uso global, latencia media
+  e total do disco. Timer de 2s so atualiza com o card aberto.
+- Teste: `tests/DiskCardProbe` (novo) abriu a pagina, clicou no toggle e viu 11 itens e o
+  resumo real ("Disco: 1% ... 8,3 MB/s"); UiShotHarness TraySettings 0 falhas; build 0/0.
+- Doc: `docs/RAM_MONITOR_DISK_CARD_2026-12-24.md`.
+
+## 24/12 - Fix crash no Dashboard (LoadCreatorTweaksAsync)
+- `Application.Current.MainWindow` era lido DENTRO do Task.Run (GameBar state); e um
+  DispatcherObject e lanca InvalidOperationException "thread diferente" ao abrir o
+  Dashboard. Agora o flag do Tray e capturado na thread de UI antes do Task.Run.
+- Build Debug 0 erros/0 avisos.
+
+## 24/12 - Card "Disco por processo": acoes por linha
+- Coluna ACOES em cada linha: 🎯/✔ Limitar/Liberar (DiskIoGuard.ThrottleManually /
+  ReleaseManual), ⛔ Encerrar (Process.Kill com confirmacao) e 📂 Abrir local
+  (explorer /select). Limitacao manual roda mesmo com o guardiao automatico desligado.
+- `DiskIoGuard`: IsThrottled, IsManualThrottled, ThrottleManually, ReleaseManual;
+  estado ganhou flag Manual; loop considera HasAnyThrottled; Configure(false) so chama
+  ReleaseAllAuto (nao cancela limite manual); sampler ignora entradas manuais.
+- Testes: tests/DiskGuardProbe (notepad: throttled=true -> vivo -> liberado=false);
+  tests/DiskCardProbe (12 itens + resumo). Build 0 erros/0 avisos.
+
+## 24/12 - Disco por processo: controles iguais ao RAM Limiter + overlay de config
+- Nova linha: campo limite % (NumberInputStyle no overlay), 🎯/✔ aplicar-liberar,
+  ⚙️ overlay, toggle ativar/desativar e ✕ remover config.
+- Core: DiskLimitStore (HKCU\Software\KitLugia\DiskGuard\Processes\<nome>) +
+  DiskIoGuard.SetConfiguredProcesses/ReleaseByName + ThrottleState.PercentOverride;
+  duty-cycle agora e por processo (cada um no seu %); sync a cada 3s pega novas instancias.
+- UI: Controls/DiskProcessConfigOverlay (ativar, limite %, encerrar, abrir local, salvar).
+  TrayIconService.ReloadDiskProcessLimits() reaplica tudo via ApplyDiskGuardSettings.
+- Testes: DiskGuardProbe cobre ThrottleManually/ReleaseManual e config persistida
+  (notepad 40% -> throttled -> lista vazia -> liberado). DiskCardProbe OK. Build 0/0.

@@ -1,15 +1,19 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
+using System.Text;
 
 namespace KitLugia.Core
 {
     public static class MemoryOptimizer
     {
         // P/Invoke Constants & Enums
-        private const int SystemFileCacheInformation = 21;
+        // Mem Reduct usa a variante EX (81), que e a classe nativa indicada
+        // para alterar o cache do sistema com SYSTEM_FILECACHE_INFORMATION.
+        private const int SystemFileCacheInformationEx = 81;
         private const int SystemMemoryListInformation = 80;
         private const int SystemCombinePhysicalMemoryInformation = 130;
+        private const int SystemRegistryReconciliationInformation = 155;
         
         // Commands for SystemMemoryListInformation
         private const int MemoryEmptyWorkingSets = 2;
@@ -97,6 +101,30 @@ namespace KitLugia.Core
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "FindFirstVolumeW")]
+        private static extern IntPtr FindFirstVolume(StringBuilder volumeName, uint bufferLength);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "FindNextVolumeW")]
+        private static extern bool FindNextVolume(IntPtr findVolume, StringBuilder volumeName, uint bufferLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FindVolumeClose(IntPtr findVolume);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
+        private static extern IntPtr CreateFile(string fileName, uint desiredAccess, uint shareMode,
+            IntPtr securityAttributes, uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FlushFileBuffers(IntPtr file);
+
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint OPEN_EXISTING = 3;
+        private const int ERROR_NO_MORE_FILES = 18;
 
         // ★ CORREÇÃO 28/09: layout nativo = DWORD(4) + LUID(8, alinhado a 4) + DWORD(4) = 16 bytes.
         // Com Pack=1 o campo caía no offset 1 e com o layout padrão no offset 8 — nos dois casos
@@ -562,23 +590,47 @@ namespace KitLugia.Core
             bool StandbyPriority0 = true,
             bool StandbyList = false,
             bool ModifiedList = false,
-            bool CombineLists = true);
+            bool CombineLists = true,
+            bool RegistryCache = true,
+            bool ModifiedFileCache = true);
 
         private const string AdvancedSettingsKey = @"Software\KitLugia\AdvancedRamClean";
+
+        private static int ReadAdvancedSetting(Microsoft.Win32.RegistryKey? key, string name, int fallback)
+        {
+            try
+            {
+                object? value = key?.GetValue(name);
+                return value switch
+                {
+                    int i => i,
+                    long l when l >= int.MinValue && l <= int.MaxValue => (int)l,
+                    double d when d >= int.MinValue && d <= int.MaxValue => (int)d,
+                    string s when int.TryParse(s, System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out int parsed) => parsed,
+                    byte[] b when b.Length == 4 => BitConverter.ToInt32(b, 0),
+                    byte[] b when b.Length == 8 && BitConverter.ToInt64(b, 0) >= int.MinValue &&
+                        BitConverter.ToInt64(b, 0) <= int.MaxValue => (int)BitConverter.ToInt64(b, 0),
+                    _ => fallback
+                };
+            }
+            catch { return fallback; }
+        }
 
         public static AdvancedCleaningSettings LoadAdvancedCleaningSettings()
         {
             try
             {
                 using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AdvancedSettingsKey);
-                int Read(string name, int fallback) => Convert.ToInt32(key?.GetValue(name, fallback) ?? fallback);
                 return new AdvancedCleaningSettings(
-                    WorkingSet: Read("WorkingSet", 1) == 1,
-                    SystemFileCache: Read("SystemFileCache", 1) == 1,
-                    StandbyPriority0: Read("StandbyPriority0", 1) == 1,
-                    StandbyList: Read("StandbyList", 0) == 1,
-                    ModifiedList: Read("ModifiedList", 0) == 1,
-                    CombineLists: Read("CombineLists", 1) == 1);
+                    WorkingSet: ReadAdvancedSetting(key, "WorkingSet", 1) == 1,
+                    SystemFileCache: ReadAdvancedSetting(key, "SystemFileCache", 1) == 1,
+                    StandbyPriority0: ReadAdvancedSetting(key, "StandbyPriority0", 1) == 1,
+                    StandbyList: ReadAdvancedSetting(key, "StandbyList", 0) == 1,
+                    ModifiedList: ReadAdvancedSetting(key, "ModifiedList", 0) == 1,
+                    CombineLists: ReadAdvancedSetting(key, "CombineLists", 1) == 1,
+                    RegistryCache: ReadAdvancedSetting(key, "RegistryCache", 1) == 1,
+                    ModifiedFileCache: ReadAdvancedSetting(key, "ModifiedFileCache", 1) == 1);
             }
             catch (Exception ex)
             {
@@ -639,15 +691,50 @@ namespace KitLugia.Core
                         try
                         {
                             Marshal.StructureToPtr(cacheInfo, buffer, false);
-                            int status = NtSetSystemInformation(SystemFileCacheInformation, buffer, size);
+                            int status = NtSetSystemInformation(SystemFileCacheInformationEx, buffer, size);
                             if (status == 0) completed.Add("System File Cache");
                             else failures.Add($"System File Cache: NTSTATUS 0x{unchecked((uint)status):X8}.");
                         }
                         finally { Marshal.FreeHGlobal(buffer); }
                     }
 
-                    if (settings.ModifiedList)
-                        RunMemoryCommand(MemoryFlushModifiedList, "Modified Page List");
+                    // Flush dos caches de arquivo modificados em cada volume. Isso grava
+                    // dados pendentes; nao e uma purga de RAM e por isso roda somente
+                    // quando a opcao correspondente esta habilitada pelo usuario.
+                    if (settings.ModifiedFileCache)
+                    {
+                        var flush = FlushModifiedFileCache();
+                        if (flush.FlushedVolumes > 0)
+                            completed.Add($"Modified File Cache ({flush.FlushedVolumes}/{flush.TotalVolumes} volumes)");
+                        failures.AddRange(flush.Failures);
+                    }
+
+                    // Modified Page List e a opcao explicitamente agressiva: o Mem Reduct
+                    // a exclui do auto-clean por risco de congelamento/I/O. Quando habilitada,
+                    // grava primeiro as paginas modificadas e so depois considera a standby.
+                    if (mode >= CleaningMode.Bruta && settings.ModifiedList)
+                        RunMemoryCommand(MemoryFlushModifiedList, "Modified Page List", "SeProfileSingleProcessPrivilege");
+
+                    // O preset automatico do Mem Reduct usa a standby de prioridade 0.
+                    // A lista completa so entra quando o usuario escolhe Alta e habilita a opcao.
+                    if (mode >= CleaningMode.Alta && settings.StandbyList)
+                        RunMemoryCommand(MemoryPurgeStandbyList, "Standby List", "SeProfileSingleProcessPrivilege");
+                    else if (settings.StandbyPriority0)
+                        RunMemoryCommand(MemoryPurgeLowPriorityStandbyList, "Low-priority Standby List", "SeProfileSingleProcessPrivilege");
+
+                    // Registry hives: mesma operacao usada pelo Mem Reduct (classe 0x9B).
+                    // Disponivel desde Windows 8.1; nao exige buffer de entrada.
+                    if (settings.RegistryCache)
+                    {
+                        if (!OperatingSystem.IsWindowsVersionAtLeast(6, 3))
+                            failures.Add("Registry Cache: requer Windows 8.1 ou superior.");
+                        else
+                        {
+                            int status = NtSetSystemInformation(SystemRegistryReconciliationInformation, IntPtr.Zero, 0);
+                            if (status == 0) completed.Add("Registry Cache");
+                            else failures.Add($"Registry Cache: NTSTATUS 0x{unchecked((uint)status):X8}.");
+                        }
+                    }
 
                     if (settings.CombineLists)
                     {
@@ -673,14 +760,6 @@ namespace KitLugia.Core
                     }
                 }
 
-                if (mode >= CleaningMode.Alta)
-                {
-                    if (settings.StandbyList)
-                        RunMemoryCommand(MemoryPurgeStandbyList, "Standby List", "SeProfileSingleProcessPrivilege");
-                    else if (settings.StandbyPriority0)
-                        RunMemoryCommand(MemoryPurgeLowPriorityStandbyList, "Low-priority Standby List", "SeProfileSingleProcessPrivilege");
-                }
-
                 // MemoryPurgeStandbyList (4) ja inclui as prioridades baixas;
                 // repetir o comando 5 no modo Bruta nao libera paginas adicionais.
             }
@@ -701,6 +780,62 @@ namespace KitLugia.Core
                 return (false, "Nenhuma operacao habilitada para este modo. Verifique as preferencias avancadas.");
 
             return (true, $"Memoria otimizada ({mode}): {summary}.");
+        }
+
+        /// <summary>
+        /// Grava os dados modificados dos volumes montados, seguindo a mesma
+        /// intencao de _app_flushvolumecache do Mem Reduct. A operacao pode gerar
+        /// I/O e nunca deve ser chamada na thread da interface.
+        /// </summary>
+        private static (int FlushedVolumes, int TotalVolumes, List<string> Failures) FlushModifiedFileCache()
+        {
+            const int volumeBufferLength = 1024;
+            var failures = new List<string>();
+            int total = 0;
+            int flushed = 0;
+            var volumeName = new StringBuilder(volumeBufferLength);
+            IntPtr search = FindFirstVolume(volumeName, volumeBufferLength);
+            if (search == new IntPtr(-1))
+            {
+                failures.Add($"Modified File Cache: FindFirstVolume falhou (Win32 {Marshal.GetLastWin32Error()}).");
+                return (0, 0, failures);
+            }
+
+            try
+            {
+                while (true)
+                {
+                    total++;
+                    string path = volumeName.ToString().TrimEnd('\\');
+                    IntPtr volume = CreateFile(path, GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero,
+                        OPEN_EXISTING, 0, IntPtr.Zero);
+                    if (volume == new IntPtr(-1))
+                    {
+                        failures.Add($"Modified File Cache ({path}): abertura falhou (Win32 {Marshal.GetLastWin32Error()}).");
+                    }
+                    else
+                    {
+                        try
+                        {
+                            if (FlushFileBuffers(volume)) flushed++;
+                            else failures.Add($"Modified File Cache ({path}): flush falhou (Win32 {Marshal.GetLastWin32Error()}).");
+                        }
+                        finally { CloseHandle(volume); }
+                    }
+
+                    volumeName.Clear();
+                    if (FindNextVolume(search, volumeName, volumeBufferLength)) continue;
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != ERROR_NO_MORE_FILES)
+                        failures.Add($"Modified File Cache: enumeracao interrompida (Win32 {error}).");
+                    break;
+                }
+            }
+            finally { FindVolumeClose(search); }
+
+            if (total == 0) failures.Add("Modified File Cache: nenhum volume montado foi encontrado.");
+            return (flushed, total, failures);
         }
 
         /// <summary>

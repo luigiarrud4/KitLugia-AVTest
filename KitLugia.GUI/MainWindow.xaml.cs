@@ -164,6 +164,8 @@ namespace KitLugia.GUI
         DiskConverter,
         WindowsUpdate,
         StoreRemake,
+        Optimization,
+        ProcessMonitor,
     }
 
     public partial class MainWindow : Window, INotifyPropertyChanged
@@ -917,9 +919,8 @@ namespace KitLugia.GUI
                         // O método correto é EnsureAutoStartMethods(): ele reconfigura quando
                         // existe entrada viva/preferência ativa, REGISTRA na 1ª execução e
                         // RESPITA a preferência desligada (valor 0 gravado).
-                        // Também é idempotente e protegido por lock — o App.OnStartup já chama
-                        // este mesmo método em paralelo, e as duas rotinas escreviam no mesmo
-                        // registro/Task Scheduler ao mesmo tempo (corrida).
+                        // É executado uma única vez durante a inicialização da janela e
+                        // protegido por lock contra alterações simultâneas feitas pela UI.
                         TrayIconService.EnsureAutoStartMethods();
                     }
                     catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -1023,11 +1024,16 @@ namespace KitLugia.GUI
             var showWindowToken = _backgroundTasksCts.Token;
             _showWindowMonitor = new System.Threading.Thread(() =>
             {
+                // O evento nomeado é o gatilho real. Espera sem timeout evita acordar
+                // a thread a cada segundo quando nenhuma segunda instância solicita UI.
+                var waits = new System.Threading.WaitHandle[] { _showWindowEvent, showWindowToken.WaitHandle };
                 while (!showWindowToken.IsCancellationRequested)
                 {
                     try
                     {
-                        if (_showWindowEvent.WaitOne(1000))
+                        int signaled = System.Threading.WaitHandle.WaitAny(waits);
+                        if (signaled == 1) break;
+                        if (signaled == 0 && !showWindowToken.IsCancellationRequested)
                         {
                             Dispatcher.Invoke(() =>
                             {
@@ -1249,20 +1255,41 @@ namespace KitLugia.GUI
             {
                 PageType.Dashboard => new DashboardPage(),
                 PageType.Tweaks => new TweaksPage(),
+                PageType.Screen => new ScreenPage(),
                 PageType.Apps => new AppsPage(),
                 PageType.Storage => new CleanupPage(),
                 PageType.Network => new NetworkPage(),
                 PageType.Windows => new WindowsPage(),
+                PageType.Tools => new ToolsPage(0),
+                PageType.Optimization => new OptimizationPage(),
                 PageType.Services => new ServicesPage(),
                 PageType.Repairs => new RepairsPage(),
                 PageType.Drivers => new DriversPage(),
                 PageType.Partitions => new PartitionsPage(),
+                PageType.Winboot => new WinbootPage(),
+                PageType.BcdRepair => new BcdRepairPage(),
+                PageType.DiskConverter => new DiskConverterPage(),
+                PageType.AdvancedTools => new AdvancedToolsPage(),
+                PageType.IsoEditor => new IsoEditorPage(),
                 PageType.TraySettings => new TraySettingsPage(),
                 PageType.Integrity => new IntegrityPage(),
+                PageType.Security => new SecurityPage(),
+                PageType.Privacy => new PrivacyPage(),
+                PageType.Activation => new ActivationPage(),
+                PageType.Update => new UpdatePage(),
                 PageType.GameBoost => new GameBoostPage(),
                 PageType.Diagnostic => new DiagnosticPage(),
                 PageType.SystemInfo => new SystemInfoPage(),
                 PageType.MacSpoof => new MacSpoofPage(),
+                PageType.Server => new ServerPage(),
+                PageType.Rufus => new RufusPage(),
+                PageType.AdvancedRamCleanSettings => new AdvancedRamCleanSettingsPage(),
+                PageType.AllTweaks => new AllTweaksPage(),
+                PageType.ExmTweaks => new ExmTweaksPage(),
+                PageType.Stutter => new StutterPage(),
+                PageType.WinTune => new WinTunePage(),
+                PageType.QuickInstall => new QuickInstallPage(),
+                PageType.Shrink => new ShrinkPage(),
                 PageType.ContextMenu => new ContextMenuPage(),
                 PageType.ContextMenuPreview => new ContextMenuPreviewPage(),
                 PageType.ContextMenuManagerPage => new ContextMenuManagerPage(),
@@ -1271,7 +1298,9 @@ namespace KitLugia.GUI
                 PageType.WinpeTools => new WinpeToolsPage(),
                 PageType.HopsShrink => new HopsShrinkPage(),
                 PageType.ReinstallPreserve => new ReinstallPreservePage(),
+                PageType.WindowsUpdate => new WindowsUpdatePage(),
                 PageType.StoreRemake => new Pages.WindowsSettings.StoreRemakePage(),
+                PageType.ProcessMonitor => new ProcessMonitorPage(),
                 _ => new DashboardPage()
             };
         }
@@ -1575,6 +1604,8 @@ namespace KitLugia.GUI
                 PageType.Network => new NetworkPage(),
                 PageType.Windows => new WindowsPage(),
                 PageType.Tools => new ToolsPage(tabIndex),
+                PageType.Optimization => new OptimizationPage(),
+                PageType.ProcessMonitor => new ProcessMonitorPage(),
                 PageType.GameBoost => new GameBoostPage(),
                 PageType.Services => new ServicesPage(tabIndex),
                 PageType.Repairs => new RepairsPage(),
@@ -2824,6 +2855,22 @@ namespace KitLugia.GUI
             return type switch { NotificationType.Error => 3, NotificationType.Info => 2, NotificationType.Success => 1, _ => 0 };
         }
 
+        // Nunca descarta um toast de progresso ativo: ele mantém o taskId necessário
+        // para receber CompleteProgressToast e registrar o resultado no histórico.
+        // Se todos os visíveis forem progresso, permite exceder temporariamente o limite.
+        private void MakeRoomForToast()
+        {
+            if (ToastContainer.Children.Count < MaxVisibleToasts) return;
+            for (int i = ToastContainer.Children.Count - 1; i >= 0; i--)
+            {
+                if (ToastContainer.Children[i] is LugiaToast candidate && !candidate.IsProgress)
+                {
+                    candidate.Dismiss();
+                    return;
+                }
+            }
+        }
+
         private void ShowNotification(string title, string message, NotificationType type)
         {
             Application.Current.Dispatcher.BeginInvoke(() =>
@@ -2855,10 +2902,7 @@ namespace KitLugia.GUI
                 toast.SetContent(title, message, type);
                 _activeToasts[searchId] = toast;
 
-                if (ToastContainer.Children.Count >= MaxVisibleToasts)
-                {
-                    if (ToastContainer.Children[ToastContainer.Children.Count - 1] is LugiaToast last) last.Dismiss();
-                }
+                MakeRoomForToast();
 
                 ToastContainer.Children.Insert(0, toast);
 
@@ -2897,11 +2941,7 @@ namespace KitLugia.GUI
                 _progressToasts[taskId] = toast;
 
                 // Insere no container
-                if (ToastContainer.Children.Count >= MaxVisibleToasts)
-                {
-                    if (ToastContainer.Children[ToastContainer.Children.Count - 1] is LugiaToast last)
-                        last.Dismiss();
-                }
+                MakeRoomForToast();
                 ToastContainer.Children.Insert(0, toast);
 
                 toast.Dismissed += (t) =>

@@ -202,6 +202,227 @@ namespace KitLugia.Core
                 }
             });
 
+            repairs.Add(new RepairAction
+            {
+                Name = "Restaurar Opção da Lixeira nas Configurações",
+                Category = "Explorer/UI",
+                Icon = "🗑️",
+                Description = "Remove a política que deixa a opção da Lixeira desabilitada ou cinza em Configurações de Ícones da Área de Trabalho.",
+                Execute = () =>
+                {
+                    const string valueName = "{645FF040-5081-101B-9F08-00AA002F954E}";
+                    foreach (var root in new[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine })
+                    {
+                        using var key = root.OpenSubKey(
+                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\NonEnum", writable: true);
+                        key?.DeleteValue(valueName, false);
+                    }
+                    Logger.Log("[SUCESSO] Política que ocultava a Lixeira removida nos escopos de usuário e computador. Reabra Configurações de Ícones da Área de Trabalho.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    const string valueName = "{645FF040-5081-101B-9F08-00AA002F954E}";
+                    return LerDword(Microsoft.Win32.Registry.CurrentUser,
+                               @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\NonEnum", valueName) == 1 ||
+                           LerDword(Microsoft.Win32.Registry.LocalMachine,
+                               @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\NonEnum", valueName) == 1
+                        ? "Uma política ainda oculta a Lixeira no desktop."
+                        : null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Restaurar Ícone da Lixeira no Desktop",
+                Category = "Explorer/UI",
+                Icon = "🗑️",
+                Description = "Reconstrói os caminhos dos ícones cheio/vazio da Lixeira no perfil atual. Corrige o ícone ausente ou que não atualiza corretamente.",
+                Execute = () =>
+                {
+                    string imageResource = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.System), "imageres.dll");
+                    if (!File.Exists(imageResource))
+                        throw new FileNotFoundException("O arquivo de ícones do Windows não foi encontrado.", imageResource);
+                    using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon");
+                    if (key == null) throw new InvalidOperationException("Não foi possível abrir a chave de ícones da Lixeira.");
+                    key.SetValue("", $"{imageResource},-54", Microsoft.Win32.RegistryValueKind.String);
+                    key.SetValue("empty", $"{imageResource},-55", Microsoft.Win32.RegistryValueKind.String);
+                    key.SetValue("full", $"{imageResource},-54", Microsoft.Win32.RegistryValueKind.String);
+                    Logger.Log("[SUCESSO] Ícones cheio/vazio da Lixeira restaurados. Reinicie o Explorer para atualizar a área de trabalho.");
+                },
+                Verify = () =>
+                {
+                    string imageResource = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.System), "imageres.dll");
+                    using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon");
+                    return string.Equals(key?.GetValue("") as string, $"{imageResource},-54", StringComparison.OrdinalIgnoreCase) &&
+                           string.Equals(key?.GetValue("empty") as string, $"{imageResource},-55", StringComparison.OrdinalIgnoreCase) &&
+                           string.Equals(key?.GetValue("full") as string, $"{imageResource},-54", StringComparison.OrdinalIgnoreCase)
+                        ? null : "Os caminhos dos ícones cheio/vazio da Lixeira não estão configurados para imageres.dll.";
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Restaurar Opções do Explorador de Arquivos",
+                Category = "Explorer/UI",
+                Icon = "📁",
+                Description = "Remove bloqueios de política que escondem Opções de Pasta ou desabilitam o acesso às opções do Explorador para o usuário atual.",
+                Execute = () =>
+                {
+                    using (var user = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", writable: true))
+                    {
+                        user?.DeleteValue("DisallowCpl", false);
+                        user?.DeleteSubKeyTree("DisallowCpl", false);
+                        user?.DeleteValue("NoFolderOptions", false);
+                    }
+                    using (var machine = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", writable: true))
+                        machine?.DeleteValue("NoFolderOptions", false);
+                    Logger.Log("[SUCESSO] Restrições de Opções de Pasta removidas dos escopos de usuário e computador.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    using var user = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer");
+                    using var machine = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer");
+                    using var disallow = user?.OpenSubKey("DisallowCpl");
+                    return user?.GetValue("NoFolderOptions") != null || user?.GetValue("DisallowCpl") != null ||
+                           disallow != null || machine?.GetValue("NoFolderOptions") != null
+                        ? "Ainda existe uma política que pode bloquear as Opções do Explorador."
+                        : null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Corrigir Erro Class Not Registered do Explorer",
+                Category = "Explorer/UI",
+                Icon = "🧩",
+                Description = "Registra novamente ExplorerFrame.dll, a correção específica usada pelo FixWin para o erro Class not registered no Explorer/Internet Explorer.",
+                Execute = () =>
+                {
+                    string dll = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.System), "ExplorerFrame.dll");
+                    if (!File.Exists(dll))
+                        throw new FileNotFoundException("ExplorerFrame.dll não foi encontrado no diretório System32.", dll);
+                    var (code, output) = SystemUtils.RunExternalProcessWithCode(
+                        "regsvr32", $"/s \"{dll}\"", true);
+                    Logger.Log($"[EXPLORERFRAME] regsvr32 -> {code}: {output.Trim()}");
+                    if (code != 0) throw new InvalidOperationException("Não foi possível registrar ExplorerFrame.dll.");
+                    Logger.Log("[SUCESSO] ExplorerFrame.dll registrado. Feche e reabra o Explorer.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Mostrar Arquivos e Pastas Ocultos",
+                Category = "Explorer/UI",
+                Icon = "👁️",
+                Description = "Restaura as opções de exibição de arquivos ocultos e protegidos do sistema no Explorador de Arquivos.",
+                Execute = () =>
+                {
+                    using (var advanced = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"))
+                    {
+                        advanced?.SetValue("Hidden", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                        advanced?.SetValue("ShowSuperHidden", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    }
+                    using (var showAll = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced\Folder\Hidden\SHOWALL"))
+                        showAll?.SetValue("CheckedValue", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] Exibição de arquivos ocultos e protegidos habilitada. Revise os arquivos exibidos antes de alterá-los.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    using var advanced = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+                    return advanced?.GetValue("Hidden") is int hidden && hidden == 1 &&
+                           advanced.GetValue("ShowSuperHidden") is int superHidden && superHidden == 1
+                        ? null : "As opções de arquivos ocultos ainda não estão habilitadas no perfil atual.";
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Corrigir Aero Snap / Peek",
+                Category = "Explorer/UI",
+                Icon = "🪟",
+                Description = "Reativa o encaixe e a organização de janelas e remove o bloqueio de pré-visualização da área de trabalho.",
+                Execute = () =>
+                {
+                    using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Control Panel\Desktop"))
+                        key?.SetValue("WindowArrangementActive", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"))
+                    {
+                        key?.DeleteValue("DisablePreviewDesktop", false);
+                        key?.SetValue("DisallowShaking", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                    }
+                    Logger.Log("[SUCESSO] Aero Snap/Peek/Shake reativados. Saia e entre novamente ou reinicie o Explorer se a alteração não aparecer.");
+                },
+                Verify = () =>
+                {
+                    using var desktop = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
+                    using var advanced = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+                    var arrangement = desktop?.GetValue("WindowArrangementActive")?.ToString();
+                    var peek = advanced?.GetValue("DisablePreviewDesktop");
+                    var shake = advanced?.GetValue("DisallowShaking");
+                    return (arrangement == null || arrangement == "1") && peek == null &&
+                           (shake == null || shake is int shakeDisabled && shakeDisabled == 0)
+                        ? null : "A configuração de Snap, Peek ou Shake ainda está alterada.";
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Restaurar Aviso de Exclusão do Sticky Notes",
+                Category = "Explorer/UI",
+                Icon = "📝",
+                Description = "Volta a mostrar a confirmação antes de excluir uma nota autoadesiva.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Applets\StickyNotes");
+                    key?.SetValue("PROMPT_ON_DELETE", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] A confirmação de exclusão do Sticky Notes foi reativada.");
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.CurrentUser,
+                    @"Software\Microsoft\Windows\CurrentVersion\Applets\StickyNotes", "PROMPT_ON_DELETE") == 1
+                    ? null : "A confirmação de exclusão do Sticky Notes está desativada ou sem configuração."
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Restaurar Listas de Atalhos da Barra de Tarefas",
+                Category = "Explorer/UI",
+                Icon = "📌",
+                IsDangerous = true,
+                Description = "Reconstrói o histórico de arquivos recentes e listas de atalhos. Remove os itens recentes e personalizados armazenados pelo Windows para o usuário atual.",
+                Execute = () =>
+                {
+                    string recent = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
+                    foreach (var folderName in new[] { "AutomaticDestinations", "CustomDestinations" })
+                    {
+                        string path = Path.Combine(recent, folderName);
+                        if (!Directory.Exists(path)) continue;
+                        string backup = path + ".backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+                        Directory.Move(path, backup);
+                        Logger.Log($"[REPAROS] Histórico de atalhos movido para backup: {backup}");
+                    }
+                    Logger.Log("[SUCESSO] O Windows recriará as listas de atalhos vazias ao usar os aplicativos.");
+                }
+            });
+
             // =================================================================
             // 2. INTERNET E REDE
             // =================================================================
@@ -278,6 +499,213 @@ namespace KitLugia.Core
             // =================================================================
             // 3. SISTEMA, SERVIÇOS E FERRAMENTAS
             // =================================================================
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Ativar Hibernação e Opção no Desligamento",
+                Category = "Sistema",
+                Icon = "🌙",
+                Description = "Ativa a hibernação pelo powercfg e volta a exibir a opção no menu de energia do Windows.",
+                Execute = () =>
+                {
+                    var (code, output) = SystemUtils.RunExternalProcessWithCode("powercfg", "-h on", true);
+                    Logger.Log($"[HIBERNAÇÃO] powercfg -h on -> {code}: {output.Trim()}");
+                    if (code != 0) throw new InvalidOperationException("O Windows não conseguiu ativar a hibernação. Verifique se o recurso é suportado e se há espaço para o hiberfil.sys.");
+                    using var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FlyoutMenuSettings");
+                    key?.SetValue("ShowHibernateOption", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] Hibernação ativada e opção do menu de energia habilitada.");
+                },
+                Verify = () =>
+                {
+                    var (code, output) = SystemUtils.RunExternalProcessWithCode("powercfg", "/a", true);
+                    return code == 0 && output.Contains("hiber", StringComparison.OrdinalIgnoreCase)
+                        ? null : "A hibernação não aparece entre os estados disponíveis do sistema.";
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Desbloquear Proteção do Sistema (Restauração)",
+                Category = "Sistema",
+                Icon = "🛡️",
+                Description = "Remove as políticas DisableSR e DisableConfig que impedem abrir ou configurar a Proteção do Sistema. A ativação por unidade continua sendo feita nas Configurações de Proteção do Sistema.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore", writable: true);
+                    key?.DeleteValue("DisableSR", false);
+                    key?.DeleteValue("DisableConfig", false);
+                    Logger.Log("[SUCESSO] Bloqueios de política da Restauração do Sistema removidos. Verifique a proteção de cada unidade.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore");
+                    return key?.GetValue("DisableSR") is int sr && sr == 1 ||
+                           key?.GetValue("DisableConfig") is int config && config == 1
+                        ? "A política ainda desabilita a Restauração do Sistema ou sua configuração."
+                        : null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Exibir Estimativa de Tempo Restante da Bateria",
+                Category = "Sistema",
+                Icon = "🔋",
+                Description = "Ativa os valores de estimativa de descarga da bateria usados por algumas versões e firmwares do Windows. O Windows 11 pode ignorá-los dependendo da build e do fabricante.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                        @"SYSTEM\CurrentControlSet\Control\Power");
+                    key?.SetValue("EnergyEstimationEnabled", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    key?.SetValue("EnergyEstimationDisabled", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                    key?.SetValue("UserBatteryDischargeEstimator", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] Estimativa de bateria habilitada no registro. A interface pode exigir reinicialização e suporte da build.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        @"SYSTEM\CurrentControlSet\Control\Power");
+                    return key?.GetValue("EnergyEstimationEnabled") is int enabled && enabled == 1 &&
+                           key.GetValue("EnergyEstimationDisabled") is int disabled && disabled == 0 &&
+                           key.GetValue("UserBatteryDischargeEstimator") is int estimator && estimator == 0
+                        ? null : "Os valores de estimativa de bateria não estão no estado habilitado.";
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Corrigir JPEG Salvo como JFIF",
+                Category = "Sistema",
+                Icon = "🖼️",
+                Description = "Corrige a extensão MIME padrão de image/jpeg para .jpg, evitando que downloads JPEG sejam nomeados com a extensão .jfif.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.ClassesRoot.CreateSubKey(
+                        @"MIME\Database\Content Type\image/jpeg");
+                    key?.SetValue("Extension", ".jpg", Microsoft.Win32.RegistryValueKind.String);
+                    Logger.Log("[SUCESSO] A extensão MIME padrão de image/jpeg foi definida como .jpg.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(
+                        @"MIME\Database\Content Type\image/jpeg");
+                    return string.Equals(key?.GetValue("Extension") as string, ".jpg",
+                        StringComparison.OrdinalIgnoreCase)
+                        ? null : "A extensão MIME de image/jpeg ainda não está configurada como .jpg.";
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reativar Avisos da Área de Notificação (Legado)",
+                Category = "Sistema",
+                Icon = "🔔",
+                Description = "Remove a política legada por usuário TaskbarNoNotification, que bloqueia os avisos da área de notificação. Não altera as notificações toast modernas do Windows 11.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", writable: true);
+                    key?.DeleteValue("TaskbarNoNotification", false);
+                    Logger.Log("[SUCESSO] Bloqueio de notificações removido para o usuário atual. Reinicie o Explorer ou saia e entre novamente.");
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.CurrentUser,
+                    @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "TaskbarNoNotification") == 1
+                    ? "A política TaskbarNoNotification continua habilitada." : null
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reativar Windows Script Host",
+                Category = "Sistema",
+                Icon = "📜",
+                Description = "Restaura o valor Enabled do Windows Script Host para permitir scripts WSH. Pode ser sobrescrito por uma política de domínio.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                        @"SOFTWARE\Microsoft\Windows Script Host\Settings");
+                    key?.SetValue("Enabled", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] Windows Script Host habilitado no computador.");
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.LocalMachine,
+                    @"SOFTWARE\Microsoft\Windows Script Host\Settings", "Enabled") == 0
+                    ? "Windows Script Host está explicitamente desabilitado." : null
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Resetar Configurações do Bloco de Notas",
+                Category = "Sistema",
+                Icon = "📄",
+                IsDangerous = true,
+                Description = "Remove as preferências do Bloco de Notas do usuário atual para que o aplicativo gere configurações padrão na próxima abertura. Layout e preferências personalizadas serão perdidos.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft", writable: true);
+                    key?.DeleteSubKeyTree("Notepad", false);
+                    Logger.Log("[SUCESSO] Preferências do Bloco de Notas removidas. Abra o aplicativo para recriar os padrões.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reconstruir Catroot2 (Windows Update)",
+                Category = "Sistema",
+                Icon = "📦",
+                IsDangerous = true,
+                Description = "Recria o catálogo criptográfico do Windows Update. Para o Cryptographic Services e renomeia catroot2 para um backup recuperável antes de reiniciar o serviço.",
+                Execute = () =>
+                {
+                    string systemRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    string catroot2 = Path.Combine(systemRoot, "System32", "catroot2");
+                    if (!Directory.Exists(catroot2))
+                    {
+                        Logger.Log("[REPAROS] A pasta catroot2 não existe; nada a reconstruir.");
+                        return;
+                    }
+
+                    string backup = catroot2 + ".backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+                    using var cryptSvc = new System.ServiceProcess.ServiceController("CryptSvc");
+                    cryptSvc.Refresh();
+                    bool wasRunning = cryptSvc.Status == System.ServiceProcess.ServiceControllerStatus.Running;
+                    try
+                    {
+                        if (wasRunning)
+                        {
+                            cryptSvc.Stop();
+                            cryptSvc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped,
+                                TimeSpan.FromSeconds(30));
+                        }
+                        Directory.Move(catroot2, backup);
+                        Logger.Log($"[CATROOT2] Pasta original preservada em: {backup}");
+                    }
+                    finally
+                    {
+                        if (wasRunning)
+                        {
+                            try
+                            {
+                                cryptSvc.Start();
+                                cryptSvc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running,
+                                    TimeSpan.FromSeconds(30));
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.LogError("Catroot2", $"A pasta foi renomeada, mas o Cryptographic Services não iniciou: {ex.Message}");
+                            }
+                        }
+                    }
+                    Logger.Log("[SUCESSO] Catroot2 será recriada pelo Windows. Reinicie o computador e execute o Windows Update.");
+                }
+            });
 
             repairs.Add(new RepairAction
             {
@@ -728,12 +1156,16 @@ namespace KitLugia.Core
                 Description = "Reset COMPLETO e automático: apaga políticas de HKLM/HKCU (Policies), pastas GroupPolicy/GroupPolicyUsers, reseta a política de segurança local (secedit com base padrão) e força gpupdate. Fix para 'gerenciado pela organização' e bloqueios de otimizadores/malware. REINICIE O PC APÓS EXECUTAR.",
                 Execute = () => {
                     Logger.Log("Iniciando reset COMPLETO de políticas (automático, sem janela manual)...");
+                    string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    string securityTemplate = Path.Combine(winDir, "inf", "defltbase.inf");
+                    if (!File.Exists(securityTemplate))
+                        throw new FileNotFoundException("O modelo padrão de segurança do Windows não foi encontrado. Nenhuma política foi alterada.", securityTemplate);
                     // 1. Chaves de Policies (HKLM user/machine + HKCU + Software\\Policies completos)
                     foreach (var args in new[] {
-                        "delete \"HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Policies\" /f",
-                        "delete \"HKLM\\\\SOFTWARE\\\\Policies\\\\Microsoft\" /f",
-                        "delete \"HKCU\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Policies\" /f",
-                        "delete \"HKCU\\\\SOFTWARE\\\\Policies\\\\Microsoft\" /f",
+                        "delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\" /f",
+                        "delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\" /f",
+                        "delete \"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\" /f",
+                        "delete \"HKCU\\SOFTWARE\\Policies\\Microsoft\" /f",
                     }) {
                         var (code, _) = SystemUtils.RunExternalProcessWithCode("reg", args, true);
                         Logger.Log($"  reg {args.Split(' ')[1]} -> código {code} (1 = não existia, ok)");
@@ -743,8 +1175,11 @@ namespace KitLugia.Core
                     Logger.Log("  Pastas GroupPolicy/GroupPolicyUsers removidas.");
                     // 3. Política de segurança local de volta ao padrão de fábrica (o passo que antes era manual)
                     Logger.Log("  Resetando política de segurança local (secedit /defltbase)...");
-                    string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                    SystemUtils.RunExternalProcess("secedit", $"/configure /cfg {Path.Combine(winDir, "inf", "defltbase.ini")} /db defltbase.sdb /verbose", true);
+                    var (securityCode, securityOutput) = SystemUtils.RunExternalProcessWithCode(
+                        "secedit", $"/configure /cfg \"{securityTemplate}\" /db defltbase.sdb /verbose", true);
+                    Logger.Log($"  secedit -> código {securityCode}: {securityOutput.Trim()}");
+                    if (securityCode != 0)
+                        throw new InvalidOperationException("O reset da política de segurança local falhou. Consulte o log do secedit.");
                     // 4. Aplica
                     SystemUtils.RunExternalProcess("gpupdate", "/force", true);
                     Logger.Log("[SUCESSO] Políticas resetadas por completo (registro + GPO + segurança local + gpupdate). REINICIE O PC PARA APLICAR.");
@@ -2083,6 +2518,280 @@ namespace KitLugia.Core
                                    (ilegiveis > 0 ? $" ({ilegiveis} não puderam ser lidas agora)." : "."));
                 },
                 Verify = () => ProblemaServico("Schedule")
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Restaurar Snap-ins do MMC",
+                Category = "Sistema",
+                Icon = "🧰",
+                Description = "Remove as restrições locais por usuário que bloqueiam o Console de Gerenciamento Microsoft e snap-ins como gpedit.msc. Uma política de domínio pode reaplicar o bloqueio.",
+                Execute = () =>
+                {
+                    using var policies = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Policies\Microsoft", writable: true);
+                    policies?.DeleteSubKeyTree("MMC", false);
+                    Logger.Log("[SUCESSO] Restrições locais de MMC removidas do perfil atual. Abra novamente o snap-in.");
+                },
+                VerifyTweak = true,
+                Verify = () =>
+                {
+                    static bool HasRestrictions(Microsoft.Win32.RegistryKey root)
+                    {
+                        using var policies = root.OpenSubKey(@"Software\Policies\Microsoft\MMC");
+                        if (policies == null) return false;
+                        if (policies.GetValue("RestrictToPermittedSnapins") is int restricted && restricted == 1)
+                            return true;
+                        foreach (var snapInName in policies.GetSubKeyNames())
+                        {
+                            using var snapIn = policies.OpenSubKey(snapInName);
+                            if (snapIn?.GetValue("Restrict_Run") is int restrictRun && restrictRun == 1)
+                                return true;
+                        }
+                        return false;
+                    }
+
+                    return HasRestrictions(Microsoft.Win32.Registry.CurrentUser) ||
+                           HasRestrictions(Microsoft.Win32.Registry.LocalMachine)
+                        ? "Uma política ainda restringe a execução de snap-ins MMC."
+                        : null;
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Corrigir Documentos do Office Após Atualização",
+                Category = "Apps/Loja",
+                Icon = "📄",
+                IsDangerous = true,
+                Description = "Restaura a permissão de leitura e execução para All Application Packages nas pastas de instalação do Microsoft Office. Aplica somente às pastas encontradas e preserva os demais ACLs.",
+                Execute = () =>
+                {
+                    var roots = new[]
+                    {
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+                    }.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase);
+
+                    int corrigidas = 0;
+                    foreach (var root in roots)
+                    {
+                        foreach (var folder in new[] { "Microsoft Office", "Microsoft Office 15" })
+                        {
+                            string officePath = Path.Combine(root, folder);
+                            if (!Directory.Exists(officePath)) continue;
+                            var (code, output) = SystemUtils.RunExternalProcessWithCode(
+                                "icacls", $"\"{officePath}\" /grant *S-1-15-2-1:(OI)(CI)RX", true);
+                            Logger.Log($"[OFFICE] icacls {officePath} -> {code}: {output.Trim()}");
+                            if (code != 0)
+                                throw new InvalidOperationException($"Não foi possível ajustar as permissões de {officePath}.");
+                            corrigidas++;
+                        }
+                    }
+                    if (corrigidas == 0)
+                        throw new DirectoryNotFoundException("Nenhuma pasta de instalação do Microsoft Office foi encontrada nos diretórios padrão.");
+                    Logger.Log($"[SUCESSO] Permissões corrigidas em {corrigidas} pasta(s) do Office.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Volume Shadow Copy (Erro 0x8004230c)",
+                Category = "Sistema",
+                Icon = "🗂️",
+                Description = "Corrige o serviço VSS parado ou desabilitado que impede a criação de imagens do sistema. Se estiver desabilitado, volta para inicialização manual e inicia o serviço; não apaga pontos de restauração.",
+                Execute = () =>
+                {
+                    using var vss = new System.ServiceProcess.ServiceController("VSS");
+                    vss.Refresh();
+                    if (vss.StartType == System.ServiceProcess.ServiceStartMode.Disabled)
+                    {
+                        var (configCode, configOutput) = SystemUtils.RunExternalProcessWithCode(
+                            "sc", "config VSS start= demand", true);
+                        Logger.Log($"[VSS] sc config -> {configCode}: {configOutput.Trim()}");
+                        if (configCode != 0) throw new InvalidOperationException("Não foi possível reativar o serviço VSS.");
+                    }
+                    vss.Refresh();
+                    if (vss.Status != System.ServiceProcess.ServiceControllerStatus.Running)
+                    {
+                        vss.Start();
+                        vss.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running,
+                            TimeSpan.FromSeconds(30));
+                    }
+                    Logger.Log("[SUCESSO] VSS está em execução. O Windows pode pará-lo automaticamente quando não estiver em uso.");
+                },
+                Verify = () => ProblemaServico("VSS")
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reparar Windows Media Player (DLLs de Script)",
+                Category = "Sistema",
+                Icon = "🎬",
+                Description = "Registra novamente jscript.dll e vbscript.dll, dependências legadas usadas pelo Windows Media Player clássico em algumas instalações.",
+                Execute = () =>
+                {
+                    string system32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                    int registradas = 0;
+                    foreach (var dll in new[] { "jscript.dll", "vbscript.dll" })
+                    {
+                        string path = Path.Combine(system32, dll);
+                        if (!File.Exists(path))
+                        {
+                            Logger.Log($"[WMP] DLL não encontrada, ignorada: {path}");
+                            continue;
+                        }
+                        var (code, output) = SystemUtils.RunExternalProcessWithCode(
+                            "regsvr32", $"/s \"{path}\"", true);
+                        Logger.Log($"[WMP] regsvr32 {dll} -> {code}: {output.Trim()}");
+                        if (code != 0) throw new InvalidOperationException($"Falha ao registrar {dll}.");
+                        registradas++;
+                    }
+                    if (registradas == 0)
+                        throw new FileNotFoundException("As DLLs jscript.dll e vbscript.dll não foram encontradas no diretório System32.");
+                    Logger.Log("[SUCESSO] Registro das DLLs de script concluído. O reparo se aplica ao Windows Media Player clássico.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Registrar DLLs COM do Windows (Inteligente)",
+                Category = "Sistema",
+                Icon = "🧩",
+                IsDangerous = true,
+                IsSlow = true,
+                Description = "Analisa DLLs de System32 e SysWOW64 e tenta registrar somente as que exportam DllRegisterServer. Cada registro roda isolado em prioridade abaixo do normal, com timeout de 5s por DLL, pausa entre tentativas e limite global de 120s. DLLs inválidas, incompatíveis ou travadas são ignoradas; a interface permanece livre.",
+                Execute = SystemDllRegistrationRepair.Execute
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Habilitar Cliente Telnet",
+                Category = "Sistema",
+                Icon = "⌨️",
+                IsDangerous = true,
+                IsSlow = true,
+                Description = "Instala o recurso opcional Telnet Client do Windows. Telnet transmite dados sem criptografia; habilite somente quando um diagnóstico ou equipamento exigir.",
+                Execute = () =>
+                {
+                    var (code, output) = SystemUtils.RunExternalProcessWithCode(
+                        "dism", "/Online /Enable-Feature /FeatureName:TelnetClient /NoRestart", true);
+                    Logger.Log($"[TELNET] DISM -> {code}: {output.Trim()}");
+                    if (code != 0 && code != 3010) throw new InvalidOperationException("O Windows não conseguiu habilitar o recurso Telnet Client.");
+                    Logger.Log(code == 3010
+                        ? "[SUCESSO] Cliente Telnet habilitado; o Windows solicitou reinicialização."
+                        : "[SUCESSO] Cliente Telnet habilitado.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Preparar Windows Subsystem for Linux (WSL)",
+                Category = "Sistema",
+                Icon = "🐧",
+                IsDangerous = true,
+                IsSlow = true,
+                Description = "Habilita os recursos Windows Subsystem for Linux e Virtual Machine Platform, necessários para WSL e WSL 2. Não remove distribuições nem dados existentes. Reinicie o computador ao terminar.",
+                Execute = () =>
+                {
+                    foreach (var feature in new[] { "Microsoft-Windows-Subsystem-Linux", "VirtualMachinePlatform" })
+                    {
+                        var (code, output) = SystemUtils.RunExternalProcessWithCode(
+                            "dism", $"/Online /Enable-Feature /FeatureName:{feature} /All /NoRestart", true);
+                        Logger.Log($"[WSL] {feature} -> {code}: {output.Trim()}");
+                        if (code != 0 && code != 3010) throw new InvalidOperationException($"Falha ao habilitar o recurso {feature}.");
+                    }
+                    Logger.Log("[SUCESSO] Recursos do WSL habilitados. Reinicie o computador e execute wsl --update se necessário.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Preparar Windows Sandbox",
+                Category = "Sistema",
+                Icon = "📦",
+                IsDangerous = true,
+                IsSlow = true,
+                Description = "Habilita Hyper-V e Windows Sandbox nas edições compatíveis. Requer virtualização habilitada no firmware e suporte SLAT do processador. Reinicialização obrigatória.",
+                Execute = () =>
+                {
+                    if (EdicaoHome())
+                        throw new InvalidOperationException("Windows Sandbox não é oferecido na edição Home. É necessário Windows Pro, Enterprise ou Education.");
+
+                    foreach (var feature in new[] { "Microsoft-Hyper-V-All", "Containers-DisposableClientVM" })
+                    {
+                        var (code, output) = SystemUtils.RunExternalProcessWithCode(
+                            "dism", $"/Online /Enable-Feature /FeatureName:{feature} /All /NoRestart", true);
+                        Logger.Log($"[SANDBOX] {feature} -> {code}: {output.Trim()}");
+                        if (code != 0 && code != 3010) throw new InvalidOperationException($"Falha ao habilitar {feature}. Confira a edição do Windows e os requisitos de virtualização.");
+                    }
+                    Logger.Log("[SUCESSO] Hyper-V e Windows Sandbox habilitados. Reinicie o computador; confirme também virtualização no firmware e suporte SLAT.");
+                }
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Remover Entrada Duplicada do OneDrive no Explorer",
+                Category = "Explorer/UI",
+                Icon = "☁️",
+                Description = "Oculta a entrada do OneDrive no painel de navegação do Explorer usando o CLSID oficial. Não desinstala o OneDrive nem altera a sincronização.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.ClassesRoot.CreateSubKey(
+                        @"CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}");
+                    key?.SetValue("System.IsPinnedToNameSpaceTree", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] Entrada do OneDrive ocultada no painel de navegação. Reinicie o Explorer para atualizar.");
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.ClassesRoot,
+                    @"CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}", "System.IsPinnedToNameSpaceTree") == 0
+                    ? null : "A entrada do OneDrive ainda está configurada para aparecer no painel de navegação."
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Desativar Sincronização do OneDrive",
+                Category = "Sistema",
+                Icon = "☁️",
+                IsDangerous = true,
+                Description = "Aplica a política DisableFileSyncNGSC para impedir a sincronização do OneDrive neste computador. Arquivos somente na nuvem podem deixar de ficar acessíveis pelo Explorer enquanto a política estiver ativa.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                        @"SOFTWARE\Policies\Microsoft\Windows\OneDrive");
+                    key?.SetValue("DisableFileSyncNGSC", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    key?.SetValue("DisableFileSync", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    Logger.Log("[SUCESSO] Sincronização do OneDrive bloqueada por política. Feche e reabra o OneDrive para aplicar.");
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.LocalMachine,
+                    @"SOFTWARE\Policies\Microsoft\Windows\OneDrive", "DisableFileSyncNGSC") == 1 ||
+                    LerDword(Microsoft.Win32.Registry.LocalMachine,
+                    @"SOFTWARE\Policies\Microsoft\Windows\OneDrive", "DisableFileSync") == 1
+                    ? null : "A política de bloqueio da sincronização do OneDrive não está aplicada."
+            });
+
+            repairs.Add(new RepairAction
+            {
+                Name = "Reativar Sincronização do OneDrive",
+                Category = "Sistema",
+                Icon = "☁️",
+                Description = "Remove a política local que bloqueia a sincronização do OneDrive e também limpa o valor legado usado por versões antigas do FixWin.",
+                Execute = () =>
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        @"SOFTWARE\Policies\Microsoft\Windows\OneDrive", writable: true);
+                    key?.DeleteValue("DisableFileSyncNGSC", false);
+                    key?.DeleteValue("DisableFileSync", false);
+                    Logger.Log("[SUCESSO] Política local de bloqueio do OneDrive removida. Feche e reabra o OneDrive para retomar a sincronização.");
+                },
+                VerifyTweak = true,
+                Verify = () => LerDword(Microsoft.Win32.Registry.LocalMachine,
+                    @"SOFTWARE\Policies\Microsoft\Windows\OneDrive", "DisableFileSyncNGSC") == 1 ||
+                    LerDword(Microsoft.Win32.Registry.LocalMachine,
+                    @"SOFTWARE\Policies\Microsoft\Windows\OneDrive", "DisableFileSync") == 1
+                    ? "A sincronização do OneDrive ainda está bloqueada por política local."
+                    : null
             });
 
             return repairs;

@@ -729,7 +729,13 @@ namespace KitLugia.GUI.Pages
             }
             else
             {
-                SystemTweaks.EnableMSDefender();
+                var enableResult = SystemTweaks.EnableMSDefender();
+                if (!enableResult.Success)
+                {
+                    ChkDisableMSDefender.IsChecked = true;
+                    MessageBox.Show("Não foi possível confirmar as políticas do Defender: " + enableResult.Message,
+                        "Windows Defender", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
         }
 

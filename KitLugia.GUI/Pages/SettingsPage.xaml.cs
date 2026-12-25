@@ -25,17 +25,18 @@ namespace KitLugia.GUI.Pages
         private const string AutoStartValueName = "KitLugia";
 
         private bool _isSavingSettings;
+        private bool _savePending;
+        private bool _isLoadingSettings;
 
         public SettingsPage()
         {
             InitializeComponent();
+            AddToggleEvents();
             _ = LoadSettingsAsync();
 
             // 🧹 LIMPEZA: Liberar recursos ao sair da página
             this.Unloaded += SettingsPage_Unloaded;
 
-            // Adicionar eventos para os novos toggles
-            AddToggleEvents();
         }
 
         // 📁 CORREÇÃO: Cleanup público para ser chamado via reflection pelo MainWindow
@@ -51,6 +52,11 @@ namespace KitLugia.GUI.Pages
             ToggleTurboShutdown.Click -= OnToggleTurboShutdown;
             ToggleStandbyClean.Click -= OnToggleStandbyClean;
             ToggleAudioAntiStutter.Click -= OnToggleAudioAntiStutter;
+            ToggleExplorerAutoTurbo.Click -= OnToggleExplorerAutoTurbo;
+            ToggleDownloadBoost.Click -= OnToggleDownloadBoost;
+            ToggleRamAlerts.Click -= OnToggleRamAlerts;
+            ToggleCpuAlerts.Click -= OnToggleCpuAlerts;
+            ToggleUnresponsiveAlerts.Click -= OnToggleUnresponsiveAlerts;
             ToggleIntroAnimation.Click -= OnToggleIntroAnimation;
             ToggleRestorePoint.Click -= OnSaveOnlyToggle;
             ToggleAskRestorePoint.Click -= OnSaveOnlyToggle;
@@ -83,6 +89,11 @@ namespace KitLugia.GUI.Pages
             ToggleTurboShutdown.Click += OnToggleTurboShutdown;
             ToggleStandbyClean.Click += OnToggleStandbyClean;
             ToggleAudioAntiStutter.Click += OnToggleAudioAntiStutter;
+            ToggleExplorerAutoTurbo.Click += OnToggleExplorerAutoTurbo;
+            ToggleDownloadBoost.Click += OnToggleDownloadBoost;
+            ToggleRamAlerts.Click += OnToggleRamAlerts;
+            ToggleCpuAlerts.Click += OnToggleCpuAlerts;
+            ToggleUnresponsiveAlerts.Click += OnToggleUnresponsiveAlerts;
 
             // Estes dois NAO tinham nenhum evento: o valor era lido na carga e
             // gravado no SaveSettings, mas nada disparava o SaveSettings ao
@@ -117,6 +128,7 @@ namespace KitLugia.GUI.Pages
 
         private async Task LoadSettingsAsync()
         {
+            _isLoadingSettings = true;
             try
             {
                 // [i] VERIFICAR AUTO-START REAL DO SISTEMA - usa novo método que verifica o caminho
@@ -143,11 +155,18 @@ namespace KitLugia.GUI.Pages
                         // e nao tinham NENHUMA tela — o usuario recebia alerta de
                         // RAM/CPU sem poder desligar nem ajustar o limite.
                         ToggleSmartAlerts.IsChecked = tray.EnableSmartAlerts;
+                        ToggleRamAlerts.IsChecked = tray.EnableRamAlerts;
+                        ToggleCpuAlerts.IsChecked = tray.EnableCpuAlerts;
+                        ToggleUnresponsiveAlerts.IsChecked = tray.EnableUnresponsiveAlerts;
                         TxtHighRamThreshold.Text = tray.HighRamThresholdMB.ToString();
                         TxtHighCpuThreshold.Text = tray.HighCpuThresholdPercent.ToString("0");
                         ToggleAntiLeak.IsChecked = tray.MemoryLeakDetectionEnabled;
                         ToggleBehaviorAnalysis.IsChecked = tray.EnableBehaviorAnalysis;
                         ToggleFocusAssist.IsChecked = tray.FocusAssistEnabled;
+                        ToggleDiskGuard.IsChecked = tray.DiskGuardEnabled;
+                        TxtDiskGuardLimit.Text = tray.DiskGuardMaxPercent.ToString();
+                        ToggleExplorerAutoTurbo.IsChecked = tray.ExplorerAutoTurbo;
+                        ToggleDownloadBoost.IsChecked = tray.DownloadBoostEnabled;
                         UpdateThresholdStatus();
                     }
                 }
@@ -201,41 +220,57 @@ namespace KitLugia.GUI.Pages
             {
                 Logger.LogError("SettingsPage.LoadSettings", $"Erro ao carregar: {ex.Message}");
             }
+            finally
+            {
+                _isLoadingSettings = false;
+                UpdateThresholdStatus();
+            }
         }
 
         private async void SaveSettings()
         {
-            if (_isSavingSettings) return;
+            if (_isLoadingSettings) return;
+            if (_isSavingSettings)
+            {
+                // Não descartar cliques rápidos: grava novamente o estado mais recente
+                // assim que a escrita em andamento terminar.
+                _savePending = true;
+                return;
+            }
             _isSavingSettings = true;
             try
             {
-                var settings = new AppSettings
+                do
                 {
-                    StartWithWindows = ToggleStartup.IsChecked ?? false,
-                    CloseToTray = true, // X sempre minimiza p/ o tray — opção removida
-                    MinimizeToTray = true, // ícone do tray é sempre visível; opção de ocultar removida
-                    IntroAnimationEnabled = ToggleIntroAnimation.IsChecked ?? true,
-                    IntroDuration = IntroDurationSlider.Value,
-                    ShowNotifications = ToggleNotifications.IsChecked ?? true,
-                    VerboseLogging = ToggleVerboseLogging.IsChecked ?? false,
-                    RAMMonitorEnabled = ToggleRAMMonitor.IsChecked ?? true,
-                    DeveloperMode = ToggleDeveloperMode.IsChecked ?? false,
-                    CreateRestorePointBeforeUninstall = ToggleRestorePoint.IsChecked ?? true,
-                    RememberRestorePointChoice = !(ToggleAskRestorePoint.IsChecked ?? true)
-                };
+                    _savePending = false;
+                    var settings = new AppSettings
+                    {
+                        StartWithWindows = ToggleStartup.IsChecked ?? false,
+                        CloseToTray = true, // X sempre minimiza p/ o tray — opção removida
+                        MinimizeToTray = true, // ícone do tray é sempre visível; opção de ocultar removida
+                        IntroAnimationEnabled = ToggleIntroAnimation.IsChecked ?? true,
+                        IntroDuration = IntroDurationSlider.Value,
+                        ShowNotifications = ToggleNotifications.IsChecked ?? true,
+                        VerboseLogging = ToggleVerboseLogging.IsChecked ?? false,
+                        RAMMonitorEnabled = ToggleRAMMonitor.IsChecked ?? true,
+                        DeveloperMode = ToggleDeveloperMode.IsChecked ?? false,
+                        CreateRestorePointBeforeUninstall = ToggleRestorePoint.IsChecked ?? true,
+                        RememberRestorePointChoice = !(ToggleAskRestorePoint.IsChecked ?? true)
+                    };
 
-                string json = System.Text.Json.JsonSerializer.Serialize(settings, new System.Text.Json.JsonSerializerOptions
-                {
-                    WriteIndented = true
-                });
+                    string json = System.Text.Json.JsonSerializer.Serialize(settings, new System.Text.Json.JsonSerializerOptions
+                    {
+                        WriteIndented = true
+                    });
 
-                await Task.Run(() =>
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-                    File.WriteAllText(ConfigPath, json);
-                });
+                    await Task.Run(() =>
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
+                        File.WriteAllText(ConfigPath, json);
+                    });
 
-                ApplySettings(settings);
+                    ApplySettings(settings);
+                } while (_savePending);
             }
             catch (Exception ex)
             {
@@ -454,13 +489,31 @@ namespace KitLugia.GUI.Pages
         private TrayIconService? Tray => (System.Windows.Application.Current.MainWindow as MainWindow)?.TrayService;
 
         private void OnToggleSmartAlerts(object s, RoutedEventArgs e) => ComTray(ToggleSmartAlerts, t => t.EnableSmartAlerts = ToggleSmartAlerts.IsChecked == true, "Alertas inteligentes");
+        private void OnToggleRamAlerts(object s, RoutedEventArgs e) => ComTray(ToggleRamAlerts, t => t.EnableRamAlerts = ToggleRamAlerts.IsChecked == true, "Alerta de RAM");
+        private void OnToggleCpuAlerts(object s, RoutedEventArgs e) => ComTray(ToggleCpuAlerts, t => t.EnableCpuAlerts = ToggleCpuAlerts.IsChecked == true, "Alerta de CPU");
+        private void OnToggleUnresponsiveAlerts(object s, RoutedEventArgs e) => ComTray(ToggleUnresponsiveAlerts, t => t.EnableUnresponsiveAlerts = ToggleUnresponsiveAlerts.IsChecked == true, "Alerta de processo não responsivo");
         private void OnToggleAntiLeak(object s, RoutedEventArgs e) => ComTray(ToggleAntiLeak, t => t.MemoryLeakDetectionEnabled = ToggleAntiLeak.IsChecked == true, "Deteccao de vazamento");
         private void OnToggleBehaviorAnalysis(object s, RoutedEventArgs e) => ComTray(ToggleBehaviorAnalysis, t => t.EnableBehaviorAnalysis = ToggleBehaviorAnalysis.IsChecked == true, "Analise de comportamento");
         private void OnToggleFocusAssist(object s, RoutedEventArgs e) => ComTray(ToggleFocusAssist, t => t.FocusAssistEnabled = ToggleFocusAssist.IsChecked == true, "Assistencia de foco");
+        private void OnToggleDiskGuard(object s, RoutedEventArgs e) => ComTray(ToggleDiskGuard, t => t.DiskGuardEnabled = ToggleDiskGuard.IsChecked == true, "Proteção de disco");
+
+        private void OnToggleExplorerAutoTurbo(object s, RoutedEventArgs e) => ComTray(ToggleExplorerAutoTurbo, t => t.ExplorerAutoTurbo = ToggleExplorerAutoTurbo.IsChecked == true, "Turbo Explorer automático");
+        private void OnToggleDownloadBoost(object s, RoutedEventArgs e) => ComTray(ToggleDownloadBoost, t => t.DownloadBoostEnabled = ToggleDownloadBoost.IsChecked == true, "Download Boost");
+
+        private void OpenSettingsArea_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not System.Windows.Controls.Button button || button.Tag is not string pageName ||
+                !Enum.TryParse(pageName, ignoreCase: true, out PageType pageType))
+                return;
+
+            if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow)
+                mainWindow.NavigateToPage(pageType);
+        }
 
         private void ComTray(System.Windows.Controls.Primitives.ToggleButton chk,
                              Action<TrayIconService> aplicar, string nome)
         {
+            if (_isLoadingSettings) return;
             try
             {
                 var tray = Tray;
@@ -475,6 +528,23 @@ namespace KitLugia.GUI.Pages
             {
                 Logger.LogError("ComTray", $"{nome}: {ex.Message}");
             }
+        }
+
+        // Campos numericos com o mesmo conforto da barra de busca: seleciona o valor
+        // inteiro ao focar (digitar ja substitui) e Enter confirma movendo o foco
+        // (o commit continua no LostFocus, que valida e salva).
+        private void NumberBox_GotKeyboardFocus(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)
+        {
+            if (sender is System.Windows.Controls.TextBox tb)
+                tb.SelectAll();
+        }
+
+        private void NumberBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key != System.Windows.Input.Key.Enter) return;
+            if (sender is System.Windows.Controls.TextBox tb)
+                tb.MoveFocus(new System.Windows.Input.TraversalRequest(System.Windows.Input.FocusNavigationDirection.Next));
+            e.Handled = true;
         }
 
         private void TxtHighRamThreshold_LostFocus(object sender, RoutedEventArgs e)
@@ -511,16 +581,54 @@ namespace KitLugia.GUI.Pages
             var tray = Tray;
             if (tray == null) return;
             var on = tray.EnableSmartAlerts;
-            TxtHighRamStatus.Text = on
-                ? $"Avisa acima de {tray.HighRamThresholdMB} MB em um processo. (minimo 512 MB)"
-                : "Alertas desligados — os limiares ficam guardados para quando ligar.";
-            TxtHighCpuStatus.Text = on
-                ? $"Avisa acima de {tray.HighCpuThresholdPercent:0}% de CPU em um processo. (10–100%)"
-                : "Alertas desligados — os limiares ficam guardados para quando ligar.";
-            TxtHighRamThreshold.IsEnabled = on;
-            TxtHighCpuThreshold.IsEnabled = on;
-            TxtHighRamThreshold.Opacity = on ? 1.0 : 0.45;
-            TxtHighCpuThreshold.Opacity = on ? 1.0 : 0.45;
+            bool ramOn = on && tray.EnableRamAlerts;
+            bool cpuOn = on && tray.EnableCpuAlerts;
+
+            // O bloco inteiro escurece junto quando "Alertas inteligentes" esta desligado.
+            // A dica "desligados enquanto..." aponta qual chave liga as 3 opcoes do grupo.
+            if (AlertTypesGroup != null) AlertTypesGroup.Opacity = on ? 1.0 : 0.55;
+            if (TxtAlertTypesHint != null) TxtAlertTypesHint.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+
+            ToggleRamAlerts.IsEnabled = on;
+            ToggleCpuAlerts.IsEnabled = on;
+            ToggleUnresponsiveAlerts.IsEnabled = on;
+
+            // Limiar aparece logo abaixo do toggle que o ativa e SOMENTE quando aquele
+            // alerta esta ligado (nao polui a tela quando desligado).
+            if (PanelRamThreshold != null) PanelRamThreshold.Visibility = ramOn ? Visibility.Visible : Visibility.Collapsed;
+            if (PanelCpuThreshold != null) PanelCpuThreshold.Visibility = cpuOn ? Visibility.Visible : Visibility.Collapsed;
+            TxtHighRamThreshold.IsEnabled = ramOn;
+            TxtHighCpuThreshold.IsEnabled = cpuOn;
+            UpdateDiskGuardStatus();
+        }
+
+        private void UpdateDiskGuardStatus()
+        {
+            var tray = Tray;
+            if (tray == null) return;
+            bool on = tray.DiskGuardEnabled;
+            TxtDiskGuardLimit.IsEnabled = on;
+            TxtDiskGuardLimit.Opacity = on ? 1.0 : 0.45;
+            TxtDiskGuardStatus.Text = on
+                ? $"Processos acima do normal ficam limitados a {tray.DiskGuardMaxPercent}% do disco (10–90%)."
+                : "Desligado: nenhum processo é limitado. O teto fica guardado.";
+        }
+
+        private void TxtDiskGuardLimit_LostFocus(object sender, RoutedEventArgs e)
+        {
+            var t = sender as System.Windows.Controls.TextBox;
+            if (t == null) return;
+            if (!int.TryParse(t.Text, out int pct) || pct < 10 || pct > 90)
+            {
+                t.Text = (Tray?.DiskGuardMaxPercent ?? 50).ToString();
+                return;
+            }
+            var tray = Tray;
+            if (tray == null) return;
+            tray.DiskGuardMaxPercent = pct;
+            tray.SaveSettings();
+            t.Text = tray.DiskGuardMaxPercent.ToString();
+            UpdateDiskGuardStatus();
         }
 
         #endregion
@@ -544,6 +652,7 @@ namespace KitLugia.GUI.Pages
 
         private void ToggleDeveloperMode_Checked(object sender, RoutedEventArgs e)
         {
+            if (_isLoadingSettings) return;
             Logger.Log("✔ Modo Desenvolvedor ATIVADO");
             SaveSettings();
             
@@ -556,6 +665,7 @@ namespace KitLugia.GUI.Pages
 
         private void ToggleDeveloperMode_Unchecked(object sender, RoutedEventArgs e)
         {
+            if (_isLoadingSettings) return;
             Logger.Log("ℹ Modo Desenvolvedor DESATIVADO");
             SaveSettings();
             

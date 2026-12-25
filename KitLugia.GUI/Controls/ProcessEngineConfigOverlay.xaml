@@ -142,8 +142,8 @@
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <controls:InfoButton Grid.Column="0" ToolTipText="Aumenta a resolução do timer do Windows de ~15,6ms para 1ms enquanto este processo estiver na lista.&#x0a;&#x0a;Reduz atraso em jogos, áudio e vídeo — porém consome um pouco mais de bateria em notebooks. O kit restaura o valor original ao sair."/>
-                            <CheckBox Grid.Column="1" x:Name="ChkTimerBoost" Content="Timer Boost (resolução 1ms)" Foreground="#CCC" FontSize="12" VerticalAlignment="Center"/>
+                            <controls:InfoButton Grid.Column="0" ToolTipText="Solicita resolução de timer de 1 ms para o processo KitLugia enquanto o GameBoost está ativo.&#x0a;&#x0a;Importante: desde o Windows 10 2004, essa solicitação não altera a resolução do jogo listado. O jogo precisa solicitar sua própria resolução; separadamente, o GameBoost configura o processo alvo para não ignorar uma solicitação feita pelo próprio jogo."/>
+                            <CheckBox Grid.Column="1" x:Name="ChkTimerBoost" Content="Timer 1ms do KitLugia" Foreground="#CCC" FontSize="12" VerticalAlignment="Center"/>
                         </Grid>
                         <Grid Margin="0,4">
                             <Grid.ColumnDefinitions>

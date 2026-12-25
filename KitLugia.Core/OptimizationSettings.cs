@@ -11,6 +11,7 @@ namespace KitLugia.Core
         public bool ApplyVramTweak { get; set; }
         public bool UseExtremeProfile { get; set; }
         public string TargetGpuRegPath { get; set; }
+        public string TargetGpuPnpDeviceId { get; set; }
         public int VramSizeMb { get; set; }
         
         public OptimizationSettings()
@@ -22,6 +23,7 @@ namespace KitLugia.Core
             ApplyVramTweak = false;
             UseExtremeProfile = false;
             TargetGpuRegPath = "";
+            TargetGpuPnpDeviceId = "";
             VramSizeMb = 0;
         }
     }

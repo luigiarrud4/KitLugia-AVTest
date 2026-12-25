@@ -32,14 +32,21 @@ namespace KitLugia.GUI.Controls
     /// Lista todos os processos rodando, agrupa subprocessos, mostra ícones reais,
     /// e permite adicionar por arquivo .exe.
     /// </summary>
+    public enum ProcessPickerMode
+    {
+        Ram,
+        Disk
+    }
+
     public partial class ProcessPickerOverlay : UserControl
     {
-        // Evento disparado quando o usuário confirma: (processNames, limitMB)
+        // Evento disparado quando o usuário confirma: (processNames, limitValue)
         public event Action<List<string>, long>? ProcessSelected;
 
         // Evento disparado quando o overlay é fechado sem confirmar
         public event Action? OverlayClosed;
 
+        private readonly ProcessPickerMode _mode;
         private List<ProcessEntry> _allEntries = new();
         private readonly HashSet<ProcessEntry> _selectedEntries = new();
 
@@ -51,9 +58,32 @@ namespace KitLugia.GUI.Controls
         private static readonly SolidColorBrush _normalBg =
             new(Colors.Transparent);
 
-        public ProcessPickerOverlay()
+        public ProcessPickerOverlay(ProcessPickerMode mode = ProcessPickerMode.Ram)
         {
+            _mode = mode;
             InitializeComponent();
+            ApplyModeUi();
+        }
+
+        private void ApplyModeUi()
+        {
+            if (_mode != ProcessPickerMode.Disk) return;
+
+            PickerPanel.Width = 700;
+            DiskHeader.Visibility = Visibility.Visible;
+
+            TxtHeaderTitle.Text = "\U0001F4BD Selecionar Processo para Monitorar";
+            TxtHeaderDesc.Inlines.Clear();
+            TxtHeaderDesc.Inlines.Add(new System.Windows.Documents.Run("O KitLugia limita o uso de disco "));
+            TxtHeaderDesc.Inlines.Add(new System.Windows.Documents.Run("de forma segura")
+            {
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(0xAA, 0xAA, 0xAA))
+            });
+                            TxtHeaderDesc.Inlines.Add(new System.Windows.Documents.Run(" ao percentual escolhido (10–90%), preservando o funcionamento do app. A coluna DISCO mostra o uso atual em MB/s; a lista está ordenada do maior consumo acumulado para o menor."));
+            TxtLimitLabel.Text = "Limite de Disco:";
+            TxtLimitMB.Text = "50";
+            TxtLimitUnit.Text = " %";
         }
 
         // ───────────────────────────────────────────────────────────────
@@ -92,11 +122,11 @@ namespace KitLugia.GUI.Controls
                 Margin = new Thickness(0, 20, 0, 0)
             });
 
-            _allEntries = await Task.Run(LoadProcesses);
+            _allEntries = await Task.Run(() => LoadProcesses(_mode));
             RenderList(_allEntries);
         }
 
-        private static List<ProcessEntry> LoadProcesses()
+        private static List<ProcessEntry> LoadProcesses(ProcessPickerMode mode)
         {
             var grouped = new Dictionary<string, ProcessEntry>(StringComparer.OrdinalIgnoreCase);
 
@@ -111,13 +141,32 @@ namespace KitLugia.GUI.Controls
                         if (name is "idle" or "system" or "registry") { proc.Dispose(); continue; }
 
                         long ramMB = proc.WorkingSet64 / (1024 * 1024);
+                        ulong diskBytes = 0;
+                        double readBps = 0, writeBps = 0, iops = 0;
+                        if (mode == ProcessPickerMode.Disk)
+                        {
+                            try
+                            {
+                                var io = KitLugia.Core.TaskManager.ProcessIoHelper.SampleProcessIo(proc.Id);
+                                diskBytes = io.TotalReadBytes + io.TotalWriteBytes;
+                                readBps = io.ReadBytesPerSec;
+                                writeBps = io.WriteBytesPerSec;
+                                iops = io.ReadOpsPerSec + io.WriteOpsPerSec;
+                            }
+                            catch { }
+                        }
                         string? exePath = null;
                         try { exePath = proc.MainModule?.FileName; } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
                         if (grouped.TryGetValue(name, out var existing))
                         {
                             existing.TotalRamMB += ramMB;
+                            existing.TotalDiskBytes += diskBytes;
+                            existing.ReadBps += readBps;
+                            existing.WriteBps += writeBps;
+                            existing.Iops += iops;
                             existing.InstanceCount++;
+                            existing.Pids.Add(proc.Id);
                         }
                         else
                         {
@@ -126,8 +175,13 @@ namespace KitLugia.GUI.Controls
                                 ProcessName = name,
                                 ExePath = exePath,
                                 TotalRamMB = ramMB,
+                                TotalDiskBytes = diskBytes,
+                                ReadBps = readBps,
+                                WriteBps = writeBps,
+                                Iops = iops,
                                 InstanceCount = 1,
-                                Pid = proc.Id
+                                Pid = proc.Id,
+                                Pids = new List<int> { proc.Id }
                             };
                         }
                     }
@@ -137,9 +191,42 @@ namespace KitLugia.GUI.Controls
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
 
-            return grouped.Values
-                .OrderByDescending(e => e.TotalRamMB)
-                .ToList();
+            if (mode == ProcessPickerMode.Disk)
+            {
+                // Segunda amostra (apos ~350 ms) para calcular a taxa atual em MB/s,
+                // igual ao Gerenciador de Tarefas do Windows.
+                try
+                {
+                    System.Threading.Thread.Sleep(350);
+                    foreach (var e in grouped.Values)
+                    {
+                        double readBps = 0, writeBps = 0;
+                        foreach (int pid in e.Pids)
+                        {
+                            try
+                            {
+                                var io = KitLugia.Core.TaskManager.ProcessIoHelper.SampleProcessIo(pid);
+                                readBps += io.ReadBytesPerSec;
+                                writeBps += io.WriteBytesPerSec;
+                            }
+                            catch { }
+                        }
+                        e.ReadBps = readBps;
+                        e.WriteBps = writeBps;
+                    }
+                }
+                catch { }
+            }
+
+            return mode == ProcessPickerMode.Disk
+                ? grouped.Values
+                    .OrderByDescending(e => e.TotalDiskBytes)
+                    .ThenByDescending(e => e.TotalBps)
+                    .ThenByDescending(e => e.TotalRamMB)
+                    .ToList()
+                : grouped.Values
+                    .OrderByDescending(e => e.TotalRamMB)
+                    .ToList();
         }
 
  // "?"🖥️ Renderizar lista "?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?
@@ -185,6 +272,16 @@ namespace KitLugia.GUI.Controls
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
+
+            if (_mode == ProcessPickerMode.Disk)
+            {
+                grid.ColumnDefinitions.Clear();
+                foreach (int w in new[] { 36, 0, 100, 92, 20 })
+                    grid.ColumnDefinitions.Add(new ColumnDefinition
+                    {
+                        Width = w == 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(w)
+                    });
+            }
 
             // Ícone
             var iconBorder = new Border
@@ -273,25 +370,58 @@ namespace KitLugia.GUI.Controls
             Grid.SetColumn(nameStack, 1);
             grid.Children.Add(nameStack);
 
-            // RAM
-            var ramColor = entry.TotalRamMB switch
+            if (_mode == ProcessPickerMode.Disk)
             {
-                > 2000 => Color.FromRgb(255, 85, 85),
-                > 1000 => Color.FromRgb(255, 165, 0),
-                > 500 => Color.FromRgb(255, 215, 0),
-                _ => Color.FromRgb(136, 136, 136)
-            };
-            var ramText = new TextBlock
+                bool running = entry.InstanceCount > 0;
+                double currentBps = entry.ReadBps + entry.WriteBps;
+                Color rateColor = !running || currentBps < 1024
+                    ? Color.FromRgb(154, 154, 154)
+                    : currentBps >= 10 * 1024 * 1024 ? Color.FromRgb(255, 215, 0)
+                    : Color.FromRgb(220, 220, 220);
+                AddDiskColumn(grid, 2, running ? FormatRate(currentBps) : "—", rateColor, null);
+            }
+
+            // Métrica à direita: RAM ou I/O total de disco
+            string metricLabel;
+            Color metricColor;
+            if (_mode == ProcessPickerMode.Disk)
             {
-                Text = $"{entry.TotalRamMB} MB",
-                Foreground = new SolidColorBrush(ramColor),
+                metricLabel = FormatBytes(entry.TotalDiskBytes);
+                metricColor = entry.TotalDiskBytes switch
+                {
+                    >= 10UL * 1024 * 1024 * 1024 => Color.FromRgb(255, 85, 85),
+                    >= 1UL * 1024 * 1024 * 1024 => Color.FromRgb(255, 165, 0),
+                    >= 200UL * 1024 * 1024 => Color.FromRgb(255, 215, 0),
+                    _ => Color.FromRgb(136, 136, 136)
+                };
+            }
+            else
+            {
+                metricLabel = $"{entry.TotalRamMB} MB";
+                metricColor = entry.TotalRamMB switch
+                {
+                    > 2000 => Color.FromRgb(255, 85, 85),
+                    > 1000 => Color.FromRgb(255, 165, 0),
+                    > 500 => Color.FromRgb(255, 215, 0),
+                    _ => Color.FromRgb(136, 136, 136)
+                };
+            }
+            var metricText = new TextBlock
+            {
+                Text = metricLabel,
+                Foreground = new SolidColorBrush(metricColor),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 10, 0)
             };
-            Grid.SetColumn(ramText, 2);
-            grid.Children.Add(ramText);
+            if (_mode == ProcessPickerMode.Disk)
+            {
+                metricText.HorizontalAlignment = HorizontalAlignment.Right;
+                metricText.Margin = new Thickness(0, 0, 8, 0);
+            }
+            Grid.SetColumn(metricText, _mode == ProcessPickerMode.Disk ? 3 : 2);
+            grid.Children.Add(metricText);
 
             // Check mark (oculto por padrão)
             var check = new TextBlock
@@ -304,7 +434,7 @@ namespace KitLugia.GUI.Controls
                 Visibility = Visibility.Collapsed,
                 Tag = "check"
             };
-            Grid.SetColumn(check, 3);
+            Grid.SetColumn(check, _mode == ProcessPickerMode.Disk ? 4 : 3);
             grid.Children.Add(check);
 
             row.Child = grid;
@@ -382,8 +512,8 @@ namespace KitLugia.GUI.Controls
 
             UpdateFooterText();
 
-            // Sugere limite inteligente baseado no tipo + uso atual
-            if (_selectedEntries.Count > 0)
+            // Sugere limite inteligente baseado no tipo + uso atual (apenas modo RAM)
+            if (_mode == ProcessPickerMode.Ram && _selectedEntries.Count > 0)
             {
                 long maxRam = _selectedEntries.Max(e => e.TotalRamMB);
                 long suggested = SuggestSmartLimit(_selectedEntries, maxRam);
@@ -452,17 +582,57 @@ namespace KitLugia.GUI.Controls
             else if (_selectedEntries.Count == 1)
             {
                 var e = _selectedEntries.First();
-                TxtSelectedProcess.Text = $"Selecionado: {e.DisplayName}  ({e.TotalRamMB} MB em uso)";
+                TxtSelectedProcess.Text = _mode == ProcessPickerMode.Disk
+                    ? $"Selecionado: {e.DisplayName}  ({FormatBytes(e.TotalDiskBytes)} I/O total)"
+                    : $"Selecionado: {e.DisplayName}  ({e.TotalRamMB} MB em uso)";
                 BtnConfirm.Content = "\u2705 Adicionar Limite";
                 BtnConfirm.IsEnabled = true;
             }
             else
             {
-                long total = _selectedEntries.Sum(e => e.TotalRamMB);
-                TxtSelectedProcess.Text = $"Selecionados: {_selectedEntries.Count} processos  ({total} MB em uso)";
+                TxtSelectedProcess.Text = _mode == ProcessPickerMode.Disk
+                    ? $"Selecionados: {_selectedEntries.Count} processos  ({FormatBytes(SumDiskBytes(_selectedEntries))} I/O total)"
+                    : $"Selecionados: {_selectedEntries.Count} processos  ({_selectedEntries.Sum(e => e.TotalRamMB)} MB em uso)";
                 BtnConfirm.Content = $"\u2705 Adicionar {_selectedEntries.Count} Limites";
                 BtnConfirm.IsEnabled = true;
             }
+        }
+
+        private static ulong SumDiskBytes(IEnumerable<ProcessEntry> entries)
+        {
+            ulong total = 0;
+            foreach (var e in entries) total += e.TotalDiskBytes;
+            return total;
+        }
+
+        private static void AddDiskColumn(Grid grid, int column, string text, Color color, double? rightMargin)
+        {
+            var tb = new TextBlock
+            {
+                Text = text,
+                Foreground = new SolidColorBrush(color),
+                FontSize = 11,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            };
+            Grid.SetColumn(tb, column);
+            grid.Children.Add(tb);
+        }
+
+        private static string FormatRate(double bytesPerSec)
+        {
+            double mb = bytesPerSec / (1024.0 * 1024);
+            if (mb >= 1024) return $"{mb / 1024.0:0.00} GB/s";
+            return $"{mb:0.0} MB/s";
+        }
+
+        private static string FormatBytes(ulong bytes)
+        {
+            if (bytes >= 1024UL * 1024 * 1024) return $"{bytes / (1024.0 * 1024 * 1024):0.0} GB";
+            if (bytes >= 1024UL * 1024) return $"{bytes / (1024.0 * 1024):0} MB";
+            if (bytes >= 1024UL) return $"{bytes / 1024.0:0} KB";
+            return "0 B";
         }
 
         private static void ShowCheck(Border row)
@@ -568,6 +738,21 @@ namespace KitLugia.GUI.Controls
         {
             if (_selectedEntries.Count == 0) return;
 
+            if (_mode == ProcessPickerMode.Disk)
+            {
+                if (!int.TryParse(TxtLimitMB.Text?.Trim(), out int pct) || pct < 10 || pct > 90)
+                {
+                    if (Application.Current.MainWindow is MainWindow mw)
+                        mw.ShowError("❌ Limite inválido", "Digite um percentual de disco entre 10 e 90%.");
+                    return;
+                }
+
+                var diskNames = _selectedEntries.Select(e => e.ProcessName).ToList();
+                ProcessSelected?.Invoke(diskNames, pct);
+                Visibility = Visibility.Collapsed;
+                return;
+            }
+
             if (!long.TryParse(TxtLimitMB.Text?.Trim(), out long limitMB) || limitMB < 50)
             {
                 if (Application.Current.MainWindow is MainWindow mw)
@@ -588,6 +773,13 @@ namespace KitLugia.GUI.Controls
         public string ProcessName { get; set; } = "";
         public string? ExePath { get; set; }
         public long TotalRamMB { get; set; }
+        public ulong TotalDiskBytes { get; set; }
+        public double ReadBps { get; set; }
+        public double WriteBps { get; set; }
+        public double Iops { get; set; }
+        public double DiskPercent { get; set; }
+        public double TotalBps => ReadBps + WriteBps;
+        public List<int> Pids { get; set; } = new List<int>();
         public int InstanceCount { get; set; }
         public int Pid { get; set; }
 

@@ -1783,7 +1783,7 @@ namespace KitLugia.GUI.Pages
                 "Safe" => "Desativa apenas serviços inúteis: Fax, RetailDemo, Spooler e PrintWorkflow (ideal se não usa impressora).",
                 "Gamer" => "Desativa telemetria, SysMain, WSearch (indexação), Xbox, Mapas e outros que consomem RAM e CPU.",
                 "GamerPlus" => "Gamer + desativa updaters de terceiros (Adobe, Google, Discord, Punkbuster...). Máximo de RAM livre.",
-                "Restore" => "Reverte a lista segura para Automático. Use se algo parar de funcionar.",
+                "Restore" => "Restaura o tipo de inicialização salvo antes do perfil. Itens desmarcados ficam como estão; perfis antigos sem backup usam fallback aproximado do Windows.",
                 _ => "Selecione um perfil e clique em Aplicar."
             };
         }
@@ -1818,8 +1818,12 @@ namespace KitLugia.GUI.Pages
                 Services.BackgroundTaskTracker.Instance.CompleteTask(taskId, result.Failures.Count == 0,
                     $"{result.Success}/{result.Total} serviços processados");
 
-                mw.ShowSuccess(restore ? "RESTAURADO" : "PERFIL APLICADO",
-                    $"{result.Success}/{result.Total} serviços processados com sucesso.{failures}");
+                if (result.Failures.Count == 0 && result.Success == result.Total)
+                    mw.ShowSuccess(restore ? "RESTAURADO" : "PERFIL APLICADO",
+                        $"{result.Success}/{result.Total} serviços processados. Itens desmarcados foram preservados.");
+                else
+                    mw.ShowError(restore ? "RESTAURAÇÃO PARCIAL" : "PERFIL PARCIAL",
+                        $"{result.Success}/{result.Total} serviços processados; {result.Failures.Count} falhas.{failures}");
 
                 await LoadServices();
             }
