@@ -38,6 +38,8 @@ namespace KitLugia.GUI.Pages
         private static SystemSpecsCache? _sessionSpecs;
         private static readonly object _specsLock = new();
         private bool _pageCleanedUp;
+        // true somente depois que a 1a leitura dos estados reais dos tweaks terminou
+        private bool _loadCompleted;
         private readonly List<Button> _dashboardPreviewButtons = new();
         private readonly Dictionary<string, BitmapSource> _dashboardPreviewCache = new(StringComparer.Ordinal);
         private readonly Queue<string> _dashboardPreviewCacheOrder = new();
@@ -613,27 +615,27 @@ namespace KitLugia.GUI.Pages
 
         // --- AÇÕES DOS BOTÕES EXTRAS (1-CLIQUE MODIFICADO) ---
 
-        private void BtnOpenQuickMenu_Click(object sender, RoutedEventArgs e)
+        private async void BtnOpenQuickMenu_Click(object sender, RoutedEventArgs e)
         {
             OverlayQuickMenu.Visibility = Visibility.Visible;
             PopulateGpuList();
             UpdateVramRecommendations();
-            LoadTraySettingsToQuickMenu();
+            await LoadTraySettingsToQuickMenuAsync();
             PopulateEngineComboBox();
         }
 
-        private void LoadTraySettingsToQuickMenu()
+        private async Task LoadTraySettingsToQuickMenuAsync()
         {
             try
             {
+                // Application.Current.MainWindow e DispatcherObject: ler na UI thread,
+                // mas a consulta de auto-start ao Registro vai para background.
                 var mw = Application.Current.MainWindow as MainWindow;
-                if (mw?.TrayService != null)
-                {
-                    // Ícone do tray é sempre visível — sem toggle
-                    ChkGameBoost.IsChecked = mw.TrayService.GamePriorityEnabled;
-                }
+                bool gameBoost = mw?.TrayService?.GamePriorityEnabled == true;
+                bool autoStart = await Task.Run(Services.TrayIconService.IsAutoStartEnabled);
 
-                bool autoStart = Services.TrayIconService.IsAutoStartEnabled();
+                // Ícone do tray é sempre visível — sem toggle
+                ChkGameBoost.IsChecked = gameBoost;
                 ChkStartWithWindows.IsChecked = autoStart;
                 ChkCrAutoStart.IsChecked = autoStart;
             }
@@ -987,7 +989,7 @@ namespace KitLugia.GUI.Pages
         private void BtnOpenLatencyMenu_Click(object sender, RoutedEventArgs e)
         {
             OverlayLatencyMenu.Visibility = Visibility.Visible;
-            RefreshLatencyStatus();
+            _ = RefreshLatencyStatus();
         }
 
         private void BtnCancelLatencyMenu_Click(object sender, RoutedEventArgs e)
@@ -1005,20 +1007,48 @@ namespace KitLugia.GUI.Pages
             RevertMeasuredLatencyAdjustment();
         }
 
-        private void RevertMeasuredLatencyAdjustment()
+        private async void RevertMeasuredLatencyAdjustment()
         {
-            bool restored = GamingLatencyPowerProfile.TryRestore(out string message);
-            MessageBox.Show(message, restored ? "Ajuste revertido" : "Erro",
-                MessageBoxButton.OK, restored ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            RefreshLatencyStatus();
+            bool restored = false;
+            string message = string.Empty;
+            try
+            {
+                (restored, message) = await Task.Run(() =>
+                {
+                    bool ok = GamingLatencyPowerProfile.TryRestore(out string msg);
+                    return (ok, msg);
+                });
+                MessageBox.Show(message, restored ? "Ajuste revertido" : "Erro",
+                    MessageBoxButton.OK, restored ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("RevertMeasuredLatencyAdjustment", ex.Message);
+                MessageBox.Show($"Erro ao reverter: {ex.Message}", "Erro", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            _ = RefreshLatencyStatus();
         }
 
-        private void BtnApplyCoreParking_Click(object sender, RoutedEventArgs e)
+        private async void BtnApplyCoreParking_Click(object sender, RoutedEventArgs e)
         {
-            bool applied = GamingLatencyPowerProfile.TryApplyAcLowLatency(out bool changed, out string message);
-            MessageBox.Show(message, applied ? (changed ? "Ajuste aplicado" : "Sem alteração") : "Ajuste não aplicado",
-                MessageBoxButton.OK, applied ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            RefreshLatencyStatus();
+            bool applied = false, changed = false;
+            string message = string.Empty;
+            try
+            {
+                (applied, changed, message) = await Task.Run(() =>
+                {
+                    bool ok = GamingLatencyPowerProfile.TryApplyAcLowLatency(out bool ch, out string msg);
+                    return (ok, ch, msg);
+                });
+                MessageBox.Show(message, applied ? (changed ? "Ajuste aplicado" : "Sem alteração") : "Ajuste não aplicado",
+                    MessageBoxButton.OK, applied ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("BtnApplyCoreParking_Click", ex.Message);
+                MessageBox.Show($"Erro ao aplicar: {ex.Message}", "Ajuste não aplicado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            _ = RefreshLatencyStatus();
         }
         #region Latency Analyzer Event Handlers
 
@@ -1083,7 +1113,7 @@ namespace KitLugia.GUI.Pages
                     BtnApplyRecommended.Content = "REVERTER AJUSTE TESTADO";
                     
                     // Atualiza toggles para refletir o perfil aplicado
-                    RefreshLatencyStatus();
+                    _ = RefreshLatencyStatus();
                     
                     Logger.Log($"Análise de latência concluída. Resultado: {benchmark.Best.Profile.Name}");
                     
@@ -1244,6 +1274,13 @@ namespace KitLugia.GUI.Pages
 
         private void BtnAtivarTodosCriador_Click(object sender, RoutedEventArgs e)
         {
+            if (!_loadCompleted)
+            {
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("OTIMIZAÇÕES", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; nenhum ajuste foi alterado.");
+                return;
+            }
+
             // Marcar o CheckBox NAO dispara o Click — antes "ATIVAR TODOS" so mudava
             // o visual e nao aplicava nada. Marca e dispara o handler de cada item.
             var checks = new System.Windows.Controls.CheckBox[]
@@ -1255,7 +1292,7 @@ namespace KitLugia.GUI.Pages
             };
             foreach (var chk in checks)
             {
-                if (chk == null) continue;
+                if (chk == null || !chk.IsEnabled) continue; // operação em andamento neste item
                 if (chk.IsChecked != true) chk.IsChecked = true;
                 chk.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             }
@@ -1267,21 +1304,16 @@ namespace KitLugia.GUI.Pages
         /// Checked/Unchecked.</summary>
         private async Task LoadCreatorTweaksAsync()
         {
+            _loadCompleted = false;
+            bool loadSucceeded = false;
             try
             {
-                // Application.Current.MainWindow e um DispatcherObject: precisa ser lido
-                // na thread de UI ANTES do Task.Run (le-lo la dentro lanca
-                // InvalidOperationException "thread diferente").
-                bool? gameBarFromTray = (Application.Current.MainWindow as MainWindow)?.TrayService?.GameBarPresenceWriterDisabled;
-
                 // Estas consultas leem varias chaves do Registro; não devem bloquear
                 // a thread de layout durante a primeira apresentação do Dashboard.
                 var state = await Task.Run(() => (
                     BgApps: SystemTweaks.IsBackgroundAppsDisabled(),
                     Diag: SystemTweaks.IsDiagnosticServicesDisabled(),
-                    GameBar: gameBarFromTray
-                             ?? (!File.Exists(Path.Combine(Environment.SystemDirectory, "GameBarPresenceWriter.exe"))
-                                 && File.Exists(Path.Combine(Environment.SystemDirectory, "GameBarPresenceWriter.exe.bak"))),
+                    GameBar: IsGameBarPresenceWriterDisabledOnDisk(),
                     Gdi: SystemTweaks.IsGdiScalingDisabled(),
                     Pcie: SystemTweaks.IsPcieLinkStatePowerManagementDisabled(),
                     Bing: SystemTweaks.IsBingDisabled(),
@@ -1308,137 +1340,219 @@ namespace KitLugia.GUI.Pages
                 ChkCrFsutil.IsChecked = state.Fsutil;
                 ChkCrGameMode.IsChecked = state.GameMode;
                 ChkCrExtremeLatency.IsChecked = state.Latency;
+                loadSucceeded = true;
             }
             catch (Exception ex)
             {
                 Logger.LogWarning("DashboardTweaks", ex.Message);
             }
+            finally
+            {
+                // Libera os cliques somente se a leitura terminou com sucesso:
+                // se falhou, os handlers continuam rejeitando cliques para nao
+                // gravar sobre estados desconhecidos.
+                _loadCompleted = loadSucceeded;
+            }
         }
 
-        private void ChkCrBgApps_Click(object sender, RoutedEventArgs e)
+        private static bool IsGameBarPresenceWriterDisabledOnDisk()
         {
-            if (ChkCrBgApps.IsChecked == true)
-                SystemTweaks.DisableBackgroundApps();
-            else
-                SystemTweaks.EnableBackgroundApps();
+            string system32 = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32");
+            return !File.Exists(Path.Combine(system32, "GameBarPresenceWriter.exe"))
+                && File.Exists(Path.Combine(system32, "GameBarPresenceWriter.exe.bak"));
         }
 
-        private void ChkCrDiag_Click(object sender, RoutedEventArgs e)
+        private static bool ReadTraySetting(string valueName) =>
+            (int?)Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\KitLugia\TraySettings", valueName, null) == 1;
+
+        private void RejectCreatorClickWhileLoading(System.Windows.Controls.CheckBox checkBox, string name)
+        {
+            checkBox.IsChecked = !(checkBox.IsChecked == true);
+            if (Application.Current.MainWindow is MainWindow mw)
+                mw.ShowError(name, "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+        }
+
+        // Executa a escrita fora da UI thread, relê o estado real e so sincroniza o
+        // CheckBox com o valor confirmado — sem confiar cegamente no clique.
+        private async Task ApplyVerifiedCreatorToggleAsync(
+            string name,
+            System.Windows.Controls.CheckBox checkBox,
+            Action<bool> applyOrRevert,
+            Func<bool> verify,
+            Action<bool>? onSynced = null,
+            Action<bool, bool>? onConfirmed = null)
+        {
+            if (!_loadCompleted)
+            {
+                RejectCreatorClickWhileLoading(checkBox, name);
+                return;
+            }
+            if (!checkBox.IsEnabled) return; // operação em andamento neste item
+
+            bool requested = checkBox.IsChecked == true;
+            checkBox.IsEnabled = false;
+            try
+            {
+                await Task.Run(() => applyOrRevert(requested));
+                bool actual = await Task.Run(verify);
+                checkBox.IsChecked = actual;
+                onSynced?.Invoke(actual);
+                if (actual != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow failed)
+                        failed.ShowError(name, "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+                onConfirmed?.Invoke(requested, actual);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(name, ex.Message);
+                bool actual = !requested;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx) { Logger.LogWarning(name, $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                checkBox.IsChecked = actual;
+                onSynced?.Invoke(actual);
+                if (Application.Current.MainWindow is MainWindow failed)
+                    failed.ShowError(name, ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
+            }
+        }
+
+        private async void ChkCrBgApps_Click(object sender, RoutedEventArgs e)
+        {
+            await ApplyVerifiedCreatorToggleAsync("Apps em Segundo Plano", ChkCrBgApps,
+                target => { if (target) SystemTweaks.DisableBackgroundApps(); else SystemTweaks.EnableBackgroundApps(); },
+                SystemTweaks.IsBackgroundAppsDisabled);
+        }
+
+        private async void ChkCrDiag_Click(object sender, RoutedEventArgs e)
         {
             // Mesmo comando do toggle "Serviços de Diagnóstico" da TweaksPage (DPS/Wdi).
-            if (ChkCrDiag.IsChecked == true)
-                SystemTweaks.DisableDiagnosticServices();
-            else
-                SystemTweaks.EnableDiagnosticServices();
+            await ApplyVerifiedCreatorToggleAsync("Serviços de Diagnóstico", ChkCrDiag,
+                target => { if (target) SystemTweaks.DisableDiagnosticServices(); else SystemTweaks.EnableDiagnosticServices(); },
+                SystemTweaks.IsDiagnosticServicesDisabled);
         }
 
-        private void ChkCrGameBar_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrGameBar_Click(object sender, RoutedEventArgs e)
         {
             // O rotulo fala do GameBarPresenceWriter.exe: usa o mesmo caminho da pagina
             // GameBoost (renomeia .exe -> .bak e restaura), nao o antigo DisableGameBar
             // que mexia em Game Mode/GameDVR.
-            bool disable = ChkCrGameBar.IsChecked == true;
             var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
-            if (tray != null)
-                tray.SetGameBarPresenceWriterDisabled(disable);
-            else
-                Logger.LogWarning("DashboardTweaks", "TrayService indisponivel para GameBarPresenceWriter");
+            await ApplyVerifiedCreatorToggleAsync("GameBarPresenceWriter", ChkCrGameBar,
+                target =>
+                {
+                    if (tray != null)
+                        tray.SetGameBarPresenceWriterDisabled(target);
+                    else
+                        Logger.LogWarning("DashboardTweaks", "TrayService indisponivel para GameBarPresenceWriter");
+                },
+                IsGameBarPresenceWriterDisabledOnDisk);
         }
 
-        private void ChkCrGdi_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrGdi_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrGdi.IsChecked == true)
-                SystemTweaks.DisableGdiScaling();
-            else
-                SystemTweaks.EnableGdiScaling();
+            await ApplyVerifiedCreatorToggleAsync("GDI Scaling", ChkCrGdi,
+                target => { if (target) SystemTweaks.DisableGdiScaling(); else SystemTweaks.EnableGdiScaling(); },
+                SystemTweaks.IsGdiScalingDisabled);
         }
 
-        private void ChkCrNdu_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrNdu_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrNdu.IsChecked == true)
-                SystemTweaks.DisableNDU();
-            else
-                SystemTweaks.EnableNDU();
+            await ApplyVerifiedCreatorToggleAsync("NDU", ChkCrNdu,
+                target => { if (target) SystemTweaks.DisableNDU(); else SystemTweaks.EnableNDU(); },
+                SystemTweaks.IsNDUDisabled);
         }
 
-        private void ChkCrPcie_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrPcie_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrPcie.IsChecked == true)
-                SystemTweaks.DisablePcieLinkStatePowerManagement();
-            else
-                SystemTweaks.EnablePcieLinkStatePowerManagement();
+            await ApplyVerifiedCreatorToggleAsync("PCIe Link State Power Mgmt", ChkCrPcie,
+                target => { if (target) SystemTweaks.DisablePcieLinkStatePowerManagement(); else SystemTweaks.EnablePcieLinkStatePowerManagement(); },
+                SystemTweaks.IsPcieLinkStatePowerManagementDisabled);
         }
 
-        private void ChkCrBing_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrBing_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrBing.IsChecked == true)
-                SystemTweaks.ApplyBingTweak();
-            else
-                SystemTweaks.EnableWebSearch();
+            await ApplyVerifiedCreatorToggleAsync("Pesquisa Web (Bing)", ChkCrBing,
+                target => { if (target) SystemTweaks.ApplyBingTweak(); else SystemTweaks.EnableWebSearch(); },
+                SystemTweaks.IsBingDisabled);
         }
 
-        private void ChkCrPowerThrottle_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrPowerThrottle_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrPowerThrottle.IsChecked == true)
-                SystemTweaks.DisablePowerThrottling();
-            else
-                SystemTweaks.EnablePowerThrottling();
+            await ApplyVerifiedCreatorToggleAsync("Power Throttling", ChkCrPowerThrottle,
+                target => { if (target) SystemTweaks.DisablePowerThrottling(); else SystemTweaks.EnablePowerThrottling(); },
+                SystemTweaks.IsPowerThrottlingDisabled);
         }
 
-        private void ChkCrVbs_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrVbs_Click(object sender, RoutedEventArgs e)
         {
             // Mesmo ajuste do toggle de VBS da TweaksPage (DeviceGuard\EnableVirtualizationBasedSecurity).
             // SetVbsEnabled e' deterministico: so grava quando o estado real difere do pedido.
-            bool wantDisabled = ChkCrVbs.IsChecked == true;
-            if (wantDisabled != !SystemTweaks.IsVbsEnabled())
-            {
-                var result = SystemTweaks.SetVbsEnabled(!wantDisabled);
-                if (!result.Success)
-                    Logger.LogWarning("DashboardTweaks", $"VBS: {result.Message}");
-            }
+            await ApplyVerifiedCreatorToggleAsync("VBS", ChkCrVbs,
+                target =>
+                {
+                    var result = SystemTweaks.SetVbsEnabled(!target);
+                    if (!result.Success)
+                        Logger.LogWarning("DashboardTweaks", $"VBS: {result.Message}");
+                },
+                () => !SystemTweaks.IsVbsEnabled());
         }
 
-        private void ChkCrDiskTimeout_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrDiskTimeout_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrDiskTimeout.IsChecked == true)
-                SystemTweaks.DisableHardDiskDisplayTimeout();
-            else
-                SystemTweaks.EnableHardDiskDisplayTimeout();
+            await ApplyVerifiedCreatorToggleAsync("Timeout de Disco e Tela", ChkCrDiskTimeout,
+                target => { if (target) SystemTweaks.DisableHardDiskDisplayTimeout(); else SystemTweaks.EnableHardDiskDisplayTimeout(); },
+                SystemTweaks.IsHardDiskDisplayTimeoutDisabled);
         }
 
-        private void ChkCrTurboShutdown_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrTurboShutdown_Click(object sender, RoutedEventArgs e)
         {
-            var mw = Application.Current.MainWindow as MainWindow;
-            if (mw?.TrayService != null)
-            {
-                mw.TrayService.TurboShutdownEnabled = ChkCrTurboShutdown.IsChecked == true;
-                mw.TrayService.SaveSettings();
-            }
+            var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
+            await ApplyVerifiedCreatorToggleAsync("Desligamento Turbo", ChkCrTurboShutdown,
+                target =>
+                {
+                    if (tray != null)
+                    {
+                        tray.TurboShutdownEnabled = target;
+                        tray.SaveSettings();
+                    }
+                },
+                () => ReadTraySetting("TurboShutdown"));
         }
 
-        private void ChkCrGameBoost_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrGameBoost_Click(object sender, RoutedEventArgs e)
         {
-            var mw = Application.Current.MainWindow as MainWindow;
-            if (mw?.TrayService != null)
-            {
-                mw.TrayService.GamePriorityEnabled = ChkCrGameBoost.IsChecked == true;
-                mw.TrayService.SaveSettings();
-            }
+            var tray = (Application.Current.MainWindow as MainWindow)?.TrayService;
+            await ApplyVerifiedCreatorToggleAsync("GameBoost Pro", ChkCrGameBoost,
+                target =>
+                {
+                    if (tray != null)
+                    {
+                        tray.GamePriorityEnabled = target;
+                        tray.SaveSettings();
+                    }
+                },
+                () => ReadTraySetting("GamePriority"));
         }
 
-        private void ChkCrNoReboot_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrNoReboot_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrNoReboot.IsChecked == true)
-                SystemTweaks.EnableNoAutoReboot();
-            else
-                SystemTweaks.DisableNoAutoReboot();
+            await ApplyVerifiedCreatorToggleAsync("Impedir Reinício Automático", ChkCrNoReboot,
+                target => { if (target) SystemTweaks.EnableNoAutoReboot(); else SystemTweaks.DisableNoAutoReboot(); },
+                SystemTweaks.IsNoAutoRebootEnabled);
         }
 
-        private void ChkCrAutoStart_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrAutoStart_Click(object sender, RoutedEventArgs e)
         {
-            bool enabled = ChkCrAutoStart.IsChecked == true;
-            Services.TrayIconService.SetAutoStart(enabled);
-            ChkStartWithWindows.IsChecked = enabled;
+            await ApplyVerifiedCreatorToggleAsync("Iniciar com Windows", ChkCrAutoStart,
+                target => Services.TrayIconService.SetAutoStart(target),
+                Services.TrayIconService.IsAutoStartEnabled,
+                actual => ChkStartWithWindows.IsChecked = actual);
         }
 
         /// <summary>
@@ -1448,94 +1562,137 @@ namespace KitLugia.GUI.Pages
         /// Agora o clique do usuario e a unica coisa que grava — e o estado real volta
         /// para o checkbox (podem haver 3 vias, nem todas exigem admin).
         /// </summary>
-        private void ChkStartWithWindows_Click(object sender, RoutedEventArgs e)
+        private async void ChkStartWithWindows_Click(object sender, RoutedEventArgs e)
         {
+            if (!_loadCompleted)
+            {
+                RejectCreatorClickWhileLoading(ChkStartWithWindows, "Iniciar com Windows");
+                return;
+            }
+            if (!ChkStartWithWindows.IsEnabled) return;
+
+            bool requested = ChkStartWithWindows.IsChecked == true;
+            ChkStartWithWindows.IsEnabled = false;
             try
             {
-                bool enabled = ChkStartWithWindows.IsChecked == true;
-                Services.TrayIconService.SetAutoStart(enabled);
-
-                // Reflete o estado REAL (SetAutoStart e best-effort: a Task exige admin).
-                bool actual = Services.TrayIconService.IsAutoStartEnabled();
+                await Task.Run(() => Services.TrayIconService.SetAutoStart(requested));
+                bool actual = await Task.Run(Services.TrayIconService.IsAutoStartEnabled);
                 ChkStartWithWindows.IsChecked = actual;
                 ChkCrAutoStart.IsChecked = actual;
-                KitLugia.Core.Logger.Log($"⚙️ Dashboard: Auto-start {(actual ? "ativado" : "desativado")}");
+                Logger.Log($"⚙️ Dashboard: Auto-start {(actual ? "ativado" : "desativado")}");
+                if (actual != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow failed)
+                        failed.ShowError("Iniciar com Windows", "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                }
             }
             catch (Exception ex)
             {
                 Logger.LogError("ChkStartWithWindows_Click", ex.Message);
+                bool actual = !requested;
+                try { actual = await Task.Run(Services.TrayIconService.IsAutoStartEnabled); }
+                catch (Exception verifyEx) { Logger.LogWarning("Iniciar com Windows", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                ChkStartWithWindows.IsChecked = actual;
+                ChkCrAutoStart.IsChecked = actual;
+                if (Application.Current.MainWindow is MainWindow failed)
+                    failed.ShowError("Iniciar com Windows", ex.Message);
+            }
+            finally
+            {
+                ChkStartWithWindows.IsEnabled = true;
             }
         }
 
-        private void ChkCrExtremeLatency_Click(object sender, RoutedEventArgs e)
+        private static bool IsCoreParkingAc100()
         {
-            if (ChkCrExtremeLatency.IsChecked == true)
-            {
-                bool applied = GamingLatencyPowerProfile.TryApplyAcLowLatency(out bool changed, out string message);
-                MessageBox.Show(message, applied ? (changed ? "Core Parking aplicado" : "Sem alteração") : "Ajuste não aplicado",
-                    MessageBoxButton.OK, applied ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            }
-            else
-            {
-                bool restored = GamingLatencyPowerProfile.TryRestore(out string message);
-                MessageBox.Show(message, restored ? "Ajuste revertido" : "Reversão pendente",
-                    MessageBoxButton.OK, restored ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            }
-
-            if (GamingLatencyPowerProfile.TryReadCurrentState(out var state, out _) && state != null)
-                ChkCrExtremeLatency.IsChecked = state.AcMinCores >= 100;
-            RefreshLatencyStatus();
+            return GamingLatencyPowerProfile.TryReadCurrentState(out var state, out _) &&
+                   state != null && state.AcMinCores >= 100;
         }
 
-        private void ChkCrFsutil_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrExtremeLatency_Click(object sender, RoutedEventArgs e)
+        {
+            bool applied = false, changed = false, restored = false;
+            string message = string.Empty;
+            await ApplyVerifiedCreatorToggleAsync("Core Parking AC (100%)", ChkCrExtremeLatency,
+                target =>
+                {
+                    if (target) applied = GamingLatencyPowerProfile.TryApplyAcLowLatency(out changed, out message);
+                    else restored = GamingLatencyPowerProfile.TryRestore(out message);
+                },
+                IsCoreParkingAc100,
+                onSynced: actual => { _ = RefreshLatencyStatus(); },
+                onConfirmed: (requested, _) =>
+                {
+                    if (requested)
+                        MessageBox.Show(message, applied ? (changed ? "Core Parking aplicado" : "Sem alteração") : "Ajuste não aplicado",
+                            MessageBoxButton.OK, applied ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                    else
+                        MessageBox.Show(message, restored ? "Ajuste revertido" : "Reversão pendente",
+                            MessageBoxButton.OK, restored ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                });
+        }
+
+        private async void ChkCrFsutil_Click(object sender, RoutedEventArgs e)
         {
             // ToggleMemoryUsage inverte o valor atual: so chama quando o estado
             // desejado difere do real, para o checkbox nao dessincronizar do registry.
-            bool wantEnabled = ChkCrFsutil.IsChecked == true;
-            if (wantEnabled != SystemTweaks.IsMemoryUsageEnabled())
-                SystemTweaks.ToggleMemoryUsage();
+            await ApplyVerifiedCreatorToggleAsync("Otimizar Uso de Memória (Fsutil)", ChkCrFsutil,
+                target =>
+                {
+                    if (target != SystemTweaks.IsMemoryUsageEnabled())
+                        SystemTweaks.ToggleMemoryUsage();
+                },
+                SystemTweaks.IsMemoryUsageEnabled);
         }
 
-        private void ChkCrGameMode_Click(object sender, RoutedEventArgs e)
+        private async void ChkCrGameMode_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkCrGameMode.IsChecked == true)
-                SystemTweaks.ApplyGamingOptimizations();
-            else
-                SystemTweaks.RevertGamingOptimizations();
+            await ApplyVerifiedCreatorToggleAsync("Game Mode", ChkCrGameMode,
+                target => { if (target) SystemTweaks.ApplyGamingOptimizations(); else SystemTweaks.RevertGamingOptimizations(); },
+                SystemTweaks.IsGamingOptimized);
         }
 
         private void ChkCrUnpark_Click(object sender, RoutedEventArgs e)
         {
+            // Sem API de leitura confiavel no Core para o estado de Unpark:
+            // RevertUnparkCpuPowerConfig apenas oculta atributos no powercfg, sem
+            // restaurar valores, entao nao ha verificacao segura para este toggle.
             if (ChkCrUnpark.IsChecked == true)
                 SystemTweaks.UnparkCpuPowerConfig();
             else
                 SystemTweaks.RevertUnparkCpuPowerConfig();
         }
 
-        private void RefreshLatencyStatus()
+        private async Task RefreshLatencyStatus()
         {
             try
             {
-                if (!GamingLatencyPowerProfile.TryReadCurrentState(out var state, out string message) || state == null)
+                var read = await Task.Run(() =>
                 {
-                    TxtLatencyStatus.Text = message;
+                    bool ok = GamingLatencyPowerProfile.TryReadCurrentState(out var state, out string message);
+                    return (Ok: ok, State: state, Message: message, Pending: GamingLatencyPowerProfile.HasPendingAdjustment);
+                });
+                if (_pageCleanedUp) return;
+                if (!read.Ok || read.State == null)
+                {
+                    TxtLatencyStatus.Text = read.Message;
                     return;
                 }
 
-                string power = state.IsOnAcPower ? "Ligado à tomada (AC)" : "Bateria ou alimentação desconhecida";
-                string pending = GamingLatencyPowerProfile.HasPendingAdjustment
+                string power = read.State.IsOnAcPower ? "Ligado à tomada (AC)" : "Bateria ou alimentação desconhecida";
+                string pending = read.Pending
                     ? "Sim — existe backup reversível do Kit"
                     : "Não";
                 TxtLatencyStatus.Text =
-                    $"Plano ativo: {state.Scheme:B}\n" +
-                    $"Core Parking mínimo (AC): {state.AcMinCores}%\n" +
+                    $"Plano ativo: {read.State.Scheme:B}\n" +
+                    $"Core Parking mínimo (AC): {read.State.AcMinCores}%\n" +
                     $"Alimentação atual: {power}\n" +
                     $"Ajuste reversível pendente: {pending}\n\n" +
                     "100% desabilita o algoritmo de Core Parking. O Kit não altera o perfil DC/bateria.";
             }
             catch (Exception ex)
             {
-                TxtLatencyStatus.Text = "Erro ao verificar status: " + ex.Message;
+                if (!_pageCleanedUp) TxtLatencyStatus.Text = "Erro ao verificar status: " + ex.Message;
             }
         }
     }

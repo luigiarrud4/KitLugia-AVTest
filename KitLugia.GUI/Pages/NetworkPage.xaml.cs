@@ -84,6 +84,7 @@ namespace KitLugia.GUI.Pages
         private async Task LoadAllDataAsync()
         {
             var cancellationToken = _lifetimeCts.Token;
+            bool loadSucceeded = false;
             try
             {
                 SetRefreshIndicator("Carregando...");
@@ -98,6 +99,7 @@ namespace KitLugia.GUI.Pages
                 // O benchmark e independente do carregamento dos toggles: nao manter
                 // _isLoading=true enquanto os 26 provedores DNS terminam de responder.
                 _ = RunBenchmarkAsync(cancellationToken);
+                loadSucceeded = true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -111,9 +113,8 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                // SEMPRE libera os toggles: sem o finally, uma exceção deixaria
-                // _isLoading=true para sempre e todos os toggles mortos.
-                _isLoading = false;
+                // Libera os toggles somente apos uma leitura bem-sucedida dos estados reais.
+                _isLoading = !loadSucceeded;
             }
         }
 
@@ -1118,239 +1119,101 @@ namespace KitLugia.GUI.Pages
             }
         }
 
+        // Aplica em background, rele o estado real (registro/NIC) e so anuncia
+        // sucesso quando o Windows confirma; sincroniza CheckBox e status no erro.
+        private async Task ApplyVerifiedToggleAsync(
+            string title,
+            System.Windows.Controls.CheckBox checkBox,
+            TextBlock status,
+            bool requested,
+            Func<(bool Success, string Message)> apply,
+            Func<bool> verify,
+            string activeText,
+            string inactiveText,
+            string messageActive,
+            string messageInactive)
+        {
+            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw))
+            {
+                checkBox.IsChecked = !requested;
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("REDE", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+                return;
+            }
+
+            checkBox.IsEnabled = false;
+            status.Text = "Aplicando...";
+            status.Foreground = _colorWarning;
+            try
+            {
+                var result = await Task.Run(apply);
+                bool actual = await Task.Run(verify);
+                checkBox.IsChecked = actual;
+                UpdateLabel(status, actual, activeText, inactiveText);
+                if (!result.Success || actual != requested)
+                {
+                    string msg = string.IsNullOrWhiteSpace(result.Message)
+                        ? "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real."
+                        : result.Message + " O estado real foi relido e o controle foi sincronizado.";
+                    mw.ShowError("ERRO", msg);
+                    return;
+                }
+                mw.ShowSuccess(title, requested ? messageActive : messageInactive);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[NETWORK] Erro em {title}: {ex.Message}");
+                bool actual = !requested;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx) { Logger.LogWarning("Network", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                checkBox.IsChecked = actual;
+                UpdateLabel(status, actual, activeText, inactiveText);
+                mw.ShowError(title, ex.Message);
+            }
+            finally { checkBox.IsEnabled = true; }
+        }
+
         // =========================================================
         // SEÇÃO: TCP/IP GLOBAL
         // =========================================================
         private async void ChkCTCP_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkCTCP.IsEnabled = false;
-            StatusCTCP.Text = "Aplicando...";
-            StatusCTCP.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkCTCP.IsChecked == true)
-                {
-                    var result = await Task.Run(() => Toolbox.ApplyLatencyCongestionControl());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("CTCP", "Algoritmo CTCP aplicado para jogos.");
-                        StatusCTCP.Text = "Ativo";
-                        StatusCTCP.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkCTCP.IsChecked = false;
-                        StatusCTCP.Text = "Erro";
-                        StatusCTCP.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => Toolbox.RevertLatencyCongestionControl());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("CTCP", "CTCP revertido para padr\u00e3o.");
-                        StatusCTCP.Text = "Padr\u00e3o";
-                        StatusCTCP.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkCTCP.IsChecked = true;
-                        StatusCTCP.Text = "Erro";
-                        StatusCTCP.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkCTCP_Click: {ex.Message}");
-                StatusCTCP.Text = "Erro";
-                StatusCTCP.Foreground = _colorError;
-                mw.ShowError("CTCP", ex.Message);
-            }
-            finally
-            {
-                ChkCTCP.IsEnabled = true;
-            }
+            bool requested = ChkCTCP.IsChecked == true;
+            await ApplyVerifiedToggleAsync("CTCP", ChkCTCP, StatusCTCP, requested,
+                () => requested ? Toolbox.ApplyLatencyCongestionControl() : Toolbox.RevertLatencyCongestionControl(),
+                Toolbox.IsCTCPConfigured,
+                "Ativo", "Padrão",
+                "Algoritmo CTCP aplicado para jogos.", "CTCP revertido para padrão.");
         }
 
         private async void ChkRSS_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkRSS.IsEnabled = false;
-            StatusRSS.Text = "Aplicando...";
-            StatusRSS.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkRSS.IsChecked == true)
-                {
-                    var result = await Task.Run(() => Toolbox.EnableRSS());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("RSS", "RSS habilitado para multi-core.");
-                        StatusRSS.Text = "Ativo";
-                        StatusRSS.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkRSS.IsChecked = false;
-                        StatusRSS.Text = "Erro";
-                        StatusRSS.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => Toolbox.DisableRSS());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("RSS", "RSS desabilitado.");
-                        StatusRSS.Text = "Desativado";
-                        StatusRSS.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkRSS.IsChecked = true;
-                        StatusRSS.Text = "Erro";
-                        StatusRSS.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkRSS_Click: {ex.Message}");
-                StatusRSS.Text = "Erro";
-                StatusRSS.Foreground = _colorError;
-                mw.ShowError("RSS", ex.Message);
-            }
-            finally
-            {
-                ChkRSS.IsEnabled = true;
-            }
+            bool requested = ChkRSS.IsChecked == true;
+            await ApplyVerifiedToggleAsync("RSS", ChkRSS, StatusRSS, requested,
+                () => requested ? Toolbox.EnableRSS() : Toolbox.DisableRSS(),
+                Toolbox.IsRSSEnabled,
+                "Ativo", "Padrão",
+                "RSS habilitado para multi-core.", "RSS desabilitado.");
         }
 
         private async void ChkTaskOffload_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkTaskOffload.IsEnabled = false;
-            StatusTaskOffload.Text = "Aplicando...";
-            StatusTaskOffload.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkTaskOffload.IsChecked == true)
-                {
-                    var result = await Task.Run(() => Toolbox.EnableTaskOffload());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("TaskOffload", "TaskOffload habilitado para reduzir carga CPU.");
-                        StatusTaskOffload.Text = "Ativo";
-                        StatusTaskOffload.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkTaskOffload.IsChecked = false;
-                        StatusTaskOffload.Text = "Erro";
-                        StatusTaskOffload.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => Toolbox.DisableTaskOffload());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("TaskOffload", "TaskOffload desabilitado.");
-                        StatusTaskOffload.Text = "Desativado";
-                        StatusTaskOffload.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkTaskOffload.IsChecked = true;
-                        StatusTaskOffload.Text = "Erro";
-                        StatusTaskOffload.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkTaskOffload_Click: {ex.Message}");
-                StatusTaskOffload.Text = "Erro";
-                StatusTaskOffload.Foreground = _colorError;
-                mw.ShowError("TaskOffload", ex.Message);
-            }
-            finally
-            {
-                ChkTaskOffload.IsEnabled = true;
-            }
+            bool requested = ChkTaskOffload.IsChecked == true;
+            await ApplyVerifiedToggleAsync("TaskOffload", ChkTaskOffload, StatusTaskOffload, requested,
+                () => requested ? Toolbox.EnableTaskOffload() : Toolbox.DisableTaskOffload(),
+                Toolbox.IsTaskOffloadEnabled,
+                "Ativo", "Padrão",
+                "TaskOffload habilitado para reduzir carga CPU.", "TaskOffload desabilitado.");
         }
 
         private async void ChkNetworkThrottling_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkNetworkThrottling.IsEnabled = false;
-            StatusNetworkThrottling.Text = "Aplicando...";
-            StatusNetworkThrottling.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkNetworkThrottling.IsChecked == true)
-                {
-                    var result = await Task.Run(() => Toolbox.DisableNetworkThrottling());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("Network Throttling", "Network Throttling desativado para m\u00e1ximo desempenho.");
-                        StatusNetworkThrottling.Text = "Desativado";
-                        StatusNetworkThrottling.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkNetworkThrottling.IsChecked = false;
-                        StatusNetworkThrottling.Text = "Erro";
-                        StatusNetworkThrottling.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => Toolbox.EnableNetworkThrottling());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("Network Throttling", "Network Throttling habilitado (padr\u00e3o).");
-                        StatusNetworkThrottling.Text = "Ativo";
-                        StatusNetworkThrottling.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkNetworkThrottling.IsChecked = true;
-                        StatusNetworkThrottling.Text = "Erro";
-                        StatusNetworkThrottling.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkNetworkThrottling_Click: {ex.Message}");
-                StatusNetworkThrottling.Text = "Erro";
-                StatusNetworkThrottling.Foreground = _colorError;
-                mw.ShowError("Network Throttling", ex.Message);
-            }
-            finally
-            {
-                ChkNetworkThrottling.IsEnabled = true;
-            }
+            bool requested = ChkNetworkThrottling.IsChecked == true;
+            await ApplyVerifiedToggleAsync("Network Throttling", ChkNetworkThrottling, StatusNetworkThrottling, requested,
+                () => requested ? Toolbox.DisableNetworkThrottling() : Toolbox.EnableNetworkThrottling(),
+                SystemTweaks.IsNetworkThrottlingDisabled,
+                "Desativado", "Padrão",
+                "Network Throttling desativado para máximo desempenho.", "Network Throttling habilitado (padrão).");
         }
 
         // =========================================================
@@ -1358,118 +1221,22 @@ namespace KitLugia.GUI.Pages
         // =========================================================
         private async void ChkInterruptModeration_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkInterruptModeration.IsEnabled = false;
-            StatusInterruptModeration.Text = "Aplicando...";
-            StatusInterruptModeration.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkInterruptModeration.IsChecked == true)
-                {
-                    var result = await Task.Run(() => SystemTweaks.OptimizeNetworkAdapterForGaming());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("Interrupt Moderation", "Interrupt Moderation desabilitado para reduzir lat\u00eancia.");
-                        StatusInterruptModeration.Text = "Desativado";
-                        StatusInterruptModeration.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkInterruptModeration.IsChecked = false;
-                        StatusInterruptModeration.Text = "Erro";
-                        StatusInterruptModeration.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => SystemTweaks.RevertNetworkAdapterSettings());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("Interrupt Moderation", "Interrupt Moderation revertido para padr\u00e3o.");
-                        StatusInterruptModeration.Text = "Padr\u00e3o";
-                        StatusInterruptModeration.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkInterruptModeration.IsChecked = true;
-                        StatusInterruptModeration.Text = "Erro";
-                        StatusInterruptModeration.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkInterruptModeration_Click: {ex.Message}");
-                StatusInterruptModeration.Text = "Erro";
-                StatusInterruptModeration.Foreground = _colorError;
-                mw.ShowError("Interrupt Moderation", ex.Message);
-            }
-            finally
-            {
-                ChkInterruptModeration.IsEnabled = true;
-            }
+            bool requested = ChkInterruptModeration.IsChecked == true;
+            await ApplyVerifiedToggleAsync("Interrupt Moderation", ChkInterruptModeration, StatusInterruptModeration, requested,
+                () => requested ? SystemTweaks.OptimizeNetworkAdapterForGaming() : SystemTweaks.RevertNetworkAdapterSettings(),
+                Toolbox.IsInterruptModerationDisabled,
+                "Desativado", "Padrão",
+                "Interrupt Moderation desabilitado para reduzir latência.", "Interrupt Moderation revertido para padrão.");
         }
 
         private async void ChkNagle_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkNagle.IsEnabled = false;
-            StatusNagle.Text = "Aplicando...";
-            StatusNagle.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkNagle.IsChecked == true)
-                {
-                    var result = await Task.Run(() => SystemTweaks.DisableNagleAlgorithm());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("Nagle's Algorithm", "Nagle's Algorithm desabilitado para reduzir lat\u00eancia.");
-                        StatusNagle.Text = "Desativado";
-                        StatusNagle.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkNagle.IsChecked = false;
-                        StatusNagle.Text = "Erro";
-                        StatusNagle.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => SystemTweaks.RevertNagleAlgorithm());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("Nagle's Algorithm", "Nagle's Algorithm revertido para padr\u00e3o.");
-                        StatusNagle.Text = "Padr\u00e3o";
-                        StatusNagle.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkNagle.IsChecked = true;
-                        StatusNagle.Text = "Erro";
-                        StatusNagle.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkNagle_Click: {ex.Message}");
-                StatusNagle.Text = "Erro";
-                StatusNagle.Foreground = _colorError;
-                mw.ShowError("Nagle's Algorithm", ex.Message);
-            }
-            finally
-            {
-                ChkNagle.IsEnabled = true;
-            }
+            bool requested = ChkNagle.IsChecked == true;
+            await ApplyVerifiedToggleAsync("Nagle's Algorithm", ChkNagle, StatusNagle, requested,
+                () => requested ? SystemTweaks.DisableNagleAlgorithm() : SystemTweaks.RevertNagleAlgorithm(),
+                Toolbox.IsNagleAlgorithmDisabled,
+                "Desativado", "Padrão",
+                "Nagle's Algorithm desabilitado para reduzir latência.", "Nagle's Algorithm revertido para padrão.");
         }
 
         // =========================================================
@@ -1477,60 +1244,12 @@ namespace KitLugia.GUI.Pages
         // =========================================================
         private async void ChkTcpRegistry_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading || !(Application.Current.MainWindow is MainWindow mw)) return;
-
-            ChkTcpRegistry.IsEnabled = false;
-            StatusTcpRegistry.Text = "Aplicando...";
-            StatusTcpRegistry.Foreground = _colorWarning;
-
-            try
-            {
-                if (ChkTcpRegistry.IsChecked == true)
-                {
-                    var result = await Task.Run(() => Toolbox.ApplyTcpRegistryTweaks());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("TCP Registry", "Registry tweaks de TCP aplicados para gaming.");
-                        StatusTcpRegistry.Text = "Ativo";
-                        StatusTcpRegistry.Foreground = _colorActive;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkTcpRegistry.IsChecked = false;
-                        StatusTcpRegistry.Text = "Erro";
-                        StatusTcpRegistry.Foreground = _colorError;
-                    }
-                }
-                else
-                {
-                    var result = await Task.Run(() => Toolbox.RevertTcpRegistryTweaks());
-                    if (result.Success)
-                    {
-                        mw.ShowSuccess("TCP Registry", "Registry tweaks de TCP revertidos para padr\u00e3o.");
-                        StatusTcpRegistry.Text = "Padr\u00e3o";
-                        StatusTcpRegistry.Foreground = _colorDefault;
-                    }
-                    else
-                    {
-                        mw.ShowError("ERRO", result.Message);
-                        ChkTcpRegistry.IsChecked = true;
-                        StatusTcpRegistry.Text = "Erro";
-                        StatusTcpRegistry.Foreground = _colorError;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[NETWORK] Erro em ChkTcpRegistry_Click: {ex.Message}");
-                StatusTcpRegistry.Text = "Erro";
-                StatusTcpRegistry.Foreground = _colorError;
-                mw.ShowError("TCP Registry", ex.Message);
-            }
-            finally
-            {
-                ChkTcpRegistry.IsEnabled = true;
-            }
+            bool requested = ChkTcpRegistry.IsChecked == true;
+            await ApplyVerifiedToggleAsync("TCP Registry", ChkTcpRegistry, StatusTcpRegistry, requested,
+                () => requested ? Toolbox.ApplyTcpRegistryTweaks() : Toolbox.RevertTcpRegistryTweaks(),
+                Toolbox.IsTcpRegistryTweaksApplied,
+                "Ativo", "Padrão",
+                "Registry tweaks de TCP aplicados para gaming.", "Registry tweaks de TCP revertidos para padrão.");
         }
 
         // =========================================================

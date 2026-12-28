@@ -25,7 +25,22 @@ namespace KitLugia.GUI.Pages
 
         private bool _isCleaningNow;
         private bool _isLoading;
+        private bool _loadCompleted;
+        private bool _autoStartLoaded;
         private int _processFilter; // 0=todos, 1=só rodando, 2=só parados
+
+        private void RejectIfLoading(CheckBox cb)
+        {
+            cb.IsChecked = !(cb.IsChecked == true);
+            if (Application.Current.MainWindow is MainWindow loadingWindow)
+                loadingWindow.ShowError("CONFIGURAÇÕES", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+        }
+
+        private void ShowConfigError(string title, string message)
+        {
+            if (Application.Current.MainWindow is MainWindow errorWindow)
+                errorWindow.ShowError(title, message);
+        }
         private KitLugia.GUI.Controls.ProcessPickerOverlay? _currentPicker;
         private KitLugia.GUI.Controls.ProcessPickerOverlay? _currentDiskPicker;
 
@@ -39,6 +54,8 @@ namespace KitLugia.GUI.Pages
             LoadSettings();
             LoadProcessLimits();
             _isLoading = false;
+            _loadCompleted = true;
+            _ = LoadAutoStartStateAsync();
 
             // Timer criado aqui mas só inicia no Loaded (não disputa com o layout
             // da navegação durante a construção da página)
@@ -47,6 +64,18 @@ namespace KitLugia.GUI.Pages
 
             this.Loaded += TraySettingsPage_Loaded;
             this.Unloaded += TraySettingsPage_Unloaded;
+        }
+
+        private async Task LoadAutoStartStateAsync()
+        {
+            _autoStartLoaded = false;
+            try
+            {
+                bool enabled = await Task.Run(TrayIconService.IsAutoStartEnabled);
+                if (IsLoaded) ChkAutoStart.IsChecked = enabled;
+                _autoStartLoaded = true;
+            }
+            catch (Exception ex) { Logger.LogWarning("TraySettingsPage.LoadAutoStartState", ex.Message); }
         }
 
         private bool _timersStarted;
@@ -132,16 +161,7 @@ namespace KitLugia.GUI.Pages
             RefreshIslcFields(tray);
             ChkIslcRespectForeground.IsChecked = tray.IslcRespectForeground;
 
-            // Auto-Start - usa novo método que verifica o caminho
-            try
-            {
-                ChkAutoStart.IsChecked = TrayIconService.IsAutoStartEnabled();
-            }
-            catch
-            {
-                ChkAutoStart.IsChecked = false;
-            }
-
+            // Auto-Start: lido em background por LoadAutoStartStateAsync (sem I/O de registro na UI).
         }
 
         private void OnRefreshTimerTick(object? s, EventArgs e)
@@ -783,18 +803,25 @@ namespace KitLugia.GUI.Pages
         {
             if (sender is not CheckBox chk || chk.Tag is not string name) return;
             bool on = chk.IsChecked == true;
-            var existing = KitLugia.Core.TaskManager.DiskLimitStore.Get(name);
-            int pct = existing?.LimitPercent ?? (GetTrayService()?.DiskGuardMaxPercent ?? 50);
-            KitLugia.Core.TaskManager.DiskLimitStore.Save(new KitLugia.Core.TaskManager.DiskProcessLimitConfig
-            {
-                ProcessName = name,
-                LimitPercent = pct,
-                Enabled = on
-            });
-            if (!on)
-                KitLugia.Core.TaskManager.DiskIoGuard.ReleaseByName(name);
-            GetTrayService()?.ReloadDiskProcessLimits();
-            RefreshDiskProcessList();
+            var tray = GetTrayService();
+            _ = ApplyVerifiedToggleAsync(chk, on, $"limite de disco de {name}",
+                () =>
+                {
+                    var existing = KitLugia.Core.TaskManager.DiskLimitStore.Get(name);
+                    int pct = existing?.LimitPercent ?? (tray?.DiskGuardMaxPercent ?? 50);
+                    KitLugia.Core.TaskManager.DiskLimitStore.Save(new KitLugia.Core.TaskManager.DiskProcessLimitConfig
+                    {
+                        ProcessName = name,
+                        LimitPercent = pct,
+                        Enabled = on
+                    });
+                    if (!on)
+                        KitLugia.Core.TaskManager.DiskIoGuard.ReleaseByName(name);
+                    tray?.ReloadDiskProcessLimits();
+                    return KitLugia.Core.TaskManager.DiskLimitStore.Get(name)?.Enabled;
+                },
+                () => KitLugia.Core.TaskManager.DiskLimitStore.Get(name)?.Enabled,
+                RefreshDiskProcessList);
         }
 
         private void DiskRow_Remove_Click(object sender, RoutedEventArgs e)
@@ -998,29 +1025,103 @@ namespace KitLugia.GUI.Pages
             tray.SaveSettings();
         }
 
+        // Executa a escrita em background, rele o estado real e so sincroniza o
+        // controle depois; a releitura de erro e protegida para nao derrubar o Dispatcher.
+        private async Task ApplyVerifiedToggleAsync(
+            CheckBox checkBox,
+            bool requested,
+            string nome,
+            Func<bool?> applyAndVerify,
+            Func<bool?> verify,
+            System.Action? onSuccess = null)
+        {
+            if (!_loadCompleted || _isLoading)
+            {
+                RejectIfLoading(checkBox);
+                return;
+            }
+            checkBox.IsEnabled = false;
+            try
+            {
+                bool? actual = await Task.Run(applyAndVerify);
+                if (!actual.HasValue) return;
+                checkBox.IsChecked = actual.Value;
+                if (actual.Value != requested)
+                {
+                    ShowConfigError("CONFIGURAÇÕES", $"O Windows não confirmou a alteração de {nome}. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+                onSuccess?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("TraySettingsPage.Toggle", $"{nome}: {ex.Message}");
+                bool? actual = null;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx) { Logger.LogWarning("TraySettingsPage.Toggle", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                if (actual.HasValue) checkBox.IsChecked = actual.Value;
+                ShowConfigError("CONFIGURAÇÕES", $"Não foi possível alterar {nome}: {ex.Message}");
+            }
+            finally { checkBox.IsEnabled = true; }
+        }
+
         private void ChkAutoClean_Click(object sender, RoutedEventArgs e)
         {
+            bool requested = ChkAutoClean.IsChecked == true;
             var tray = GetTrayService();
-            if (tray != null)
-            {
-                tray.AutoCleanEnabled = ChkAutoClean.IsChecked == true;
-                tray.SaveSettings();
-            }
+            _ = ApplyVerifiedToggleAsync(ChkAutoClean, requested, "limpeza automática",
+                () =>
+                {
+                    if (tray == null) return (bool?)null;
+                    tray.AutoCleanEnabled = requested;
+                    tray.SaveSettings();
+                    return tray.AutoCleanEnabled;
+                },
+                () => tray?.AutoCleanEnabled);
         }
 
         private void ChkBackgroundFeature_Click(object sender, RoutedEventArgs e)
         {
+            if (!(sender is CheckBox cb)) return;
             var tray = GetTrayService();
-            if (tray == null || !(sender is System.Windows.Controls.CheckBox cb)) return;
+            bool requested = cb.IsChecked == true;
+            string nome = cb == ChkStandbyClean ? "Standby Clean"
+                : cb == ChkTurboBoot ? "Turbo Boot" : "Turbo Shutdown";
 
-            if (cb == ChkStandbyClean) tray.StandbyCleanEnabled = cb.IsChecked == true;
-            else if (cb == ChkTurboBoot) tray.TurboBootEnabled = cb.IsChecked == true;
-            else if (cb == ChkTurboShutdown) tray.TurboShutdownEnabled = cb.IsChecked == true;
-
-            if (cb == ChkStandbyClean)
-                PnlIslcSettings.Visibility = tray.StandbyCleanEnabled ? Visibility.Visible : Visibility.Collapsed;
-
-            tray.SaveSettings();
+            _ = ApplyVerifiedToggleAsync(cb, requested, nome,
+                () =>
+                {
+                    if (tray == null) return (bool?)null;
+                    if (cb == ChkStandbyClean)
+                    {
+                        tray.StandbyCleanEnabled = requested;
+                        tray.SaveSettings();
+                        return tray.StandbyCleanEnabled;
+                    }
+                    if (cb == ChkTurboBoot)
+                    {
+                        tray.TurboBootEnabled = requested;
+                        tray.SaveSettings();
+                        return tray.TurboBootEnabled;
+                    }
+                    // TurboShutdownEnabled alterna o estado: so chama se diferente do solicitado.
+                    if (SystemTweaks.IsFastShutdownEnabled() != requested)
+                        SystemTweaks.ToggleFastShutdown();
+                    tray.SaveSettings();
+                    return SystemTweaks.IsFastShutdownEnabled();
+                },
+                () =>
+                {
+                    if (tray == null) return (bool?)null;
+                    if (cb == ChkStandbyClean) return tray.StandbyCleanEnabled;
+                    if (cb == ChkTurboBoot) return tray.TurboBootEnabled;
+                    return SystemTweaks.IsFastShutdownEnabled();
+                },
+                () =>
+                {
+                    if (cb == ChkStandbyClean)
+                        PnlIslcSettings.Visibility = tray?.StandbyCleanEnabled == true ? Visibility.Visible : Visibility.Collapsed;
+                });
         }
 
         /// <summary>
@@ -1028,15 +1129,28 @@ namespace KitLugia.GUI.Pages
         /// Antes só comparava standby contra o threshold, o que (julgando por
         /// G9/G12) parecia um medidor saudável de um recurso inerte.
         /// </summary>
-        private void UpdateIslcStatus()
+        private bool _islcStatusBusy;
+
+        private async void UpdateIslcStatus()
         {
+            if (_islcStatusBusy) return;
+            _islcStatusBusy = true;
             try
             {
                 var tray = GetTrayService();
                 if (tray == null) return;
 
-                bool okStandby = KitLugia.Core.MemoryOptimizer.TryGetStandbyListSizeMB(out long standbyMB);
-                bool okFree = KitLugia.Core.MemoryOptimizer.TryGetFreePagesMB(out long freeMB);
+                // Leituras nativas de memoria (NtQuerySystemInformation) fora da UI.
+                var sample = await Task.Run(() =>
+                {
+                    bool okStandby = KitLugia.Core.MemoryOptimizer.TryGetStandbyListSizeMB(out long standbyMB);
+                    bool okFree = KitLugia.Core.MemoryOptimizer.TryGetFreePagesMB(out long freeMB);
+                    return (OkStandby: okStandby, OkFree: okFree, StandbyMB: standbyMB, FreeMB: freeMB);
+                });
+                bool okStandby = sample.OkStandby;
+                bool okFree = sample.OkFree;
+                long standbyMB = sample.StandbyMB;
+                long freeMB = sample.FreeMB;
 
                 if (!okStandby || !okFree)
                 {
@@ -1072,6 +1186,7 @@ namespace KitLugia.GUI.Pages
                     TxtIslcLastAction.Text = "";
             }
             catch { }
+            finally { _islcStatusBusy = false; }
         }
 
         private static System.Windows.Media.Color Rgb(byte r, byte g, byte b) =>
@@ -1164,28 +1279,41 @@ namespace KitLugia.GUI.Pages
             UpdateIslcStatus();
         }
 
-        private void ChkIslcRespectForeground_Changed(object sender, RoutedEventArgs e)
+        private async void ChkIslcRespectForeground_Changed(object sender, RoutedEventArgs e)
         {
+            if (_isLoading) return;
             var tray = GetTrayService();
             if (tray == null) return;
-            tray.IslcRespectForeground = ChkIslcRespectForeground.IsChecked == true;
-            tray.SaveSettings();
-            UpdateIslcStatus();
+            bool requested = ChkIslcRespectForeground.IsChecked == true;
+            try
+            {
+                bool actual = await Task.Run(() =>
+                {
+                    tray.IslcRespectForeground = requested;
+                    tray.SaveSettings();
+                    return tray.IslcRespectForeground;
+                });
+                ChkIslcRespectForeground.IsChecked = actual;
+                UpdateIslcStatus();
+            }
+            catch (Exception ex) { Logger.LogWarning("TraySettingsPage.IslcRespectForeground", ex.Message); }
         }
 
         private void ChkAutoStart_Click(object sender, RoutedEventArgs e)
         {
-            try
+            if (!_autoStartLoaded)
             {
-                bool enable = ChkAutoStart.IsChecked == true;
-                
-
-                TrayIconService.SetAutoStart(enable);
-                
-                // Verificar se funcionou atualizando o estado
-                ChkAutoStart.IsChecked = TrayIconService.IsAutoStartEnabled();
+                RejectIfLoading(ChkAutoStart);
+                return;
             }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+            bool enable = ChkAutoStart.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ChkAutoStart, enable, "inicialização com o Windows",
+                () =>
+                {
+                    TrayIconService.SetAutoStart(enable);
+                    return TrayIconService.IsAutoStartEnabled();
+                },
+                () => TrayIconService.IsAutoStartEnabled());
         }
 
         private void SliderThreshold_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -1807,14 +1935,21 @@ namespace KitLugia.GUI.Pages
             string? name = chk.Tag?.ToString();
             if (string.IsNullOrEmpty(name)) return;
 
+            bool requested = chk.IsChecked == true;
             var tray = GetTrayService();
-            if (tray == null) return;
-
-            var limits = tray.GetProcessRamLimits();
-            var limit = limits.FirstOrDefault(l =>
-                l.ProcessName.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (limit != null)
-                tray.SetProcessRamLimit(name, limit.LimitMB, chk.IsChecked == true);
+            _ = ApplyVerifiedToggleAsync(chk, requested, $"limite de RAM de {name}",
+                () =>
+                {
+                    if (tray == null) return (bool?)null;
+                    var limit = tray.GetProcessRamLimits().FirstOrDefault(l =>
+                        l.ProcessName.Equals(name, StringComparison.OrdinalIgnoreCase));
+                    if (limit == null) return (bool?)null;
+                    tray.SetProcessRamLimit(name, limit.LimitMB, requested);
+                    return tray.GetProcessRamLimits().FirstOrDefault(l =>
+                        l.ProcessName.Equals(name, StringComparison.OrdinalIgnoreCase))?.Enabled;
+                },
+                () => tray?.GetProcessRamLimits().FirstOrDefault(l =>
+                    l.ProcessName.Equals(name, StringComparison.OrdinalIgnoreCase))?.Enabled);
         }
 
 

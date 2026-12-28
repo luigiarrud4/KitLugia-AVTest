@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Diagnostics;
 using System.Windows.Forms;
@@ -456,6 +456,8 @@ namespace KitLugia.GUI.Services
         private static readonly object _sysCpuLock = new();
         private static ulong _prevIdle, _prevKernel, _prevUser;
         private static bool _sysCpuPrimed;
+        private static DateTime _prevSystemCpuSampleUtc = DateTime.MinValue;
+        private static int _lastSystemCpuLoad = -1;
 
         public static int GetSystemCpuLoad()
         {
@@ -472,20 +474,29 @@ namespace KitLugia.GUI.Services
                 {
                     _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
                     _sysCpuPrimed = true;
+                    _prevSystemCpuSampleUtc = DateTime.UtcNow;
                     return -1;
                 }
+
+                // ProBalance e RAM Limiter compartilham esta leitura. Sem intervalo
+                // mínimo, a segunda chamada no mesmo ciclo consumia um delta quase
+                // zero e interpretava a CPU como ociosa. Mantém a última amostra por
+                // 200 ms e só avança os acumuladores quando há janela mensurável.
+                var now = DateTime.UtcNow;
+                if ((now - _prevSystemCpuSampleUtc).TotalMilliseconds < 200)
+                    return _lastSystemCpuLoad;
 
                 ulong dIdle = idle - _prevIdle;
                 ulong dKernel = kernel - _prevKernel;
                 ulong dUser = user - _prevUser;
                 _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
+                _prevSystemCpuSampleUtc = now;
 
                 // kernel inclui idle, logo o total "ocupado" e' kernel+user-idle.
                 ulong busy = dKernel + dUser;
-                if (busy == 0) return 0;
                 ulong total = busy + dIdle;
-                if (total == 0) return 0;
-                return (int)Math.Clamp(busy * 100 / total, 0, 100);
+                _lastSystemCpuLoad = total == 0 ? 0 : (int)Math.Clamp(busy * 100 / total, 0, 100);
+                return _lastSystemCpuLoad;
             }
         }
 
@@ -949,6 +960,15 @@ namespace KitLugia.GUI.Services
 
     public class TrayIconService : IDisposable
     {
+        // ACL_SIZE_INFORMATION retornado por GetAclInformation para ler a SACL
+        // e identificar SYSTEM_MANDATORY_LABEL_ACE (integrity label do arquivo).
+        private struct ACL_SIZE_INFORMATION
+        {
+            public uint AceCount;
+            public uint AclBytesInUse;
+            public uint AclBytesFree;
+        }
+
         private int _disposeStarted;
         private int _disposeFinalized;
         private readonly object _startupTasksLock = new();
@@ -957,6 +977,130 @@ namespace KitLugia.GUI.Services
         private NotifyIcon? _trayIcon;
         private DispatcherTimer _monitorTimer;
         private Icon? _currentIcon;
+        private DispatcherTimer? _trayShellRetry;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string? className, string? windowName);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NotifyIconIdentifier
+        {
+            public uint Size;
+            public IntPtr Hwnd;
+            public uint Id;
+            public Guid Guid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NotifyIconRect { public int Left, Top, Right, Bottom; }
+
+        [DllImport("shell32.dll")]
+        private static extern int Shell_NotifyIconGetRect(ref NotifyIconIdentifier id, out NotifyIconRect rect);
+
+        // NotifyIcon no .NET 10 guarda o id como UInt32 (_id) e a janela oculta como
+        // NativeWindow (_window). Procurar o campo como "int" devolvia null e a
+        // checagem sempre falhava (o X fechava o app em vez de esconder na bandeja).
+        private static readonly System.Reflection.FieldInfo? TrayWindowField =
+            typeof(NotifyIcon).GetField("_window", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        private static readonly System.Reflection.FieldInfo? TrayIdField =
+            typeof(NotifyIcon).GetField("_id", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?? typeof(NotifyIcon).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .FirstOrDefault(f => f.Name.TrimStart('_').Equals("id", StringComparison.OrdinalIgnoreCase));
+
+        private static bool IsShellAvailable()
+        {
+            try { return FindWindow("Shell_TrayWnd", null) != IntPtr.Zero; }
+            catch { return false; }
+        }
+
+        // Visible é apenas o estado local do WinForms; Shell_NotifyIconGetRect confirma
+        // que o ícone está de fato registrado na área de notificação do Explorer.
+        public bool IsRegisteredInShell()
+        {
+            if (_trayIcon == null) return false;
+            try
+            {
+                var window = TrayWindowField?.GetValue(_trayIcon) as NativeWindow;
+                if (window == null || window.Handle == IntPtr.Zero) return false;
+
+                object? rawId = TrayIdField?.GetValue(_trayIcon);
+                if (rawId == null) return false;
+                uint iconId = Convert.ToUInt32(rawId);
+
+                var id = new NotifyIconIdentifier
+                {
+                    Size = (uint)Marshal.SizeOf<NotifyIconIdentifier>(),
+                    Hwnd = window.Handle,
+                    Id = iconId
+                };
+                return Shell_NotifyIconGetRect(ref id, out var rect) == 0
+                    && rect.Right > rect.Left && rect.Bottom > rect.Top;
+            }
+            catch (Exception ex) { Logger.LogError("Tray.ShellRect", ex.Message); return false; }
+        }
+
+        // No logon o Kit pode iniciar antes de o Explorer criar a área de notificação.
+        // O WinForms só reenvia NIM_ADD quando Visible alterna; reenvia o ícone quando
+        // a barra estiver pronta, sem reiniciar os monitores.
+        private void ScheduleTrayShellRegistration()
+        {
+            if (Volatile.Read(ref _disposeStarted) != 0) return;
+
+            _trayShellRetry?.Stop();
+            _trayShellRetry = null;
+
+            var started = DateTime.UtcNow;
+            int shellReadyAttempts = 0;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            timer.Tick += (_, _) =>
+            {
+                if (Volatile.Read(ref _disposeStarted) != 0 || !ReferenceEquals(_trayShellRetry, timer))
+                {
+                    timer.Stop();
+                    return;
+                }
+                if (_trayIcon == null)
+                {
+                    timer.Stop();
+                    _trayShellRetry = null;
+                    return;
+                }
+                if (IsRegisteredInShell())
+                {
+                    timer.Stop();
+                    _trayShellRetry = null;
+                    Logger.Log("Tray: registro confirmado pelo Explorer.");
+                    return;
+                }
+                if (!IsShellAvailable())
+                {
+                    // Explorer ainda não criou a barra — espera sem consumir tentativas.
+                    if ((DateTime.UtcNow - started) > TimeSpan.FromSeconds(60))
+                    {
+                        timer.Stop();
+                        _trayShellRetry = null;
+                        Logger.Log("Tray: Explorer indisponível após 60s — o WinForms tentará registrar no TaskbarCreated.");
+                    }
+                    return;
+                }
+                if (++shellReadyAttempts > 15)
+                {
+                    timer.Stop();
+                    _trayShellRetry = null;
+                    Logger.Log("Tray: Explorer não confirmou o ícone; abrindo a janela para evitar processo inacessível.");
+                    OnOpenMainWindow?.Invoke();
+                    return;
+                }
+                try
+                {
+                    _trayIcon.Visible = false;
+                    _trayIcon.Visible = true;
+                }
+                catch (Exception ex) { Logger.LogError("Tray.ShellRegistration", ex.Message); }
+            };
+            _trayShellRetry = timer;
+            timer.Start();
+        }
         
 
         public bool GameBarPresenceWriterDisabled { get; set; } = false;
@@ -1583,21 +1727,15 @@ namespace KitLugia.GUI.Services
         
         // Close to Tray (minimizar ao invés de fechar)
         public bool CloseToTray { get; set; } = true;
+        public bool UnloadUiAfterClose { get; set; } = false;
+        public int UnloadUiDelayMinutes { get; set; } = 10;
 
         public static bool IsTrayEnabledStatic()
         {
-            try
-            {
-                using var key = Registry.CurrentUser.OpenSubKey(@"Software\KitLugia\TraySettings");
-                // Chave INEXISTENTE = primeira execução do Kit (usuário novo). O LoadSettings
-                // força IsTrayEnabled = true nesse caso (ícone do tray é SEMPRE visível), mas
-                // este método lia a chave ANTES do SaveSettings existir e devolvia false —
-                // o MainWindow pulava o SetAutoStart e o Kit NUNCA nascia com o Windows.
-                // Agora devolve true, coerente com o LoadSettings.
-                if (key == null) return true;
-                return (int)(key.GetValue("IsTrayEnabled", 1) ?? 1) == 1;
-            }
-            catch { Logger.LogWarning("Unknown", "Exception suppressed"); return true; }
+            // O ícone do tray é SEMPRE habilitado (opção de ocultar removida; LoadSettings
+            // força IsTrayEnabled=true). Ler o valor antigo do registro fazia o Kit pular
+            // o auto-start e o health check do tray em instalações com IsTrayEnabled=0.
+            return true;
         }
 
         /// <summary>
@@ -1775,18 +1913,14 @@ namespace KitLugia.GUI.Services
         /// </summary>
         private static string GetAutoStartTargetPath()
         {
-            string current = KitLugia.Core.AppPaths.GetRunningExePath();
-            if (string.IsNullOrEmpty(current)) return current;
-
-            try
-            {
-                string? launcher = KitLugia.Core.AppPaths.ResolveLauncherPath(
-                    Path.GetDirectoryName(current) ?? AppDomain.CurrentDomain.BaseDirectory);
-                if (!string.IsNullOrEmpty(launcher)) return launcher;
-            }
-            catch { }
-
-            return current;
+#if DEBUG
+            // F5 não pode substituir a instalação de produção como destino do
+            // auto-start. O executável Debug é apenas para desenvolvimento/teste.
+            string stableInstall = GetCleanInstallExePath();
+            if (File.Exists(stableInstall) && !HasLowMandatoryLabel(stableInstall))
+                return stableInstall;
+#endif
+            return EnsureExecutableForAutoStart(KitLugia.Core.AppPaths.GetRunningExePath());
         }
 
         public static void SetAutoStart(bool enable)
@@ -1885,19 +2019,22 @@ namespace KitLugia.GUI.Services
                                     }
                                 }
 
-                                // Só reutiliza se a task antiga já tiver os 2 triggers (Boot + Logon).
-                                // Task criada ANTES da sessao 08/08 (so LogonTrigger) nao tem o
-                                // "inicia junto do boot" — nesse caso cai fora e e recriada abaixo.
-                                if (pathMatches && TaskHasBootTrigger(existingTask) && TaskHasLogonTrigger(existingTask) &&
-                                    TaskHasTrayArgument(existingTask) && TaskHasHighestRunLevel(existingTask))
+                                // REFERÊNCIA v2.0.68 (docs/AUTOSTART_REFERENCIA_V2.0.68.md):
+                                // a tarefa válida tem BootTrigger + LogonTrigger, --tray e
+                                // RunLevel.Highest. A remoção do BootTrigger em v2.0.69 foi
+                                // considerada regressão pelo usuário — não repetir.
+                                if (pathMatches && TaskHasBootTrigger(existingTask) &&
+                                    TaskHasLogonTrigger(existingTask) && TaskHasTrayArgument(existingTask) &&
+                                    TaskHasHighestRunLevel(existingTask))
                                 {
                                     existingTask.Enabled = true;
                                     existingTask.RegisterChanges();
                                     KitLugia.Core.Logger.Log("✅ Tarefa agendada existente habilitada (Boot+Logon)");
+                                    LogAutoStartDiagnostics();
                                     return;
                                 }
                                 KitLugia.Core.Logger.Log((pathMatches
-                                    ? "🔄 Tarefa existe sem os gatilhos de boot/logon esperados, recriando..."
+                                    ? "🔄 Tarefa existe sem Boot+Logon/Highest, recriando com boot+logon..."
                                     : "🔄 Tarefa existe com caminho incorreto, recriando..."));
                                 ts.RootFolder.DeleteTask("KitLugia");
                             }
@@ -1920,14 +2057,11 @@ namespace KitLugia.GUI.Services
                             td.Settings.RestartCount = 2;
                             td.Settings.RestartInterval = TimeSpan.FromMinutes(1);
 
-                            var trigger = new LogonTrigger { Delay = TimeSpan.Zero, Enabled = true };
-                            td.Triggers.Add(trigger);
-
-                            // BootTrigger: inicia junto do boot do Windows (nao so no logon).
+                            // REFERÊNCIA v2.0.68: BootTrigger + LogonTrigger, Delay Zero.
                             // Com InteractiveToken o agendador dispara a task o mais cedo
-                            // possivel (com Fast Startup / auto-login, antes da sessao pronta).
-                            // MultipleInstances = IgnoreNew evita processo duplo caso Logon
-                            // e Boot disparem na mea sequencia.
+                            // possível; MultipleInstances = IgnoreNew evita processo duplo
+                            // caso Logon e Boot disparem na mesma sequência.
+                            td.Triggers.Add(new LogonTrigger { Delay = TimeSpan.Zero, Enabled = true });
                             td.Triggers.Add(new BootTrigger { Delay = TimeSpan.Zero, Enabled = true });
                             td.Settings.MultipleInstances = TaskInstancesPolicy.IgnoreNew;
 
@@ -1982,8 +2116,9 @@ namespace KitLugia.GUI.Services
 
         /// <summary>
         /// Serializa as escritas de auto-start (registro + .lnk + Task Scheduler).
-        /// App.OnStartup e MainWindow disparam EnsureAutoStartMethods em paralelo —
-        /// sem esta trava as duas rotinas brigavam pelo mesmo destino.
+        /// App.OnStartup (em background) e a segunda instância em Program.Main podem
+        /// disparar EnsureAutoStartMethods ao mesmo tempo — sem esta trava as duas
+        /// rotinas brigavam pelo mesmo destino.
         /// </summary>
         private static readonly object _autoStartLock = new();
 
@@ -2008,10 +2143,10 @@ namespace KitLugia.GUI.Services
         /// </summary>
         public static void EnsureAutoStartMethods()
         {
-            // CORRIDA (04/10/2026): App.OnStartup e MainWindow chamam este método em
-            // paralelo no mesmo start. As duas rotinas escrevem no MESMO registro
-            // (HKCU\...\Run), no MESMO .lnk e na MESMA Task Scheduler — o
-            // RegisterTaskDefinition de uma podia colidir com o DeleteTask da outra e
+            // CORRIDA (04/10/2026): App.OnStartup (Task.Run) e a segunda instância em
+            // Program.Main podem chamar este método em paralelo. As duas rotinas escrevem
+            // no MESMO registro (HKCU\...\Run), no MESMO .lnk e na MESMA Task Scheduler —
+            // o RegisterTaskDefinition de uma podia colidir com o DeleteTask da outra e
             // deixava a entrada faltando (o app não subia no boot seguinte).
             // O lock serializa as duas e o segundo call só reconfirma o estado.
             lock (_autoStartLock)
@@ -2051,8 +2186,9 @@ namespace KitLugia.GUI.Services
                     }
                     // RECONFIGURAÇÃO CONDICIONAL: só reescreve as vias de auto-start quando
                     // algo diverge do executável atual — update manual (exe novo em pasta
-                    // nova), entrada apagada por cleaner/AV, task sem BootTrigger, .lnk
-                    // duplicado. No boot normal, em que TUDO já aponta para este exe,
+                    // nova), entrada apagada por cleaner/AV, task sem BootTrigger ou
+                    // apontando para outro exe, .lnk duplicado. No boot normal, em que TUDO
+                    // já aponta para este exe,
                     // NENHUMA escrita é feita. Escrita em Run key é o padrão de persistência
                     // que os AVs mais vigiam (T1060) — reescrever 1× por sessão era ruído
                     // de graça, e a garantia pós-update fica intacta (caminho novo = diverge
@@ -2113,12 +2249,12 @@ namespace KitLugia.GUI.Services
         }
 
         /// <summary>
-        /// As 3 vias de auto-start já apontam para o executável ATUAL, sem nada a corrigir?
+        /// As vias de auto-start já apontam para o executável ATUAL, sem nada a corrigir?
         /// Verifica (somente leitura): Registry Run com o caminho atual + --tray, sem .lnk
         /// duplicado na Startup e — quando o app roda elevado — task habilitada com o
-        /// caminho atual, --tray e trigger de Boot. Qualquer divergência => false e o
-        /// EnsureAutoStartMethods reconfigura de verdade (comporta update manual, entrada
-        /// apagada por cleaner, task recriada etc.).
+        /// caminho atual, --tray, Boot+Logon e nível Highest. Qualquer divergência =>
+        /// false e o EnsureAutoStartMethods reconfigura de verdade (comporta update manual,
+        /// entrada apagada por cleaner, task sem BootTrigger etc.).
         /// </summary>
         private static bool AutoStartAlreadyUpToDate()
         {
@@ -2133,9 +2269,7 @@ namespace KitLugia.GUI.Services
                     regValue = key?.GetValue("KitLugia") as string ?? "";
                 if (string.IsNullOrWhiteSpace(regValue)) return false; // entrada apagada -> reescreve
                 string expected = $"\"{path}\" --tray";
-                bool regOk = string.Equals(regValue.Trim(), expected, StringComparison.OrdinalIgnoreCase)
-                          || (regValue.IndexOf(path, StringComparison.OrdinalIgnoreCase) >= 0
-                              && regValue.IndexOf("--tray", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool regOk = string.Equals(regValue.Trim(), expected, StringComparison.OrdinalIgnoreCase);
                 if (!regOk) return false; // caminho antigo (pós-update) -> reescreve
 
                 // 2) Sem .lnk duplicado na Startup (Registry ativo = .lnk não deve existir)
@@ -2164,6 +2298,7 @@ namespace KitLugia.GUI.Services
                                 break;
                             }
                         }
+                        // REFERÊNCIA v2.0.68: exige Boot + Logon (v2.0.69 rejeitava Boot — regressão).
                         if (!actionOk || !TaskHasBootTrigger(t) || !TaskHasLogonTrigger(t) ||
                             !TaskHasTrayArgument(t) || !TaskHasHighestRunLevel(t)) return false;
                     }
@@ -2290,6 +2425,240 @@ namespace KitLugia.GUI.Services
             }
             catch { return false; }
         }
+
+        // O workspace do Visual Studio pode estar marcado com Mandatory Label Low.
+        // Nesse caso o executável não deve ser registrado como auto-start: a tarefa
+        // precisa apontar para a cópia limpa em %LOCALAPPDATA%\KitLugia\App.
+        private static string GetProcessIntegritySid()
+        {
+            try
+            {
+                if (!Win32Api.OpenProcessToken(Process.GetCurrentProcess().Handle, 8u, out IntPtr token))
+                    return string.Empty;
+                try
+                {
+                    int length = 0;
+                    GetTokenInformation(token, 25, IntPtr.Zero, 0, out length);
+                    if (length <= 0) return string.Empty;
+
+                    IntPtr buffer = Marshal.AllocHGlobal(length);
+                    try
+                    {
+                        if (!GetTokenInformation(token, 25, buffer, length, out length))
+                            return string.Empty;
+                        return new System.Security.Principal.SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+                    }
+                    finally { Marshal.FreeHGlobal(buffer); }
+                }
+                finally { Win32Api.CloseHandle(token); }
+            }
+            catch { return string.Empty; }
+        }
+
+        private static bool IsLowIntegritySid(string sid)
+            => sid is "S-1-16-4096" or "S-1-16-0";
+
+        internal static bool IsRunningLowIntegrity()
+            => IsLowIntegritySid(GetProcessIntegritySid());
+
+        private static string GetFileMandatoryLabelSid(string path)
+        {
+            IntPtr sacl = IntPtr.Zero;
+            IntPtr securityDescriptor = IntPtr.Zero;
+            try
+            {
+                EnableSeSecurityPrivilege();
+                // OWNER|GROUP|DACL|SACL/LABEL_SECURITY_INFORMATION.
+                if (GetNamedSecurityInfo(path, 1, 31, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                        out sacl, out securityDescriptor) != 0 || sacl == IntPtr.Zero)
+                    return string.Empty;
+
+                if (!GetAclInformation(sacl, out ACL_SIZE_INFORMATION info,
+                        (uint)Marshal.SizeOf<ACL_SIZE_INFORMATION>(), 2))
+                    return string.Empty;
+
+                for (uint i = 0; i < info.AceCount; i++)
+                {
+                    if (!GetAce(sacl, i, out IntPtr ace) || Marshal.ReadByte(ace, 0) != 17)
+                        continue; // SYSTEM_MANDATORY_LABEL_ACE_TYPE
+
+                    int aceSize = Marshal.ReadInt16(ace, 2);
+                    if (aceSize < 20) continue;
+
+                    byte[] aceBytes = new byte[aceSize];
+                    Marshal.Copy(ace, aceBytes, 0, aceSize);
+                    int sidLength = 8 + 4 * aceBytes[9];
+                    if (sidLength < 8 || 8 + sidLength > aceSize) continue;
+
+                    byte[] sidBytes = new byte[sidLength];
+                    Array.Copy(aceBytes, 8, sidBytes, 0, sidLength);
+                    return new System.Security.Principal.SecurityIdentifier(sidBytes, 0).Value;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (securityDescriptor != IntPtr.Zero) LocalFree(securityDescriptor);
+            }
+            return string.Empty;
+        }
+
+        private static bool HasLowMandatoryLabel(string path)
+            => IsLowIntegritySid(GetFileMandatoryLabelSid(path));
+
+        private static bool EnableSeSecurityPrivilege()
+        {
+            try
+            {
+                if (!Win32Api.OpenProcessToken(Process.GetCurrentProcess().Handle, 40u, out IntPtr token))
+                    return false;
+                try
+                {
+                    if (!Win32Api.LookupPrivilegeValue(string.Empty, "SeSecurityPrivilege", out long luid))
+                        return false;
+                    var privileges = new Win32Api.TOKEN_PRIVILEGES
+                    {
+                        PrivilegeCount = 1u,
+                        Luid = luid,
+                        Attributes = Win32Api.SE_PRIVILEGE_ENABLED
+                    };
+                    return Win32Api.AdjustTokenPrivileges(token, false, ref privileges, 0u,
+                        IntPtr.Zero, IntPtr.Zero) && Marshal.GetLastWin32Error() == 0;
+                }
+                finally { Win32Api.CloseHandle(token); }
+            }
+            catch { return false; }
+        }
+
+        internal static string GetCleanInstallExePath()
+            => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "KitLugia", "App", "KitLugia.GUI.exe");
+
+        private static void LogProcessIntegrity()
+        {
+            try
+            {
+                string sid = GetProcessIntegritySid();
+                string runningExe = AppPaths.GetRunningExePath();
+                Logger.Log($"[INTEGRITY] Nível={sid} elevado={IsRunningElevated()} exe={runningExe}");
+                if (IsLowIntegritySid(sid))
+                    Logger.LogError("Tray.Integrity", "Processo iniciado com integridade LOW; o auto-start será direcionado para a instalação limpa.");
+            }
+            catch (Exception ex) { Logger.LogWarning("Tray.Integrity", ex.Message); }
+        }
+
+        internal static string EnsureExecutableForAutoStart(string running)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(running) || !File.Exists(running)) return running;
+                if (!HasLowMandatoryLabel(running) && !IsRunningLowIntegrity()) return running;
+
+                string cleanExe = GetCleanInstallExePath();
+                if (string.IsNullOrEmpty(cleanExe)) return running;
+                string cleanDirectory = Path.GetDirectoryName(cleanExe) ?? string.Empty;
+                string sourceDirectory = Path.GetDirectoryName(running) ?? string.Empty;
+
+                // Só cria a cópia se não houver uma instalação limpa válida. Um
+                // processo Low não pode promover/copiar arquivos para Medium/High.
+                if ((!File.Exists(cleanExe) || HasLowMandatoryLabel(cleanExe)) &&
+                    !IsRunningLowIntegrity() && !string.IsNullOrEmpty(sourceDirectory))
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(cleanDirectory);
+                        foreach (string file in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            try { File.Copy(file, Path.Combine(cleanDirectory, Path.GetFileName(file)), true); }
+                            catch { }
+                        }
+                        foreach (string directory in Directory.EnumerateDirectories(sourceDirectory, "*", SearchOption.TopDirectoryOnly))
+                        {
+                            string name = Path.GetFileName(directory);
+                            if (string.Equals(name, "Logs", StringComparison.OrdinalIgnoreCase)) continue;
+                            try { CopyDirectoryBestEffort(directory, Path.Combine(cleanDirectory, name)); }
+                            catch { }
+                        }
+                        Logger.Log($"🩹 Auto-cura: instalada cópia limpa do Kit em {cleanDirectory}");
+                    }
+                    catch (Exception ex) { Logger.LogWarning("AutoStart.SelfHeal", ex.Message); }
+                }
+
+                if (File.Exists(cleanExe) && !HasLowMandatoryLabel(cleanExe))
+                {
+                    Logger.LogWarning("AutoStart.LowIntegrity",
+                        $"Executável/workspace com rótulo Low detectado ({running}); auto-start direcionado para {cleanExe}.");
+                    return cleanExe;
+                }
+
+                Logger.LogError("AutoStart.LowIntegrity",
+                    $"Executável com rótulo Low e instalação limpa indisponível: {running}. O auto-start não será registrado para esse caminho.");
+                return string.Empty;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("AutoStart.SelfHeal", ex.Message);
+                return running;
+            }
+        }
+
+        private static void CopyDirectoryBestEffort(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (string file in Directory.EnumerateFiles(source, "*", SearchOption.TopDirectoryOnly))
+            {
+                try { File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true); }
+                catch { }
+            }
+            foreach (string directory in Directory.EnumerateDirectories(source, "*", SearchOption.TopDirectoryOnly))
+                CopyDirectoryBestEffort(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
+
+        internal static bool TryRelaunchCleanIfLowIntegrity(string[] args, bool startMinimized)
+        {
+            try
+            {
+                if (!IsRunningLowIntegrity()) return false;
+                string cleanExe = GetCleanInstallExePath();
+                if (string.IsNullOrEmpty(cleanExe) || !File.Exists(cleanExe) || HasLowMandatoryLabel(cleanExe))
+                    return false;
+
+                if (!startMinimized)
+                {
+                    string arguments = string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+                    Process.Start(new ProcessStartInfo(cleanExe, arguments) { UseShellExecute = true });
+                }
+                else
+                {
+                    Logger.LogWarning("AutoStart.LowIntegrity",
+                        "Inicialização --tray com integridade LOW encerrada; a tarefa de auto-start deve apontar para a instalação limpa.");
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("AutoStart.SelfHeal", ex.Message);
+                return false;
+            }
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr token, int informationClass,
+            IntPtr information, int informationLength, out int returnLength);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetNamedSecurityInfo(string objectName, int objectType, int securityInfo,
+            IntPtr owner, IntPtr group, IntPtr dacl, out IntPtr sacl, out IntPtr securityDescriptor);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetAclInformation(IntPtr acl, out ACL_SIZE_INFORMATION information,
+            uint informationLength, int informationClass);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetAce(IntPtr acl, uint aceIndex, out IntPtr ace);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr memory);
 
         private static bool TaskHasBootTrigger(Microsoft.Win32.TaskScheduler.Task task)
         {
@@ -2710,6 +3079,7 @@ namespace KitLugia.GUI.Services
         public void Initialize()
         {
             if (System.Threading.Volatile.Read(ref _disposeStarted) != 0) return;
+            LogProcessIntegrity();
             // GUARDA DE IDEMPOTÊNCIA: Initialize() só pode produzir UM NotifyIcon, UM
             // watchdog e UM _monitorTimer. Sem esta trava, um segundo start da página
             // (ou a recuperação de health check) criava um ícone fantasma na bandeja
@@ -2720,6 +3090,18 @@ namespace KitLugia.GUI.Services
                 return;
             }
 
+            // Registra a bandeja antes de carregar preferências e iniciar motores.
+            // Mesmo que um monitor falhe, o modo --tray precisa oferecer acesso à UI.
+            _trayIcon = new NotifyIcon
+            {
+                Text = "KitLugia RAM Monitor",
+                Icon = (Icon)SystemIcons.Application.Clone()
+            };
+            _currentIcon = _trayIcon.Icon;
+            _trayIcon.DoubleClick += (s, e) => OnOpenMainWindow?.Invoke();
+            _trayIcon.Visible = true;
+            ScheduleTrayShellRegistration();
+
             // Resgate de tweak global órfão (Kit morto com o boost de rede aplicado).
             TrackStartupTask(RescueNetworkBoostOnStartup, "RescueNetworkBoostOnStartup");
 
@@ -2729,28 +3111,12 @@ namespace KitLugia.GUI.Services
 
             // LoadSettings já APLICA o anti-stutter de áudio salvo (o setter liga/desliga
             // o monitor e a recuperação automática) — nada a fazer depois daqui.
-            LoadSettings();
+            try { LoadSettings(); }
+            catch (Exception ex) { Logger.LogError("Tray.LoadSettings", ex.ToString()); }
 
             TrackStartupTask(AutoFixGameBarPresenceWriter, "AutoFixGameBarPresenceWriter");
             TrackStartupTask(AutoFixCommunityProcesses, "AutoFixCommunityProcesses");
             TrackStartupTask(AutoFixForceStopContextMenu, "AutoFixForceStopContextMenu");
-
-            try
-            {
-                _trayIcon = new NotifyIcon
-                {
-                    Text = "KitLugia RAM Monitor",
-                    Visible = false
-                };
-            }
-            catch (Exception ex)
-            {
-                KitLugia.Core.Logger.Log($"ERRO ao criar NotifyIcon: {ex.Message}");
-                // Initialize já pode ter criado timers/counters antes do ícone falhar.
-                // Executa o mesmo caminho de teardown para não deixar workers órfãos.
-                DisposeCore();
-                return;
-            }
 
             // Só iniciar o watchdog depois que o NotifyIcon existe. Se a criação do
             // ícone falhar, a inicialização aborta sem deixar timer órfão no processo.
@@ -2791,7 +3157,7 @@ namespace KitLugia.GUI.Services
                 _trayIcon.ContextMenuStrip = menu;
 
                 // Double-click to open main window
-                _trayIcon.DoubleClick += (s, e) => OnOpenMainWindow?.Invoke();
+                // DoubleClick já registrado na criação do ícone.
             }
             if (_trayIcon != null)
                 {
@@ -3170,6 +3536,8 @@ namespace KitLugia.GUI.Services
                 using var key = Registry.CurrentUser.CreateSubKey(@"Software\KitLugia\TraySettings");
                 key.SetValue("IsTrayEnabled", IsTrayEnabled ? 1 : 0);
                 key.SetValue("CloseToTray", CloseToTray ? 1 : 0);
+                key.SetValue("UnloadUiAfterClose", UnloadUiAfterClose ? 1 : 0);
+                key.SetValue("UnloadUiDelayMinutes", Math.Clamp(UnloadUiDelayMinutes, 0, 60));
                 key.SetValue("AutoCleanEnabled", AutoCleanEnabled ? 1 : 0);
                 key.SetValue("Threshold", AutoCleanThresholdPercent);
                 key.SetValue("Interval", MonitorIntervalSeconds);
@@ -3596,6 +3964,8 @@ namespace KitLugia.GUI.Services
                 if (!ReadBoolSetting(key, "CloseToTray", true))
                     Logger.Log("🔔 'Rodar em segundo plano' forçado a SEMPRE ATIVO (X minimiza para o tray — preferência antiga migrada).");
                 CloseToTray = true;
+                UnloadUiAfterClose = ReadBoolSetting(key, "UnloadUiAfterClose", false);
+                UnloadUiDelayMinutes = Math.Clamp(ReadIntSetting(key, "UnloadUiDelayMinutes", 10), 0, 60);
                 AutoCleanEnabled = ReadBoolSetting(key, "AutoCleanEnabled", false);
                 AutoCleanThresholdPercent = ReadIntSetting(key, "Threshold", 80);
                 MonitorIntervalSeconds = ReadIntSetting(key, "Interval", 30);
@@ -6976,7 +7346,7 @@ private static void RescueOrphanedBoostState()
                 if (_trayIcon == null) return;
 
                 // Sem mudanca: nao recria bitmap/GDI nem chama Shell_NotifyIcon de novo.
-                if (percent == _lastTrayPercent) return;
+                if (percent == _lastTrayPercent && _trayIcon.Icon != null) return;
 
                 // Determine color based on usage
                 Color bgColor;
@@ -6985,7 +7355,7 @@ private static void RescueOrphanedBoostState()
                 else bgColor = Color.FromArgb(40, 167, 69);                     // Green
 
                 // Create a 16x16 icon with the percentage text
-                var bmp = new Bitmap(16, 16);
+                using var bmp = new Bitmap(16, 16);
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.Clear(bgColor);
@@ -7002,23 +7372,32 @@ private static void RescueOrphanedBoostState()
                     g.DrawString(text, font, brush, x, y);
                 }
 
-                var newIcon = System.Drawing.Icon.FromHandle(bmp.GetHicon());
+                // FromHandle não assume a propriedade do HICON. Clone para obter
+                // um ícone gerenciado independente e liberar o handle temporário.
+                IntPtr handle = bmp.GetHicon();
+                Icon newIcon;
+                try
+                {
+                    using var borrowed = Icon.FromHandle(handle);
+                    newIcon = (Icon)borrowed.Clone();
+                }
+                finally { Win32Api.DestroyIcon(handle); }
                 var oldIcon = _currentIcon;
-                _lastTrayPercent = percent;
-                _trayIcon.Icon = newIcon;
+                try { _trayIcon.Icon = newIcon; }
+                catch { newIcon.Dispose(); throw; }
                 _currentIcon = newIcon;
+                _lastTrayPercent = percent;
 
                 // Cleanup old icon
                 if (oldIcon != null)
                 {
-                    try { Win32Api.DestroyIcon(oldIcon.Handle); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                    oldIcon.Dispose();
                 }
 
-                bmp.Dispose();
             }
-            catch
+            catch (Exception ex)
             {
-                // Fallback: use app icon if available
+                KitLugia.Core.Logger.Log($"❌ Falha ao atualizar ícone da bandeja: {ex.Message}");
             }
         }
 
@@ -7052,6 +7431,12 @@ private static void RescueOrphanedBoostState()
                     return false;
                 }
 
+                if (_trayIcon.Icon == null)
+                {
+                    KitLugia.Core.Logger.Log("❌ Tray Icon sem imagem atribuída");
+                    return false;
+                }
+
                 if (string.IsNullOrEmpty(_trayIcon.Text))
                 {
                     KitLugia.Core.Logger.Log("❌ Tray Icon Text está vazio");
@@ -7061,6 +7446,12 @@ private static void RescueOrphanedBoostState()
                 if (_trayIcon.ContextMenuStrip == null)
                 {
                     KitLugia.Core.Logger.Log("❌ Tray Icon ContextMenu é null");
+                    return false;
+                }
+
+                if (IsShellAvailable() && !IsRegisteredInShell())
+                {
+                    KitLugia.Core.Logger.Log("❌ Tray Icon não está registrado no Explorer");
                     return false;
                 }
 
@@ -7100,32 +7491,18 @@ private static void RescueOrphanedBoostState()
                     Visible = false
                 };
 
-                // Recria menu
-                var menu = new ContextMenuStrip();
-                var itemClean = new ToolStripMenuItem("🧹 Limpar RAM Agora");
-                itemClean.Click += (s, e) => CleanRamNow();
-                menu.Items.Add(itemClean);
-
-                var itemOpen = new ToolStripMenuItem("🚀 Abrir KitLugia");
-                itemOpen.Click += (s, e) => OnOpenMainWindow?.Invoke();
-                menu.Items.Add(itemOpen);
-
-                var itemExit = new ToolStripMenuItem("❌ Sair");
-                itemExit.Click += (s, e) =>
-                {
-                    Dispose();
-                    Application.Current.Dispatcher.Invoke(() => Application.Current.Shutdown());
-                };
-                menu.Items.Add(itemExit);
-
-                _trayIcon.ContextMenuStrip = menu;
+                // Recuperação mantém o menu completo e os mesmos comandos do tray.
+                _trayIcon.ContextMenuStrip = BuildTrayContextMenu();
                 _trayIcon.DoubleClick += (s, e) => OnOpenMainWindow?.Invoke();
 
+                // O novo ícone precisa de um HICON mesmo se a RAM não mudou.
+                _lastTrayPercent = -1;
                 // Ativa
                 UpdateTrayIcon(GetMemoryUsagePercent());
                 _trayIcon.Visible = true;
+                ScheduleTrayShellRegistration();
 
-                bool success = _trayIcon.Visible;
+                bool success = _trayIcon.Visible && (!IsShellAvailable() || IsRegisteredInShell());
                 KitLugia.Core.Logger.Log(success ? "✅ Tray Icon recuperado com sucesso" : "❌ Falha na recuperação do Tray Icon");
 
                 return success;
@@ -7150,6 +7527,8 @@ private static void RescueOrphanedBoostState()
 
         private void DisposeCore()
         {
+            _trayShellRetry?.Stop();
+            _trayShellRetry = null;
             if (_sessionEndingSubscribed)
             {
                 Microsoft.Win32.SystemEvents.SessionEnding -= SystemEvents_SessionEnding;
@@ -7232,7 +7611,7 @@ private static void RescueOrphanedBoostState()
 
             if (_currentIcon != null)
             {
-                try { Win32Api.DestroyIcon(_currentIcon.Handle); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                _currentIcon.Dispose();
                 _currentIcon = null;
             }
         }
@@ -7939,6 +8318,12 @@ private static void RescueOrphanedBoostState()
             if (foregroundHwnd != IntPtr.Zero)
                 Win32Api.GetWindowThreadProcessId(foregroundHwnd, out foregroundPid);
 
+            // Uma única amostra por ciclo é compartilhada por todos os grupos de
+            // processos. O Governador usa isso como segunda condição para esvaziar
+            // working sets: um alvo pode estar parado enquanto outro app mantém o
+            // sistema ocupado (jogo, render, compilação etc.).
+            int systemCpuLoad = Win32Api.GetSystemCpuLoad();
+
             // NOTA: o governador contém por degraus independente da pressão do sistema
             // (o teto "mole" da versão anterior era decorativo e foi removido).
             // RamPressurePercent continua persistido por compatibilidade.
@@ -8206,6 +8591,7 @@ private static void RescueOrphanedBoostState()
                         //   ATIVO ou RAM curta → só VERY_LOW + teto (sem esvaziar, sem storm).
                         const double IdleFaultsPerSec = 100;
                         const double IdleCpuPercent = 3.0;
+                        const int GlobalIdleCpuPercent = 20;
                         const double CalmFaultsPerSec = 500;
                         const long FreeRamParaEsvaziarMB = 2048;
 
@@ -8246,7 +8632,8 @@ private static void RescueOrphanedBoostState()
 
                         double maxCpu = 0;
                         foreach (var v in cpuByPid.Values) if (v > maxCpu) maxCpu = v;
-                        bool idle = faultsPerSec < IdleFaultsPerSec && maxCpu < IdleCpuPercent;
+                        bool idle = systemCpuLoad >= 0 && systemCpuLoad < GlobalIdleCpuPercent &&
+                            faultsPerSec < IdleFaultsPerSec && maxCpu < IdleCpuPercent;
 
                         // ANTI-STORM RELATIVO ao baseline (não absoluto): apps barulhentos
                         // (Discord em chamada faulta 20k+/s sozinho) travariam o governador para
@@ -8376,7 +8763,8 @@ private static void RescueOrphanedBoostState()
                                 $"🧠 RAM Limiter: {limit.ProcessName} (limite {limit.LimitMB} MB) → " +
                                 $"{(esvaziou ? "esvaziado + teto " : "teto ")}{tetoTotalMB} MB " +
                                 $"(piso {pisoTotalMB} MB) em {tocados.Count} proc(s). " +
-                                $"cpu {maxCpu:F1}% · faults {faultsPerSec:F0}/s · RAM livre {freeRamMB} MB",
+                                $"cpu app {maxCpu:F1}% / sistema {(systemCpuLoad >= 0 ? systemCpuLoad + "%" : "N/D")} · " +
+                                $"faults {faultsPerSec:F0}/s · RAM livre {freeRamMB} MB",
                                 heartbeatSeconds: 1800,
                                 signature: $"{(esvaziou ? "esvaziado" : "teto")}|{limit.ProcessName}|{limit.LimitMB}",
                                 // O governador ALTERNA esvaziado <-> teto a cada ciclo (o app

@@ -21,6 +21,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
     public partial class ForceStopUnlockPage : Page
     {
         private bool _isLoading;
+        private bool _loadCompleted;
         private int _initialTab = 0;
 
         public ForceStopUnlockPage(int initialTab = 0)
@@ -117,6 +118,7 @@ namespace KitLugia.GUI.Pages.WindowsSettings
         private async Task RefreshStatus()
         {
             _isLoading = true;
+            bool loadSucceeded = false;
             try
             {
                 await Task.Run(() =>
@@ -152,67 +154,107 @@ namespace KitLugia.GUI.Pages.WindowsSettings
                             : new SolidColorBrush(Color.FromRgb(255, 200, 100));
                     });
                 });
+                loadSucceeded = true;
             }
             catch { Logger.LogWarning("ForceStopUnlock", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            finally
+            {
+                _isLoading = false;
+                // Libera os toggles somente apos a 1a leitura bem-sucedida
+                if (!_loadCompleted) _loadCompleted = loadSucceeded;
+            }
+        }
+
+        private void RejectToggleWhileLoading(System.Windows.Controls.CheckBox checkBox, string name)
+        {
+            checkBox.IsChecked = !(checkBox.IsChecked == true);
+            (Application.Current.MainWindow as MainWindow)?.ShowError(name,
+                "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+        }
+
+        private void UpdateMenuStatus(TextBlock status, bool isAdded)
+        {
+            if (status == null) return;
+            status.Text = isAdded ? "✅ Ativo no menu de contexto" : "❌ Inativo";
+            status.Foreground = isAdded ? Brushes.LightGreen : Brushes.Gray;
+        }
+
+        // Aplica/reverte em background, relê o registro real e so persiste/anuncia
+        // sucesso quando o Windows confirma o estado solicitado.
+        private async Task ApplyVerifiedContextMenuToggleAsync(
+            string name,
+            string prefKey,
+            System.Windows.Controls.CheckBox checkBox,
+            TextBlock status,
+            Action<bool> applyOrRevert,
+            Func<bool> verify,
+            string successActive,
+            string successInactive)
+        {
+            if (!_loadCompleted || _isLoading)
+            {
+                RejectToggleWhileLoading(checkBox, name);
+                return;
+            }
+            if (!checkBox.IsEnabled) return;
+
+            bool target = checkBox.IsChecked == true;
+            checkBox.IsEnabled = false;
+            try
+            {
+                await Task.Run(() => applyOrRevert(target));
+                bool actual = await Task.Run(verify);
+                checkBox.IsChecked = actual;
+                UpdateMenuStatus(status, actual);
+                if (actual != target)
+                {
+                    (Application.Current.MainWindow as MainWindow)?.ShowError(name,
+                        "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+
+                // Persiste para o startup reaplicar somente a config confirmada
+                await Task.Run(() => SystemTweaks.SaveContextMenuPref(prefKey, target));
+                if (Application.Current.MainWindow is MainWindow mw)
+                {
+                    if (target) mw.ShowSuccess(name, successActive);
+                    else mw.ShowInfo(name, successInactive);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(name, ex.Message);
+                bool actual = !target;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx) { Logger.LogWarning(name, $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                checkBox.IsChecked = actual;
+                UpdateMenuStatus(status, actual);
+                (Application.Current.MainWindow as MainWindow)?.ShowError(name, ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
+            }
         }
 
         private async void ChkEnable_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool target = ChkEnable.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (target) SystemTweaks.AddForceStopUnlock();
-                    else SystemTweaks.RemoveForceStopUnlock();
-                    // Persiste para o startup reaplicar com a config mais recente
-                    SystemTweaks.SaveContextMenuPref("forcestopunlock", target);
-                });
-
-                if (Application.Current.MainWindow is MainWindow mw)
-                {
-                    if (target)
-                        mw.ShowSuccess("FORCE STOP UNLOCK", "Opção adicionada ao menu de contexto do Explorer.");
-                    else
-                        mw.ShowInfo("FORCE STOP UNLOCK", "Opção removida do menu de contexto.");
-                }
-
-                await RefreshStatus();
-            }
-            catch { Logger.LogWarning("ForceStopUnlock", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ApplyVerifiedContextMenuToggleAsync("FORCE STOP UNLOCK", "forcestopunlock",
+                ChkEnable, TxtMenuStatus,
+                target => { if (target) SystemTweaks.AddForceStopUnlock(); else SystemTweaks.RemoveForceStopUnlock(); },
+                SystemTweaks.IsForceStopUnlockAdded,
+                "Opção adicionada ao menu de contexto do Explorer.",
+                "Opção removida do menu de contexto.");
         }
 
         private async void ChkTakeOwnEnable_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading) return;
-            _isLoading = true;
-            try
-            {
-                bool target = ChkTakeOwnEnable.IsChecked == true;
-                await Task.Run(() =>
-                {
-                    if (target) SystemTweaks.AddTakeOwnershipKit();
-                    else SystemTweaks.RemoveTakeOwnershipKit();
-                    // Persiste para o startup reaplicar com a config mais recente
-                    SystemTweaks.SaveContextMenuPref("kittakeown", target);
-                });
-
-                if (Application.Current.MainWindow is MainWindow mw)
-                {
-                    if (target)
-                        mw.ShowSuccess("TAKE OWNERSHIP", "Opção 'Take Ownership (KitLugia)' adicionada ao menu de contexto.");
-                    else
-                        mw.ShowInfo("TAKE OWNERSHIP", "Opção removida do menu de contexto.");
-                }
-
-                await RefreshStatus();
-            }
-            catch { Logger.LogWarning("TakeOwnership", "Exception suppressed"); }
-            finally { _isLoading = false; }
+            await ApplyVerifiedContextMenuToggleAsync("TAKE OWNERSHIP", "kittakeown",
+                ChkTakeOwnEnable, TxtTakeOwnMenuStatus,
+                target => { if (target) SystemTweaks.AddTakeOwnershipKit(); else SystemTweaks.RemoveTakeOwnershipKit(); },
+                SystemTweaks.IsTakeOwnershipKitAdded,
+                "Opção 'Take Ownership (KitLugia)' adicionada ao menu de contexto.",
+                "Opção removida do menu de contexto.");
         }
 
         /// <summary>

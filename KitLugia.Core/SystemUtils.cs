@@ -92,6 +92,8 @@ namespace KitLugia.Core
         /// </summary>
         public static Encoding GetOemEncoding()
         {
+            // Registra as páginas OEM legadas antes de consultar CP850/CP437 no .NET moderno.
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             try
             {
                 int cp = System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage;

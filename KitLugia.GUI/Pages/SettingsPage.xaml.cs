@@ -9,6 +9,7 @@ using KitLugia.Core;
 using KitLugia.GUI.Helpers;
 using KitLugia.GUI.Services;
 using Task = System.Threading.Tasks.Task;
+using Application = System.Windows.Application;
 
 namespace KitLugia.GUI.Pages
 {
@@ -27,6 +28,14 @@ namespace KitLugia.GUI.Pages
         private bool _isSavingSettings;
         private bool _savePending;
         private bool _isLoadingSettings;
+        private bool _loadCompleted;
+
+        private void RejectIfLoading(System.Windows.Controls.Primitives.ToggleButton control)
+        {
+            control.IsChecked = !(control.IsChecked == true);
+            if (Application.Current.MainWindow is MainWindow loadingWindow)
+                loadingWindow.ShowError("CONFIGURAÇÕES", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+        }
 
         public SettingsPage()
         {
@@ -61,6 +70,8 @@ namespace KitLugia.GUI.Pages
             ToggleRestorePoint.Click -= OnSaveOnlyToggle;
             ToggleAskRestorePoint.Click -= OnSaveOnlyToggle;
             IntroDurationSlider.ValueChanged -= OnIntroDurationSlider_ValueChanged;
+            ToggleUnloadUiAfterClose.Click -= OnToggleUnloadUiAfterClose;
+            CmbUnloadUiDelay.SelectionChanged -= CmbUnloadUiDelay_SelectionChanged;
             this.Unloaded -= SettingsPage_Unloaded;
 
             // 🧹 LIMPEZA: Limpa DataContext para liberar bindings
@@ -105,34 +116,87 @@ namespace KitLugia.GUI.Pages
             // Intro Animation
             ToggleIntroAnimation.Click += OnToggleIntroAnimation;
             IntroDurationSlider.ValueChanged += OnIntroDurationSlider_ValueChanged;
+            ToggleUnloadUiAfterClose.Click += OnToggleUnloadUiAfterClose;
         }
 
-        private void ToggleStartup_ClickHandler(object s, RoutedEventArgs e) => ToggleStartup_Click(s, e);
-        private void OnToggleNotifications(object s, RoutedEventArgs e) => SaveSettings();
+        private void OnToggleUnloadUiAfterClose(object sender, RoutedEventArgs e)
+        {
+            if (!_loadCompleted || _isLoadingSettings) return;
+            var tray = Tray;
+            if (tray == null) return;
+            tray.UnloadUiAfterClose = ToggleUnloadUiAfterClose.IsChecked == true;
+            CmbUnloadUiDelay.IsEnabled = tray.UnloadUiAfterClose;
+            tray.SaveSettings();
+            Logger.Log($"[SETTINGS] Descarga temporizada da interface: {(tray.UnloadUiAfterClose ? "ativada" : "desativada")}, prazo={tray.UnloadUiDelayMinutes} min.");
+        }
+
+        private void CmbUnloadUiDelay_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_loadCompleted || _isLoadingSettings || CmbUnloadUiDelay.SelectedValue == null) return;
+            var tray = Tray;
+            if (tray == null) return;
+            if (int.TryParse(CmbUnloadUiDelay.SelectedValue.ToString(), out int minutes))
+            {
+                tray.UnloadUiDelayMinutes = Math.Clamp(minutes, 0, 60);
+                tray.SaveSettings();
+            }
+        }
+
+        private void ToggleStartup_ClickHandler(object s, RoutedEventArgs e) => _ = ToggleStartup_ClickAsync();
+
+        private void GuardJsonToggle(object s)
+        {
+            if (!_loadCompleted || _isLoadingSettings)
+            {
+                if (s is System.Windows.Controls.Primitives.ToggleButton tb) RejectIfLoading(tb);
+                return;
+            }
+            SaveSettings();
+        }
+
+        private void OnToggleNotifications(object s, RoutedEventArgs e) => GuardJsonToggle(s);
 
         /// <summary>Handler para toggles que so vivem no AppSettings (JSON).</summary>
-        private void OnSaveOnlyToggle(object s, RoutedEventArgs e) => SaveSettings();
-        private void OnToggleVerboseLogging(object s, RoutedEventArgs e) => SaveSettings();
+        private void OnSaveOnlyToggle(object s, RoutedEventArgs e) => GuardJsonToggle(s);
+        private void OnToggleVerboseLogging(object s, RoutedEventArgs e) => GuardJsonToggle(s);
         private void OnToggleRAMMonitor(object s, RoutedEventArgs e) => ToggleRAMMonitor_Click();
         private void OnToggleGameBoost(object s, RoutedEventArgs e) => ToggleGameBoost_Click();
         private void OnToggleTurboBoot(object s, RoutedEventArgs e) => ToggleTurboBoot_Click();
         private void OnToggleTurboShutdown(object s, RoutedEventArgs e) => ToggleTurboShutdown_Click();
         private void OnToggleStandbyClean(object s, RoutedEventArgs e) => ToggleStandbyClean_Click();
         private void OnToggleAudioAntiStutter(object s, RoutedEventArgs e) => ToggleAudioAntiStutter_Click();
-        private void OnToggleIntroAnimation(object s, RoutedEventArgs e) => SaveSettings();
+        private void OnToggleIntroAnimation(object s, RoutedEventArgs e) => GuardJsonToggle(s);
         private void OnIntroDurationSlider_ValueChanged(object s, RoutedPropertyChangedEventArgs<double> e)
         {
             IntroDurationText.Text = $"{IntroDurationSlider.Value:F1} segundos";
-            SaveSettings();
+            GuardJsonToggle(s);
         }
 
         private async Task LoadSettingsAsync()
         {
             _isLoadingSettings = true;
+            _loadCompleted = false;
             try
             {
+                // Leituras de registro/servico (AutoStart, TurboBoot/Shutdown) rodam no worker.
+                bool autoStartEnabled = false;
+                bool turboBoot = false;
+                bool turboShutdown = false;
+                bool audioAutoRecover = false;
+                var traySnapshot = Tray;
+                await Task.Run(() =>
+                {
+                    autoStartEnabled = KitLugia.GUI.Services.TrayIconService.IsAutoStartEnabled();
+                    audioAutoRecover = KitLugia.Core.TaskManager.AudioGlitchMonitor.Instance.AutoRecover;
+                    if (traySnapshot != null)
+                    {
+                        turboBoot = traySnapshot.TurboBootEnabled;
+                        turboShutdown = traySnapshot.TurboShutdownEnabled;
+                    }
+                });
+
                 // [i] VERIFICAR AUTO-START REAL DO SISTEMA - usa novo método que verifica o caminho
-                ToggleStartup.IsChecked = KitLugia.GUI.Services.TrayIconService.IsAutoStartEnabled();
+                ToggleStartup.IsChecked = autoStartEnabled;
 
                 //  CARREGAR ESTADO DOS MÓDULOS DO TRAYSERVICE
                 // (X da janela sempre minimiza p/ o tray — CloseToTray forçado no Core, sem toggle)
@@ -143,9 +207,12 @@ namespace KitLugia.GUI.Pages
                         var tray = mainWindow.TrayService;
 
                         // Carregar todos os módulos do TrayService (ícone do tray é sempre visível — sem toggle)
+                        ToggleUnloadUiAfterClose.IsChecked = tray.UnloadUiAfterClose;
+                        CmbUnloadUiDelay.SelectedValue = Math.Clamp(tray.UnloadUiDelayMinutes, 0, 60).ToString();
+                        CmbUnloadUiDelay.IsEnabled = tray.UnloadUiAfterClose;
                         ToggleGameBoost.IsChecked = tray.GamePriorityEnabled;
-                        ToggleTurboBoot.IsChecked = tray.TurboBootEnabled;
-                        ToggleTurboShutdown.IsChecked = tray.TurboShutdownEnabled;
+                        ToggleTurboBoot.IsChecked = turboBoot;
+                        ToggleTurboShutdown.IsChecked = turboShutdown;
                         ToggleStandbyClean.IsChecked = tray.StandbyCleanEnabled;
                         // Fonte da verdade = o TrayIconService (igual Standby).
                         // Ler o JSON aqui fazia o checkbox discordar da pagina de RAM.
@@ -174,7 +241,7 @@ namespace KitLugia.GUI.Pages
                 // ANTI-STUTTER DE ÁUDIO: fonte única é o próprio monitor (o TrayIconService
                 // aplica o valor salvo no startup), então ler daqui mostra o estado REAL —
                 // inclusive quando o checkbox do Gerenciador de Tarefas foi quem mexeu.
-                ToggleAudioAntiStutter.IsChecked = KitLugia.Core.TaskManager.AudioGlitchMonitor.Instance.AutoRecover;
+                ToggleAudioAntiStutter.IsChecked = audioAutoRecover;
                 UpdateAudioStutterStatus();
 
                 // Carregar configurações do arquivo em background
@@ -215,6 +282,7 @@ namespace KitLugia.GUI.Pages
                     IntroDurationSlider.Value = 3.0;
                     IntroDurationText.Text = "3.0 segundos";
                 }
+                _loadCompleted = true;
             }
             catch (Exception ex)
             {
@@ -229,7 +297,7 @@ namespace KitLugia.GUI.Pages
 
         private async void SaveSettings()
         {
-            if (_isLoadingSettings) return;
+            if (!_loadCompleted || _isLoadingSettings) return;
             if (_isSavingSettings)
             {
                 // Não descartar cliques rápidos: grava novamente o estado mais recente
@@ -275,11 +343,58 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogError("SettingsPage.SaveSettings", $"Erro ao salvar: {ex.Message}");
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("CONFIGURAÇÕES", $"Não foi possível salvar as preferências: {ex.Message}");
             }
             finally
             {
                 _isSavingSettings = false;
             }
+        }
+
+        // Executa a apply/read em background, confirma o estado real e so então
+        // sincroniza o controle; em caso de falha relê o estado sem deixar await
+        // desprotegido escapar para o Dispatcher.
+        private async Task ApplyVerifiedToggleAsync(
+            System.Windows.Controls.Primitives.ToggleButton checkBox,
+            bool requested,
+            string nome,
+            Func<TrayIconService?, bool?> applyAndVerify,
+            Func<TrayIconService?, bool?> verify,
+            System.Action? onSuccess = null)
+        {
+            if (!_loadCompleted || _isLoadingSettings)
+            {
+                RejectIfLoading(checkBox);
+                return;
+            }
+            var tray = Tray; // capturado na thread de UI antes de qualquer worker
+            checkBox.IsEnabled = false;
+            try
+            {
+                bool? actual = await Task.Run(() => applyAndVerify(tray));
+                if (!actual.HasValue) return;
+                checkBox.IsChecked = actual.Value;
+                if (actual.Value != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("CONFIGURAÇÕES", $"Não foi possível confirmar a alteração de {nome}. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+                Logger.Log($"⚙️ {nome}: {(actual.Value ? "ativado" : "desativado")}");
+                onSuccess?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("SettingsPage.Toggle", $"{nome}: {ex.Message}");
+                bool? actual = null;
+                try { actual = await Task.Run(() => verify(tray)); }
+                catch (Exception verifyEx) { Logger.LogWarning("SettingsPage.Toggle", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                if (actual.HasValue) checkBox.IsChecked = actual.Value;
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("CONFIGURAÇÕES", $"Não foi possível alterar {nome}: {ex.Message}");
+            }
+            finally { checkBox.IsEnabled = true; }
         }
 
         private void ApplySettings(AppSettings settings)
@@ -336,75 +451,62 @@ namespace KitLugia.GUI.Pages
 
         #region Event Handlers
 
-        private void ToggleStartup_Click(object sender, RoutedEventArgs e)
+        private Task ToggleStartup_ClickAsync()
         {
-            try
-            {
-                // 📁 Usar TrayIconService.SetAutoStart como nas outras páginas
-                KitLugia.GUI.Services.TrayIconService.SetAutoStart(ToggleStartup.IsChecked == true);
-                
-                // Atualizar estado real
-                ToggleStartup.IsChecked = KitLugia.GUI.Services.TrayIconService.IsAutoStartEnabled();
-                
-                Logger.Log($"⚙️ Auto-Start: {(ToggleStartup.IsChecked == true ? "ativado" : "desativado")}");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleStartup_Click", $"Erro: {ex.Message}");
-            }
+            bool requested = ToggleStartup.IsChecked == true;
+            return ApplyVerifiedToggleAsync(ToggleStartup, requested, "Auto-Start",
+                _ =>
+                {
+                    KitLugia.GUI.Services.TrayIconService.SetAutoStart(requested);
+                    return KitLugia.GUI.Services.TrayIconService.IsAutoStartEnabled();
+                },
+                _ => KitLugia.GUI.Services.TrayIconService.IsAutoStartEnabled());
         }
-        
+
         private void ToggleGameBoost_Click()
         {
-            try
-            {
-                if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow && mainWindow.TrayService != null)
+            bool requested = ToggleGameBoost.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ToggleGameBoost, requested, "GameBoost",
+                tray =>
                 {
-                    mainWindow.TrayService.GamePriorityEnabled = ToggleGameBoost.IsChecked == true;
-                    mainWindow.TrayService.SaveSettings();
-                    Logger.Log($"⚙️ GameBoost: {(ToggleGameBoost.IsChecked == true ? "ativado" : "desativado")}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleGameBoost_Click", $"Erro: {ex.Message}");
-            }
+                    if (tray == null) return null;
+                    tray.GamePriorityEnabled = requested;
+                    tray.SaveSettings();
+                    return tray.GamePriorityEnabled;
+                },
+                tray => tray?.GamePriorityEnabled);
         }
-        
+
         private void ToggleTurboBoot_Click()
         {
-            try
-            {
-                if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow && mainWindow.TrayService != null)
+            bool requested = ToggleTurboBoot.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ToggleTurboBoot, requested, "Turbo Boot",
+                tray =>
                 {
-                    mainWindow.TrayService.TurboBootEnabled = ToggleTurboBoot.IsChecked == true;
-                    mainWindow.TrayService.SaveSettings();
-                    Logger.Log($"⚙️ Turbo Boot: {(ToggleTurboBoot.IsChecked == true ? "ativado" : "desativado")}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleTurboBoot_Click", $"Erro: {ex.Message}");
-            }
+                    if (tray == null) return null;
+                    tray.TurboBootEnabled = requested;
+                    tray.SaveSettings();
+                    return tray.TurboBootEnabled;
+                },
+                tray => tray?.TurboBootEnabled);
         }
-        
+
         private void ToggleTurboShutdown_Click()
         {
-            try
-            {
-                if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow && mainWindow.TrayService != null)
+            bool requested = ToggleTurboShutdown.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ToggleTurboShutdown, requested, "Turbo Shutdown",
+                tray =>
                 {
-                    mainWindow.TrayService.TurboShutdownEnabled = ToggleTurboShutdown.IsChecked == true;
-                    mainWindow.TrayService.SaveSettings();
-                    Logger.Log($"⚙️ Turbo Shutdown: {(ToggleTurboShutdown.IsChecked == true ? "ativado" : "desativado")}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleTurboShutdown_Click", $"Erro: {ex.Message}");
-            }
+                    if (tray == null) return null;
+                    // O setter do TrayIconService alterna o estado: so chama se diferente.
+                    if (SystemTweaks.IsFastShutdownEnabled() != requested)
+                        SystemTweaks.ToggleFastShutdown();
+                    tray.SaveSettings();
+                    return SystemTweaks.IsFastShutdownEnabled();
+                },
+                _ => SystemTweaks.IsFastShutdownEnabled());
         }
-        
+
         /// <summary>
         /// Anti-stutter de áudio (recuperação automática do motor de áudio).
         /// Liga/desliga pelo serviço de bandeja para que a preferência valha ENTRE sessões
@@ -413,31 +515,26 @@ namespace KitLugia.GUI.Pages
         /// </summary>
         private void ToggleAudioAntiStutter_Click()
         {
-            try
-            {
-                bool ligado = ToggleAudioAntiStutter.IsChecked == true;
-                var tray = (System.Windows.Application.Current?.MainWindow as MainWindow)?.TrayService;
-
-                if (tray != null)
+            bool ligado = ToggleAudioAntiStutter.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ToggleAudioAntiStutter, ligado, "Anti-stutter de áudio",
+                tray =>
                 {
-                    tray.SetAudioAntiStutter(ligado);
-                }
-                else
-                {
-                    // Sem o serviço de bandeja (navegação isolada/teste): aplica só no monitor.
-                    var mon = KitLugia.Core.TaskManager.AudioGlitchMonitor.Instance;
-                    mon.AutoRecover = ligado;
-                    if (ligado) { if (!mon.IsRunning) mon.Start(); }
-                    else if (mon.IsRunning) mon.Stop();
-                }
-
-                UpdateAudioStutterStatus();
-                Logger.Log($"⚙️ Anti-stutter de áudio: {(ligado ? "ativado" : "desativado")}");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleAudioAntiStutter_Click", $"Erro: {ex.Message}");
-            }
+                    if (tray != null)
+                    {
+                        tray.SetAudioAntiStutter(ligado);
+                    }
+                    else
+                    {
+                        // Sem o serviço de bandeja (navegação isolada/teste): aplica só no monitor.
+                        var mon = KitLugia.Core.TaskManager.AudioGlitchMonitor.Instance;
+                        mon.AutoRecover = ligado;
+                        if (ligado) { if (!mon.IsRunning) mon.Start(); }
+                        else if (mon.IsRunning) mon.Stop();
+                    }
+                    return KitLugia.Core.TaskManager.AudioGlitchMonitor.Instance.AutoRecover;
+                },
+                _ => KitLugia.Core.TaskManager.AudioGlitchMonitor.Instance.AutoRecover,
+                UpdateAudioStutterStatus);
         }
 
         /// <summary>Linha de estado honesta: diz se a escuta está mesmo rodando agora.</summary>
@@ -467,38 +564,43 @@ namespace KitLugia.GUI.Pages
             // TrayIconService.AutoCleanEnabled (o mesmo que a pagina de RAM usa).
             // Antes este toggle so gravava RAMMonitorEnabled no JSON e nada lia
             // esse campo: ligava/desligava e nao acontecia NADA.
-            try
-            {
-                bool on = ToggleRAMMonitor.IsChecked == true;
-                if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow && mainWindow.TrayService != null)
+            bool on = ToggleRAMMonitor.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ToggleRAMMonitor, on, "Monitoramento de RAM",
+                tray =>
                 {
-                    mainWindow.TrayService.AutoCleanEnabled = on;
-                    mainWindow.TrayService.SaveSettings();
-                }
-                SaveSettings(); // mantem o JSON antigo em dia (compatibilidade)
-                Logger.Log($"⚙️ Monitoramento de RAM: {(on ? "ativado" : "desativado")}");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleRAMMonitor_Click", $"Erro: {ex.Message}");
-            }
+                    if (tray == null) return null;
+                    tray.AutoCleanEnabled = on;
+                    tray.SaveSettings();
+                    return tray.AutoCleanEnabled;
+                },
+                tray => tray?.AutoCleanEnabled,
+                () => SaveSettings()); // mantem o JSON antigo em dia (compatibilidade)
         }
 
         #region Monitoramento avancado
 
         private TrayIconService? Tray => (System.Windows.Application.Current.MainWindow as MainWindow)?.TrayService;
 
-        private void OnToggleSmartAlerts(object s, RoutedEventArgs e) => ComTray(ToggleSmartAlerts, t => t.EnableSmartAlerts = ToggleSmartAlerts.IsChecked == true, "Alertas inteligentes");
-        private void OnToggleRamAlerts(object s, RoutedEventArgs e) => ComTray(ToggleRamAlerts, t => t.EnableRamAlerts = ToggleRamAlerts.IsChecked == true, "Alerta de RAM");
-        private void OnToggleCpuAlerts(object s, RoutedEventArgs e) => ComTray(ToggleCpuAlerts, t => t.EnableCpuAlerts = ToggleCpuAlerts.IsChecked == true, "Alerta de CPU");
-        private void OnToggleUnresponsiveAlerts(object s, RoutedEventArgs e) => ComTray(ToggleUnresponsiveAlerts, t => t.EnableUnresponsiveAlerts = ToggleUnresponsiveAlerts.IsChecked == true, "Alerta de processo não responsivo");
-        private void OnToggleAntiLeak(object s, RoutedEventArgs e) => ComTray(ToggleAntiLeak, t => t.MemoryLeakDetectionEnabled = ToggleAntiLeak.IsChecked == true, "Deteccao de vazamento");
-        private void OnToggleBehaviorAnalysis(object s, RoutedEventArgs e) => ComTray(ToggleBehaviorAnalysis, t => t.EnableBehaviorAnalysis = ToggleBehaviorAnalysis.IsChecked == true, "Analise de comportamento");
-        private void OnToggleFocusAssist(object s, RoutedEventArgs e) => ComTray(ToggleFocusAssist, t => t.FocusAssistEnabled = ToggleFocusAssist.IsChecked == true, "Assistencia de foco");
-        private void OnToggleDiskGuard(object s, RoutedEventArgs e) => ComTray(ToggleDiskGuard, t => t.DiskGuardEnabled = ToggleDiskGuard.IsChecked == true, "Proteção de disco");
+        private void OnToggleSmartAlerts(object s, RoutedEventArgs e) => ComTray(ToggleSmartAlerts, t => t.EnableSmartAlerts = ToggleSmartAlerts.IsChecked == true, t => t.EnableSmartAlerts, "Alertas inteligentes");
+        private void OnToggleRamAlerts(object s, RoutedEventArgs e) => ComTray(ToggleRamAlerts, t => t.EnableRamAlerts = ToggleRamAlerts.IsChecked == true, t => t.EnableRamAlerts, "Alerta de RAM");
+        private void OnToggleCpuAlerts(object s, RoutedEventArgs e) => ComTray(ToggleCpuAlerts, t => t.EnableCpuAlerts = ToggleCpuAlerts.IsChecked == true, t => t.EnableCpuAlerts, "Alerta de CPU");
+        private void OnToggleUnresponsiveAlerts(object s, RoutedEventArgs e) => ComTray(ToggleUnresponsiveAlerts, t => t.EnableUnresponsiveAlerts = ToggleUnresponsiveAlerts.IsChecked == true, t => t.EnableUnresponsiveAlerts, "Alerta de processo não responsivo");
+        // Ligados via Checked/Unchecked no XAML: reverter IsChecked aqui dispararia o evento oposto.
+        private void OnToggleAntiLeak(object s, RoutedEventArgs e)
+        {
+            if (!_loadCompleted || _isLoadingSettings) return;
+            ComTray(ToggleAntiLeak, t => t.MemoryLeakDetectionEnabled = ToggleAntiLeak.IsChecked == true, t => t.MemoryLeakDetectionEnabled, "Deteccao de vazamento");
+        }
+        private void OnToggleBehaviorAnalysis(object s, RoutedEventArgs e) => ComTray(ToggleBehaviorAnalysis, t => t.EnableBehaviorAnalysis = ToggleBehaviorAnalysis.IsChecked == true, t => t.EnableBehaviorAnalysis, "Analise de comportamento");
+        private void OnToggleFocusAssist(object s, RoutedEventArgs e)
+        {
+            if (!_loadCompleted || _isLoadingSettings) return;
+            ComTray(ToggleFocusAssist, t => t.FocusAssistEnabled = ToggleFocusAssist.IsChecked == true, t => t.FocusAssistEnabled, "Assistencia de foco");
+        }
+        private void OnToggleDiskGuard(object s, RoutedEventArgs e) => ComTray(ToggleDiskGuard, t => t.DiskGuardEnabled = ToggleDiskGuard.IsChecked == true, t => t.DiskGuardEnabled, "Proteção de disco");
 
-        private void OnToggleExplorerAutoTurbo(object s, RoutedEventArgs e) => ComTray(ToggleExplorerAutoTurbo, t => t.ExplorerAutoTurbo = ToggleExplorerAutoTurbo.IsChecked == true, "Turbo Explorer automático");
-        private void OnToggleDownloadBoost(object s, RoutedEventArgs e) => ComTray(ToggleDownloadBoost, t => t.DownloadBoostEnabled = ToggleDownloadBoost.IsChecked == true, "Download Boost");
+        private void OnToggleExplorerAutoTurbo(object s, RoutedEventArgs e) => ComTray(ToggleExplorerAutoTurbo, t => t.ExplorerAutoTurbo = ToggleExplorerAutoTurbo.IsChecked == true, t => t.ExplorerAutoTurbo, "Turbo Explorer automático");
+        private void OnToggleDownloadBoost(object s, RoutedEventArgs e) => ComTray(ToggleDownloadBoost, t => t.DownloadBoostEnabled = ToggleDownloadBoost.IsChecked == true, t => t.DownloadBoostEnabled, "Download Boost");
 
         private void OpenSettingsArea_Click(object sender, RoutedEventArgs e)
         {
@@ -511,23 +613,21 @@ namespace KitLugia.GUI.Pages
         }
 
         private void ComTray(System.Windows.Controls.Primitives.ToggleButton chk,
-                             Action<TrayIconService> aplicar, string nome)
+                             Func<TrayIconService, bool> aplicar,
+                             Func<TrayIconService, bool> ler,
+                             string nome)
         {
-            if (_isLoadingSettings) return;
-            try
-            {
-                var tray = Tray;
-                if (tray == null) return;
-                aplicar(tray);
-                tray.SaveSettings();
-                bool on = chk.IsChecked == true;
-                Logger.Log($"⚙️ {nome}: {(on ? "ativado" : "desativado")}");
-                UpdateThresholdStatus();
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ComTray", $"{nome}: {ex.Message}");
-            }
+            bool requested = chk.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(chk, requested, nome,
+                tray =>
+                {
+                    if (tray == null) return null;
+                    bool actual = aplicar(tray);
+                    tray.SaveSettings();
+                    return actual;
+                },
+                tray => tray != null ? ler(tray) : null,
+                UpdateThresholdStatus);
         }
 
         // Campos numericos com o mesmo conforto da barra de busca: seleciona o valor
@@ -635,24 +735,22 @@ namespace KitLugia.GUI.Pages
 
         private void ToggleStandbyClean_Click()
         {
-            try
-            {
-                if (System.Windows.Application.Current.MainWindow is MainWindow mainWindow && mainWindow.TrayService != null)
+            bool requested = ToggleStandbyClean.IsChecked == true;
+            _ = ApplyVerifiedToggleAsync(ToggleStandbyClean, requested, "Standby Clean",
+                tray =>
                 {
-                    mainWindow.TrayService.StandbyCleanEnabled = ToggleStandbyClean.IsChecked == true;
-                    mainWindow.TrayService.SaveSettings();
-                    Logger.Log($"⚙️ Standby Clean: {(ToggleStandbyClean.IsChecked == true ? "ativado" : "desativado")}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("ToggleStandbyClean_Click", $"Erro: {ex.Message}");
-            }
+                    if (tray == null) return null;
+                    tray.StandbyCleanEnabled = requested;
+                    tray.SaveSettings();
+                    return tray.StandbyCleanEnabled;
+                },
+                tray => tray?.StandbyCleanEnabled);
         }
 
         private void ToggleDeveloperMode_Checked(object sender, RoutedEventArgs e)
         {
-            if (_isLoadingSettings) return;
+            // Load atribui IsChecked programaticamente; reverter aqui dispararia o evento oposto.
+            if (!_loadCompleted || _isLoadingSettings) return;
             Logger.Log("✔ Modo Desenvolvedor ATIVADO");
             SaveSettings();
             
@@ -665,7 +763,7 @@ namespace KitLugia.GUI.Pages
 
         private void ToggleDeveloperMode_Unchecked(object sender, RoutedEventArgs e)
         {
-            if (_isLoadingSettings) return;
+            if (!_loadCompleted || _isLoadingSettings) return;
             Logger.Log("ℹ Modo Desenvolvedor DESATIVADO");
             SaveSettings();
             

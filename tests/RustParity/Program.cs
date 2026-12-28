@@ -687,8 +687,144 @@ class Program
         }
     }
 
+    static int RunBootFirmwareSafetyProbe()
+    {
+        try
+        {
+            var partitionGuid = Guid.Parse("01234567-89ab-cdef-0123-456789abcdef");
+            const string description = "KitLugia EFI Probe";
+            const string efiPath = "\\EFI\\ubuntu\\shimx64.efi";
+            byte[] option = KitLugia.Core.HopFirmware.LoadOption(description, 3, 2048, 65536, partitionGuid, efiPath);
+
+            bool header = option.Length > 80 && BitConverter.ToUInt32(option, 0) == 1;
+            int pathLength = BitConverter.ToUInt16(option, 4);
+            int descriptionEnd = 6;
+            while (descriptionEnd + 1 < option.Length && (option[descriptionEnd] != 0 || option[descriptionEnd + 1] != 0))
+                descriptionEnd += 2;
+            string actualDescription = Encoding.Unicode.GetString(option, 6, descriptionEnd - 6);
+            int node = descriptionEnd + 2;
+            bool hardDriveNode = option[node] == 0x04 && option[node + 1] == 0x01 && BitConverter.ToUInt16(option, node + 2) == 42;
+            int actualPartition = (int)BitConverter.ToUInt32(option, node + 4);
+            long actualStart = (long)BitConverter.ToUInt64(option, node + 8);
+            long actualSize = (long)BitConverter.ToUInt64(option, node + 16);
+            var actualGuid = new Guid(option.Skip(node + 24).Take(16).ToArray());
+            bool gptSignature = option[node + 40] == 0x02 && option[node + 41] == 0x02;
+            int fileNode = node + 42;
+            int fileNodeLength = BitConverter.ToUInt16(option, fileNode + 2);
+            string actualPath = Encoding.Unicode.GetString(option, fileNode + 4, fileNodeLength - 4).TrimEnd('\0');
+            bool endNode = option[^4] == 0x7F && option[^3] == 0xFF && BitConverter.ToUInt16(option, option.Length - 2) == 4;
+            bool valid = header && pathLength == option.Length - node && actualDescription == description &&
+                hardDriveNode && actualPartition == 3 && actualStart == 2048 && actualSize == 65536 &&
+                actualGuid == partitionGuid && gptSignature && actualPath == efiPath && endNode;
+            Console.WriteLine($"uefi_load_option_encoding\t{(valid ? "OK" : "FAIL")}\tbytes={option.Length}; path={actualPath}; partition={actualPartition}");
+
+            int[] reordered = KitLugia.Core.HopFirmware.Reordered(new[] { 1, 2, 3 }, 3, first: true);
+            bool orderValid = reordered.SequenceEqual(new[] { 3, 1, 2 });
+            Console.WriteLine($"uefi_bootorder_reorder\t{(orderValid ? "OK" : "FAIL")}\t{string.Join(',', reordered)}");
+
+            var normalizePath = typeof(KitLugia.Core.WinbootManager).GetMethod("NormalizeBcdFilePath",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            string normalizedPath = (string)normalizePath.Invoke(null, new object[] { "WinPE Folder\\boot image.wim" });
+            object rejectedComma = normalizePath.Invoke(null, new object[] { "\\bad,name.wim" });
+            bool pathValidation = normalizedPath == "\\WinPE Folder\\boot image.wim" && rejectedComma == null;
+            Console.WriteLine($"bcd_path_argument_validation\t{(pathValidation ? "OK" : "FAIL")}\tspaces preserved as one argument; BCD delimiter rejected");
+
+            var isWimImage = typeof(KitLugia.Core.WinbootManager).GetMethod("IsWimImage",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            string tempWim = Path.Combine(Path.GetTempPath(), "kitlugia-wim-signature-" + Guid.NewGuid().ToString("N") + ".wim");
+            try
+            {
+                File.WriteAllBytes(tempWim, new byte[] { 0x4D, 0x53, 0x57, 0x49, 0x4D, 0, 0, 0 });
+                bool acceptedWim = (bool)isWimImage.Invoke(null, new object[] { tempWim });
+                File.WriteAllBytes(tempWim, new byte[] { 0x4D, 0x5A, 0, 0, 0, 0, 0, 0 });
+                bool rejectedNonWim = !(bool)isWimImage.Invoke(null, new object[] { tempWim });
+                bool wimSignature = acceptedWim && rejectedNonWim;
+                Console.WriteLine($"wim_signature_preflight\t{(wimSignature ? "OK" : "FAIL")}\tMSWIM accepted; unrelated header rejected");
+                pathValidation &= wimSignature;
+            }
+            finally { try { File.Delete(tempWim); } catch { } }
+
+            var analyzeIso = typeof(KitLugia.Core.WinbootManager).GetMethod("AnalyzeSevenZipOutput",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            object windowsIso = analyzeIso.Invoke(null, new object[] { "Path = sources\\boot.wim" });
+            object strelecIso = analyzeIso.Invoke(null, new object[] { "Path = SSTR\\strelec10x64Eng.wim" });
+            object genericEfiIso = analyzeIso.Invoke(null, new object[] { "Path = EFI\\BOOT\\GRUBX64.EFI" });
+            object installOnlyIso = analyzeIso.Invoke(null, new object[] { "Path = sources/install.wim" });
+            bool isoClassifications = windowsIso is KitLugia.Core.WinbootManager.BootFileInfo winInfo && winInfo.IsWim &&
+                strelecIso is KitLugia.Core.WinbootManager.BootFileInfo strelecInfo && strelecInfo.IsWim &&
+                genericEfiIso is KitLugia.Core.WinbootManager.BootFileInfo genericInfo && !genericInfo.IsWim && genericInfo.Description == "Generic EFI Bootloader" && genericInfo.EfiPath == "EFI/BOOT/grubx64.efi" &&
+                installOnlyIso == null;
+            Console.WriteLine($"iso_boot_type_classification\t{(isoClassifications ? "OK" : "FAIL")}\tboot.wim/Strelec=RAMDisk; generic EFI=EFI; install.wim alone=not bootable");
+            pathValidation &= isoClassifications;
+
+            string missingName = "KL_BOOT_PROBE_MISSING_" + Guid.NewGuid().ToString("N") + ".wim";
+            string refusedDrive = KitLugia.Core.WinbootManager.CreateRamdiskEntry("Safety Probe", "?", "\\" + missingName, "\\missing.sdi")
+                .GetAwaiter().GetResult();
+            string refusedFiles = KitLugia.Core.WinbootManager.CreateRamdiskEntry("Safety Probe", "C", "\\" + missingName, "\\missing.sdi")
+                .GetAwaiter().GetResult();
+            string refusedTraversal = KitLugia.Core.WinbootManager.CreateRamdiskEntry("Safety Probe", "C", "\\..\\outside.wim", "\\missing.sdi")
+                .GetAwaiter().GetResult();
+            bool preflightValid = refusedDrive == null && refusedFiles == null && refusedTraversal == null;
+            Console.WriteLine($"winboot_preflight_rejection\t{(preflightValid ? "OK" : "FAIL")}\tinvalid drive, missing WIM/SDI and traversal rejected before BCD write");
+            return valid && orderValid && pathValidation && preflightValid ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"uefi_boot_safety_probe\tFAIL\t{ex.GetBaseException().Message}");
+            return 1;
+        }
+    }
+
+    static int RunBootMediaLinuxIsoProbe(string imagePath)
+    {
+        if (!File.Exists(imagePath))
+        {
+            Console.WriteLine($"linux_iso_probe\tFAIL\tISO não encontrada: {imagePath}");
+            return 1;
+        }
+        string mountedDrive = "";
+        try
+        {
+            var identified = KitLugia.Core.WinbootManager.IdentifyIsoType(imagePath).GetAwaiter().GetResult();
+            Console.WriteLine($"linux_iso_identification\t{(identified.HasValue ? "OK" : "FAIL")}\t{identified?.Description ?? "não identificada"}");
+            if (!identified.HasValue || identified.Value.IsWim) return 1;
+
+            mountedDrive = KitLugia.Core.WinbootManager.MountIso(imagePath).GetAwaiter().GetResult();
+            if (string.IsNullOrWhiteSpace(mountedDrive))
+            {
+                Console.WriteLine("linux_iso_mount\tFAIL\tMountIso não retornou unidade");
+                return 1;
+            }
+            var boot = KitLugia.Core.WinbootManager.DetectBootFile(mountedDrive).GetAwaiter().GetResult();
+            bool detected = boot.HasValue && !boot.Value.IsWim && !string.IsNullOrWhiteSpace(boot.Value.EfiPath);
+            string loaderPath = detected ? mountedDrive.TrimEnd('\\') + boot.Value.EfiPath.Replace('/', '\\') : "";
+            bool loaderExists = detected && File.Exists(loaderPath);
+            var validator = typeof(KitLugia.Core.WinbootManager).GetMethod("IsCompatibleEfiImage",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            object[] validationArgs = { loaderPath, null };
+            bool imageValid = loaderExists && validator != null && (bool)validator.Invoke(null, validationArgs);
+            string validationReason = validationArgs[1] as string ?? "validator unavailable";
+            Console.WriteLine($"linux_iso_loader_detection\t{(detected ? "OK" : "FAIL")}\t{boot?.Description ?? "não detectada"}; efi={boot?.EfiPath ?? "(none)"}; exists={loaderExists}");
+            Console.WriteLine($"linux_iso_efi_pe_validation\t{(imageValid ? "OK" : "FAIL")}\t{validationReason}");
+            return detected && loaderExists && imageValid ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"linux_iso_probe\tFAIL\t{ex.GetBaseException().Message}");
+            return 1;
+        }
+        finally
+        {
+            try { if (!string.IsNullOrWhiteSpace(mountedDrive)) KitLugia.Core.WinbootManager.DismountIso(imagePath).GetAwaiter().GetResult(); } catch { }
+        }
+    }
+
     static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0].Equals("boot-firmware-safety", StringComparison.OrdinalIgnoreCase))
+            return RunBootFirmwareSafetyProbe();
+        if (args.Length > 1 && args[0].Equals("boot-media-linux-iso", StringComparison.OrdinalIgnoreCase))
+            return RunBootMediaLinuxIsoProbe(args[1]);
         if (args.Length > 0 && args[0].Equals("boot-media-safety", StringComparison.OrdinalIgnoreCase))
             return RunBootMediaSafetyProbe();
         if (args.Length > 0 && args[0].Equals("boot-media-enumeration", StringComparison.OrdinalIgnoreCase))

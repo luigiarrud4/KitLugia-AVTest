@@ -58,6 +58,7 @@ namespace KitLugia.GUI.Pages
         {
             if (_cleanedUp) return;
             _isLoading = true;
+            bool loadSucceeded = false;
             try
             {
                 // Snapshot dos settings simples na UI; somente consultas de sistema
@@ -110,6 +111,7 @@ namespace KitLugia.GUI.Pages
                 ChkStartWithWindows.IsChecked = state.StartWithWindows;
                 ChkTurboBoot.IsChecked = state.TurboBoot;
                 ChkTurboShutdown.IsChecked = state.TurboShutdown;
+                loadSucceeded = true;
             }
             catch (Exception ex)
             {
@@ -117,27 +119,60 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                if (!_cleanedUp && IsLoaded) _isLoading = false;
+                // Libera os toggles somente apos uma leitura bem-sucedida;
+                // BtnRefreshPowerPlans_Click permite tentar novamente.
+                if (!_cleanedUp && IsLoaded) _isLoading = !loadSucceeded;
             }
         }
 
         // "?"?"🧹 Auto-Clean "?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?
 
-        private void ChkAutoClean_Click(object sender, RoutedEventArgs e)
+        private async void ChkAutoClean_Click(object sender, RoutedEventArgs e)
         {
             if (_isLoading)
             {
                 if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("OTIMIZAÇÃO", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
                 return;
             }
             bool enable = ChkAutoClean.IsChecked == true;
             var tray = GetTrayService();
-            if (tray != null)
+            ChkAutoClean.IsEnabled = false;
+            try
             {
-                tray.AutoCleanEnabled = enable;
-                tray.SaveSettings();
-                TxtAutoCleanStatus.Text = enable ? "ON" : "OFF";
+                var actual = await Task.Run(() =>
+                {
+                    if (tray == null) return (bool?)null;
+                    tray.AutoCleanEnabled = enable;
+                    tray.SaveSettings();
+                    return tray.AutoCleanEnabled;
+                });
+                if (actual.HasValue)
+                {
+                    ChkAutoClean.IsChecked = actual.Value;
+                    TxtAutoCleanStatus.Text = actual.Value ? "ON" : "OFF";
+                    if (actual.Value != enable && Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("OTIMIZAÇÃO", "Não foi possível confirmar a alteração da limpeza automática. O controle foi sincronizado com o estado real.");
+                }
             }
+            catch (Exception ex)
+            {
+                Logger.LogError("ChkAutoClean_Click", ex.Message);
+                try
+                {
+                    bool? actual = await Task.Run(() => tray?.AutoCleanEnabled);
+                    if (actual.HasValue)
+                    {
+                        ChkAutoClean.IsChecked = actual.Value;
+                        TxtAutoCleanStatus.Text = actual.Value ? "ON" : "OFF";
+                    }
+                }
+                catch (Exception verifyEx) { Logger.LogWarning("ChkAutoClean_Click", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("OTIMIZAÇÃO", ex.Message);
+            }
+            finally { ChkAutoClean.IsEnabled = true; }
         }
 
         private void SliderThreshold_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -216,29 +251,47 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkStartWithWindows_Click(object sender, RoutedEventArgs e)
         {
+            if (_isLoading)
+            {
+                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("OTIMIZAÇÃO", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+                return;
+            }
             if (_isOptimizationOperation) return;
             _isOptimizationOperation = true;
+            bool enable = ChkStartWithWindows.IsChecked == true;
+            ChkStartWithWindows.IsEnabled = false;
             try
             {
-                if (_isLoading) return;
-                bool enable = ChkStartWithWindows.IsChecked == true;
-                ChkStartWithWindows.IsEnabled = false;
-
-                await Task.Run(() => TrayIconService.SetAutoStart(enable));
+                bool actual = await Task.Run(() =>
+                {
+                    TrayIconService.SetAutoStart(enable);
+                    return TrayIconService.IsAutoStartEnabled();
+                });
                 if (_cleanedUp || !IsLoaded) return;
-
-                // Verifica estado real
-                bool actual = TrayIconService.IsAutoStartEnabled();
                 ChkStartWithWindows.IsChecked = actual;
-                ChkStartWithWindows.IsEnabled = true;
+                if (actual != enable)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("OTIMIZAÇÃO", "O Windows não confirmou a alteração da inicialização com o Windows. O controle foi sincronizado com o estado real.");
+                    return;
+                }
                 ShowResult(actual ? "✅. Inicialização com Windows ativada." : "❌️ Inicialização com Windows desativada.");
             }
             catch (Exception ex)
             {
                 Logger.LogError("ChkStartWithWindows_Click", ex.Message);
+                bool actual = !enable;
+                try { actual = await Task.Run(TrayIconService.IsAutoStartEnabled); }
+                catch (Exception verifyEx) { Logger.LogWarning("ChkStartWithWindows_Click", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                if (IsLoaded) ChkStartWithWindows.IsChecked = actual;
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("OTIMIZAÇÃO", ex.Message);
             }
             finally
             {
+                ChkStartWithWindows.IsEnabled = true;
                 _isOptimizationOperation = false;
             }
         }
@@ -248,17 +301,44 @@ namespace KitLugia.GUI.Pages
             if (_isLoading)
             {
                 if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("OTIMIZAÇÃO", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
                 return;
             }
             bool enable = ChkTurboBoot.IsChecked == true;
+            ChkTurboBoot.IsEnabled = false;
             try
             {
-                await Task.Run(() => SystemTweaks.ToggleTurboBoot(enable));
+                bool actual = await Task.Run(() =>
+                {
+                    SystemTweaks.ToggleTurboBoot(enable);
+                    return SystemTweaks.IsTurboBootEnabled();
+                });
+                if (IsLoaded) ChkTurboBoot.IsChecked = actual;
+                if (actual != enable)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("OTIMIZAÇÃO", "O Windows não confirmou a alteração do Turbo Boot. O controle foi sincronizado com o estado real.");
+                    return;
+                }
                 var tray = GetTrayService();
-                if (tray != null) { tray.TurboBootEnabled = enable; tray.SaveSettings(); }
-                if (IsLoaded) ShowResult(enable ? "✅. Turbo Boot ativado." : "❌️ Turbo Boot desativado.");
+                await Task.Run(() =>
+                {
+                    if (tray != null) { tray.TurboBootEnabled = actual; tray.SaveSettings(); }
+                });
+                if (IsLoaded) ShowResult(actual ? "✅. Turbo Boot ativado." : "❌️ Turbo Boot desativado.");
             }
-            catch (Exception ex) { Logger.LogError("ChkTurboBoot_Click", ex.Message); }
+            catch (Exception ex)
+            {
+                Logger.LogError("ChkTurboBoot_Click", ex.Message);
+                bool actual = !enable;
+                try { actual = await Task.Run(SystemTweaks.IsTurboBootEnabled); }
+                catch (Exception verifyEx) { Logger.LogWarning("ChkTurboBoot_Click", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                if (IsLoaded) ChkTurboBoot.IsChecked = actual;
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("OTIMIZAÇÃO", ex.Message);
+            }
+            finally { ChkTurboBoot.IsEnabled = true; }
         }
 
         private async void ChkTurboShutdown_Click(object sender, RoutedEventArgs e)
@@ -266,8 +346,12 @@ namespace KitLugia.GUI.Pages
             if (_isLoading)
             {
                 if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("OTIMIZAÇÃO", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
                 return;
             }
+            bool enable = ChkTurboShutdown.IsChecked == true;
+            ChkTurboShutdown.IsEnabled = false;
             try
             {
                 bool actual = await Task.Run(() =>
@@ -275,15 +359,31 @@ namespace KitLugia.GUI.Pages
                     SystemTweaks.ToggleFastShutdown();
                     return SystemTweaks.IsFastShutdownEnabled();
                 });
-                var tray = GetTrayService();
-                if (tray != null) { tray.TurboShutdownEnabled = actual; tray.SaveSettings(); }
-                if (IsLoaded)
+                if (IsLoaded) ChkTurboShutdown.IsChecked = actual;
+                if (actual != enable)
                 {
-                    ChkTurboShutdown.IsChecked = actual;
-                    ShowResult(actual ? "✅. Turbo Shutdown ativado." : "❌️ Turbo Shutdown desativado.");
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError("OTIMIZAÇÃO", "O Windows não confirmou a alteração do Turbo Shutdown. O controle foi sincronizado com o estado real.");
+                    return;
                 }
+                var tray = GetTrayService();
+                await Task.Run(() =>
+                {
+                    if (tray != null) { tray.TurboShutdownEnabled = actual; tray.SaveSettings(); }
+                });
+                if (IsLoaded) ShowResult(actual ? "✅. Turbo Shutdown ativado." : "❌️ Turbo Shutdown desativado.");
             }
-            catch (Exception ex) { Logger.LogError("ChkTurboShutdown_Click", ex.Message); }
+            catch (Exception ex)
+            {
+                Logger.LogError("ChkTurboShutdown_Click", ex.Message);
+                bool actual = !enable;
+                try { actual = await Task.Run(SystemTweaks.IsFastShutdownEnabled); }
+                catch (Exception verifyEx) { Logger.LogWarning("ChkTurboShutdown_Click", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                if (IsLoaded) ChkTurboShutdown.IsChecked = actual;
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("OTIMIZAÇÃO", ex.Message);
+            }
+            finally { ChkTurboShutdown.IsEnabled = true; }
         }
 
         // "?"?"🔧 Tarefas de Manutenção "?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?"?

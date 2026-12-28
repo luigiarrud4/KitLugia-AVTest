@@ -17,6 +17,120 @@ namespace KitLugia.GUI
         // OnStartup seja re-executado ou janelas registrem os mesmos eventos.
         private static bool _globalHandlersRegistered;
 
+        // A sessao do Kit sobrevive ao fechamento da interface.
+        public KitLugia.GUI.Services.TrayIconService? TrayService { get; private set; }
+        private MainWindow? _mainWindow;
+        private System.Windows.Threading.DispatcherTimer? _trayHealthTimer;
+        private System.Threading.EventWaitHandle? _showWindowEvent;
+        private System.Threading.CancellationTokenSource? _showWindowCts;
+        private System.Threading.Tasks.Task? _showWindowTask;
+
+        public MainWindow EnsureMainWindow(bool show = true)
+        {
+            if (!Dispatcher.CheckAccess()) return Dispatcher.Invoke(() => EnsureMainWindow(show));
+            if (_mainWindow == null)
+            {
+                _mainWindow = new MainWindow();
+                MainWindow = _mainWindow;
+                _mainWindow.Closed += MainWindow_Closed;
+            }
+            if (show) _mainWindow.ShowAndActivateFromTray();
+            return _mainWindow;
+        }
+
+        private void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            if (sender is MainWindow closed && ReferenceEquals(_mainWindow, closed))
+            {
+                _mainWindow = null;
+                if (ReferenceEquals(MainWindow, closed)) MainWindow = null;
+                KitLugia.Core.Logger.Log("[LIFECYCLE] MainWindow descarregada; sessao e tray continuam ativos.");
+                // A janela e a arvore visual ja foram fechadas. Coleta agora, em idle,
+                // para devolver os objetos WPF e reduzir o working set sem afetar a UI.
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(() =>
+                {
+                    try
+                    {
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+                        KitLugia.GUI.MemoryHelper.TrimWorkingSet();
+                        KitLugia.Core.Logger.Log("[LIFECYCLE] Coleta da UI concluida.");
+                    }
+                    catch (Exception ex) { KitLugia.Core.Logger.LogError("MainWindow.UnloadGC", ex.Message); }
+                }));
+            }
+        }
+
+        private void InitializeTraySession()
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            TrayService ??= new KitLugia.GUI.Services.TrayIconService();
+            TrayService.OnOpenMainWindow += () => Dispatcher.BeginInvoke(new Action(() => EnsureMainWindow()));
+            TrayService.OnOpenSettings += () => Dispatcher.BeginInvoke(new Action(() => EnsureMainWindow().NavigateToPage(PageType.TraySettings)));
+            TrayService.OnOpenTaskManager += () => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try { var w = KitLugia.GUI.Windows.TaskManager.KitTaskManagerWindow.OpenOrActivate(null); w.Show(); }
+                catch (Exception ex) { KitLugia.Core.Logger.LogError("TrayTaskManager", ex.ToString()); }
+            }));
+            TrayService.OnNavigateTo += tag => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var window = EnsureMainWindow();
+                switch (tag)
+                {
+                    case "busca": window.FocusSearchFromTray(); break;
+                    case "diagnostico": window.NavigateToPage(PageType.Diagnostic); break;
+                    case "aplicativos": window.NavigateToPage(PageType.Apps); break;
+                    case "reparos": window.NavigateToPage(PageType.Repairs); break;
+                    case "tweaks": window.NavigateToPage(PageType.Tweaks); break;
+                    case "cfg_ram": window.NavigateToPage(PageType.TraySettings); break;
+                    case "cfg_kit": window.OpenKitSettingsFromTray(); break;
+                }
+            }));
+
+            try { TrayService.Initialize(); }
+            catch (Exception ex)
+            {
+                KitLugia.Core.Logger.LogError("Tray.Initialize", ex.ToString());
+                if (StartMinimized) EnsureMainWindow();
+            }
+
+            _trayHealthTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _trayHealthTimer.Tick += (_, _) =>
+            {
+                try { if (TrayService != null && !TrayService.IsTrayIconHealthy()) TrayService.RecoverTrayIcon(); }
+                catch (Exception ex) { KitLugia.Core.Logger.LogError("Tray.HealthCheck", ex.Message); }
+            };
+            _trayHealthTimer.Start();
+
+            // O sinal de segunda instancia pertence a sessao, nao a janela. Funciona tambem
+            // quando o Kit iniciou com --tray ou depois que o X descarregou a UI.
+            try
+            {
+                _showWindowEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, "Local\\KitLugia_ShowWindow");
+                _showWindowCts = new System.Threading.CancellationTokenSource();
+                var token = _showWindowCts.Token;
+                _showWindowTask = Task.Run(() =>
+                {
+                    var waits = new System.Threading.WaitHandle[] { _showWindowEvent, token.WaitHandle };
+                    while (!token.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            int signaled = System.Threading.WaitHandle.WaitAny(waits);
+                            if (signaled == 1) break;
+                            if (signaled == 0 && !token.IsCancellationRequested) Dispatcher.BeginInvoke(new Action(() => EnsureMainWindow()));
+                        }
+                        catch (Exception ex) { KitLugia.Core.Logger.LogError("ShowWindowMonitor", ex.Message); }
+                    }
+                }, token);
+            }
+            catch (Exception ex) { KitLugia.Core.Logger.LogError("ShowWindowMonitor.Start", ex.ToString()); }
+
+            try { KitLugia.GUI.Services.AggressiveMemoryCleaner.StartIntelligentMonitoring(30, KitLugia.GUI.Services.TrayIconService.GetKitMemoryLimitStatic()); }
+            catch (Exception ex) { KitLugia.Core.Logger.LogError("MemoryCleaner.Start", ex.Message); }
+        }
+
         /// <summary>
         /// Crash-proofing GLOBAL: nenhuma exceção de UI (qualquer janela/página/timer)
         /// pode derrubar o app inteiro. Um tick de timer que lança dentro do Kit
@@ -114,6 +228,10 @@ namespace KitLugia.GUI
         {
             RegisterGlobalExceptionHandlers();
 
+            // Corrige o Aero Peek legado no primeiro startup em que o valor do usuário
+            // estiver explicitamente desativado. O ajuste não depende da janela/tray.
+            KitLugia.Core.SystemTweaks.EnsureAeroPeekEnabled();
+
             // Easter egg estilo YouTube: digitar "awesome" em qualquer campo de texto do
             // Kit deixa as bordas de todas as janelas piscando em arco-íris.
             KitLugia.GUI.Services.EasterEggManager.Start();
@@ -141,7 +259,10 @@ namespace KitLugia.GUI
             if (e.Args.Length > 0)
             {
                 KitLugia.Core.Logger.Log($"Argumentos recebidos: {string.Join(", ", e.Args)}");
-                StartMinimized = e.Args.Contains("--tray");
+                StartMinimized = StartMinimized || e.Args.Any(arg =>
+                    arg.Equals("--tray", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("-tray", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
                 KitLugia.Core.Logger.Log($"StartMinimized: {StartMinimized}");
             }
 
@@ -167,7 +288,8 @@ namespace KitLugia.GUI
                 string targetPath = isTakeOwn ? takeOwnPath! : unlockPath!;
                 KitLugia.Core.Logger.Log($"[FILE OPS] Modo {(isTakeOwn ? "takeown" : "unlock")} ativado: {targetPath}");
                 base.OnStartup(e);
-                // IPC ainda precisa escutar mesmo no cold-start
+                // IPC e tray pertencem ? sess?o, inclusive no cold-start de file-op.
+                InitializeTraySession();
                 KitLugia.GUI.Services.UnlockIpcServer.Start();
                 _ = Task.Run(() =>
                 {
@@ -177,8 +299,7 @@ namespace KitLugia.GUI
                     KitLugia.Core.SystemTweaks.ReapplyContextMenuPrefs();
                 });
                 // Cria MainWindow mas já navega pra aba correta antes de Show
-                var mwEarly = new MainWindow();
-                if (!StartMinimized) mwEarly.Show();
+                var mwEarly = EnsureMainWindow(show: true);
                 // Aguarda a janela carregar e navega
                 _ = Task.Run(async () =>
                 {
@@ -204,9 +325,18 @@ namespace KitLugia.GUI
             }
 
             base.OnStartup(e);
+            InitializeTraySession();
 
             // Start IPC server to receive --unlock/--takeown commands from other instances
             KitLugia.GUI.Services.UnlockIpcServer.Start();
+
+            // Auto-start: reconcilia Registry Run + Task Scheduler com o executável atual.
+            // Regressão v2.0.69 (commit 6f70c45): esta chamada foi removida de App.OnStartup
+            // e ficou só dentro do MainWindow, atrás de IsTrayEnabledStatic() — se o tray
+            // não inicializasse ou a preferência antiga IsTrayEnabled estivesse 0, o
+            // auto-start nunca era garantido. Mantido aqui, uma única vez por arranque,
+            // antes de qualquer inicialização pesada da janela.
+            _ = Task.Run(() => KitLugia.GUI.Services.TrayIconService.EnsureAutoStartMethods());
 
             // Sempre verifica .NET Desktop Runtime e oferece instalação direta (sem abrir site) — prompt inline
             _ = Task.Run(async () =>
@@ -241,13 +371,23 @@ namespace KitLugia.GUI
                 KitLugia.Core.SystemTweaks.ReapplyContextMenuPrefs();
             });
 
-            var mainWindow = new MainWindow();
-            
-            // Só exibe a janela principal se não tiver o argumento --tray
-            if (!StartMinimized)
-            {
-                mainWindow.Show();
-            }
+            // No modo --tray, a sessao inicia sem construir a arvore visual WPF.
+            if (!StartMinimized) EnsureMainWindow(show: true);
+            else KitLugia.Core.Logger.Log("[LIFECYCLE] Startup --tray: MainWindow nao foi construida.");
+        }
+
+        protected override void OnExit(ExitEventArgs e)
+        {
+            try { _trayHealthTimer?.Stop(); _trayHealthTimer = null; } catch { }
+            try { _showWindowCts?.Cancel(); } catch { }
+            try { _showWindowEvent?.Dispose(); _showWindowEvent = null; } catch { }
+            try { _showWindowCts?.Dispose(); _showWindowCts = null; } catch { }
+            try { KitLugia.GUI.Services.UnlockIpcServer.Stop(); } catch { }
+            try { TrayService?.SaveProcessLimits(); } catch { }
+            try { TrayService?.Dispose(); } catch (Exception ex) { KitLugia.Core.Logger.LogError("App.TrayDispose", ex.ToString()); }
+            TrayService = null;
+            try { KitLugia.GUI.Services.AggressiveMemoryCleaner.StopIntelligentMonitoring(); } catch { }
+            base.OnExit(e);
         }
 
         private async void OpenForceStopUnlock(string path)

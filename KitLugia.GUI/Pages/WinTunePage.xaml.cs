@@ -3,14 +3,20 @@ using System.Windows.Controls;
 using KitLugia.Core;
 using System.Threading.Tasks;
 
-// Resolve ambiguidade de MessageBox
+// Resolve ambiguidades de MessageBox/Application (System.Windows.Forms tambem referenciado)
 using MessageBox = System.Windows.MessageBox;
+using Application = System.Windows.Application;
 
 namespace KitLugia.GUI.Pages
 {
     public partial class WinTunePage : Page
     {
         private bool _isWinTuneOperation;
+        // true somente apos a 1a leitura real terminar com sucesso; bloqueia cliques
+        // durante a carga para nao gravar sobre estados desconhecidos.
+        private bool _loadCompleted;
+        // Leitura real de cada toggle (mesma funcao usada na carga e na relevura).
+        private readonly Dictionary<System.Windows.Controls.CheckBox, Func<bool>> _toggleReaders = new();
 
         public WinTunePage()
         {
@@ -37,6 +43,7 @@ namespace KitLugia.GUI.Pages
         {
             if (_isWinTuneOperation) return;
             _isWinTuneOperation = true;
+            _loadCompleted = false;
             try
             {
                 await LoadCurrentStatus();
@@ -51,792 +58,1126 @@ namespace KitLugia.GUI.Pages
             }
         }
 
+        // Aplica fora da UI, rele o estado real e so mantem o switch ligado quando o
+        // Windows confirma o valor solicitado; senao sincroniza com a realidade e avisa.
+        private async Task ApplyVerifiedToggleAsync(System.Windows.Controls.CheckBox checkBox, Action<bool> apply)
+        {
+            if (!_loadCompleted)
+            {
+                RejectWhileLoading(checkBox);
+                return;
+            }
+            bool requested = checkBox.IsChecked == true;
+            string title = checkBox.Name.StartsWith("Chk", StringComparison.Ordinal) ? checkBox.Name[3..] : checkBox.Name;
+            checkBox.IsEnabled = false;
+            try
+            {
+                await Task.Run(() => apply(requested));
+                bool actual = await Task.Run(() => _toggleReaders.TryGetValue(checkBox, out var read) && read());
+                checkBox.IsChecked = actual;
+                if (actual != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(title, "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(title, ex.Message);
+                checkBox.IsChecked = await ReadActualStateAsync(checkBox, !requested);
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError(title, ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
+            }
+        }
+
+        // Releitura protegida para blocos catch de async void: nao deixa excecao escapar ao Dispatcher.
+        private async Task<bool> ReadActualStateAsync(System.Windows.Controls.CheckBox checkBox, bool fallback)
+        {
+            try
+            {
+                if (_toggleReaders.TryGetValue(checkBox, out var read))
+                    return await Task.Run(read);
+            }
+            catch (Exception verifyEx)
+            {
+                Logger.LogWarning("Verificação", $"Falha ao reler estado após erro: {verifyEx.Message}");
+            }
+            return fallback;
+        }
+
+        private void RejectWhileLoading(object sender)
+        {
+            if (sender is System.Windows.Controls.CheckBox cb)
+                cb.IsChecked = !(cb.IsChecked == true);
+            if (Application.Current.MainWindow is MainWindow mw)
+                mw.ShowError("WIN TUNE", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+        }
+
         // === HANDLERS DE TOGGLE (funcionam na hora) ===
 
-        private void ChkDisableGameBar_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableGameBar_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableGameBar.IsChecked == true)
-                SystemTweaks.DisableGameBar();
-            else
-                SystemTweaks.EnableGameBar();
+            await ApplyVerifiedToggleAsync(ChkDisableGameBar, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableGameBar();
+                else
+                    SystemTweaks.EnableGameBar();
+            });
         }
 
-        private void ChkAutoEndTasks_Click(object sender, RoutedEventArgs e)
+        private async void ChkAutoEndTasks_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkAutoEndTasks.IsChecked == true)
-                SystemTweaks.EnableAutoEndTasks();
-            else
-                SystemTweaks.DisableAutoEndTasks();
+            await ApplyVerifiedToggleAsync(ChkAutoEndTasks, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableAutoEndTasks();
+                else
+                    SystemTweaks.DisableAutoEndTasks();
+            });
         }
 
-        private void ChkDisableAeDebug_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAeDebug_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAeDebug.IsChecked == true)
-                SystemTweaks.DisableAeDebug();
-            else
-                SystemTweaks.EnableAeDebug();
+            await ApplyVerifiedToggleAsync(ChkDisableAeDebug, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAeDebug();
+                else
+                    SystemTweaks.EnableAeDebug();
+            });
         }
 
-        private void ChkDisableAnimationEffectMaxMin_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAnimationEffectMaxMin_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAnimationEffectMaxMin.IsChecked == true)
-                SystemTweaks.DisableAnimationEffectMaxMin();
-            else
-                SystemTweaks.EnableAnimationEffectMaxMin();
+            await ApplyVerifiedToggleAsync(ChkDisableAnimationEffectMaxMin, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAnimationEffectMaxMin();
+                else
+                    SystemTweaks.EnableAnimationEffectMaxMin();
+            });
         }
 
-        private void ChkDisableAutoDefragIdle_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoDefragIdle_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAutoDefragIdle.IsChecked == true)
-                SystemTweaks.DisableAutoDefragIdle();
-            else
-                SystemTweaks.EnableAutoDefragIdle();
+            await ApplyVerifiedToggleAsync(ChkDisableAutoDefragIdle, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAutoDefragIdle();
+                else
+                    SystemTweaks.EnableAutoDefragIdle();
+            });
         }
 
-        private void ChkDisableBackgroundApps_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableBackgroundApps_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableBackgroundApps.IsChecked == true)
-                SystemTweaks.DisableBackgroundApps();
-            else
-                SystemTweaks.EnableBackgroundApps();
+            await ApplyVerifiedToggleAsync(ChkDisableBackgroundApps, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableBackgroundApps();
+                else
+                    SystemTweaks.EnableBackgroundApps();
+            });
         }
 
-        private void ChkDisableBootOptimize_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableBootOptimize_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableBootOptimize.IsChecked == true)
-                SystemTweaks.DisableBootOptimize();
-            else
-                SystemTweaks.EnableBootOptimize();
+            await ApplyVerifiedToggleAsync(ChkDisableBootOptimize, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableBootOptimize();
+                else
+                    SystemTweaks.EnableBootOptimize();
+            });
         }
 
-        private void ChkDisableCustomInking_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableCustomInking_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableCustomInking.IsChecked == true)
-                SystemTweaks.DisableCustomInking();
-            else
-                SystemTweaks.EnableCustomInking();
+            await ApplyVerifiedToggleAsync(ChkDisableCustomInking, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableCustomInking();
+                else
+                    SystemTweaks.EnableCustomInking();
+            });
         }
 
-        private void ChkDisableCrashAutoReboot_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableCrashAutoReboot_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableCrashAutoReboot.IsChecked == true)
-                SystemTweaks.DisableCrashAutoReboot();
-            else
-                SystemTweaks.EnableCrashAutoReboot();
+            await ApplyVerifiedToggleAsync(ChkDisableCrashAutoReboot, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableCrashAutoReboot();
+                else
+                    SystemTweaks.EnableCrashAutoReboot();
+            });
         }
 
-        private void ChkDisableErrorReporting_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableErrorReporting_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableErrorReporting.IsChecked == true)
-                SystemTweaks.DisableErrorReporting();
-            else
-                SystemTweaks.EnableErrorReporting();
+            await ApplyVerifiedToggleAsync(ChkDisableErrorReporting, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableErrorReporting();
+                else
+                    SystemTweaks.EnableErrorReporting();
+            });
         }
 
-        private void ChkDisableGoogleUpdateTask_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableGoogleUpdateTask_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableGoogleUpdateTask.IsChecked == true)
-                SystemTweaks.DisableGoogleUpdateTask();
-            else
-                SystemTweaks.EnableGoogleUpdateTask();
+            await ApplyVerifiedToggleAsync(ChkDisableGoogleUpdateTask, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableGoogleUpdateTask();
+                else
+                    SystemTweaks.EnableGoogleUpdateTask();
+            });
         }
 
-        private void ChkDisableLockScreen_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableLockScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableLockScreen.IsChecked == true)
-                SystemTweaks.DisableLockScreen();
-            else
-                SystemTweaks.EnableLockScreen();
+            await ApplyVerifiedToggleAsync(ChkDisableLockScreen, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableLockScreen();
+                else
+                    SystemTweaks.EnableLockScreen();
+            });
         }
 
-        private void ChkDisableLowDiskSpaceChecks_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableLowDiskSpaceChecks_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableLowDiskSpaceChecks.IsChecked == true)
-                SystemTweaks.DisableLowDiskSpaceChecks();
-            else
-                SystemTweaks.EnableLowDiskSpaceChecks();
+            await ApplyVerifiedToggleAsync(ChkDisableLowDiskSpaceChecks, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableLowDiskSpaceChecks();
+                else
+                    SystemTweaks.EnableLowDiskSpaceChecks();
+            });
         }
 
-        private void ChkDisableMemoryPagination_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMemoryPagination_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableMemoryPagination.IsChecked == true)
-                SystemTweaks.DisableMemoryPagination();
-            else
-                SystemTweaks.EnableMemoryPagination();
+            await ApplyVerifiedToggleAsync(ChkDisableMemoryPagination, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableMemoryPagination();
+                else
+                    SystemTweaks.EnableMemoryPagination();
+            });
         }
 
-        private void ChkDisableMenuShowDelay_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMenuShowDelay_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableMenuShowDelay.IsChecked == true)
-                SystemTweaks.DisableMenuShowDelay();
-            else
-                SystemTweaks.EnableMenuShowDelay();
+            await ApplyVerifiedToggleAsync(ChkDisableMenuShowDelay, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableMenuShowDelay();
+                else
+                    SystemTweaks.EnableMenuShowDelay();
+            });
         }
 
-        private void ChkDisableMicrosoftEdgeUpdateTask_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMicrosoftEdgeUpdateTask_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableMicrosoftEdgeUpdateTask.IsChecked == true)
-                SystemTweaks.DisableMicrosoftEdgeUpdateTask();
-            else
-                SystemTweaks.EnableMicrosoftEdgeUpdateTask();
+            await ApplyVerifiedToggleAsync(ChkDisableMicrosoftEdgeUpdateTask, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableMicrosoftEdgeUpdateTask();
+                else
+                    SystemTweaks.EnableMicrosoftEdgeUpdateTask();
+            });
         }
 
-        private void ChkDisablePrefetchParameters_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisablePrefetchParameters_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisablePrefetchParameters.IsChecked == true)
-                SystemTweaks.DisablePrefetchParameters();
-            else
-                SystemTweaks.EnablePrefetchParameters();
+            await ApplyVerifiedToggleAsync(ChkDisablePrefetchParameters, active =>
+            {
+                if (active)
+                    SystemTweaks.DisablePrefetchParameters();
+                else
+                    SystemTweaks.EnablePrefetchParameters();
+            });
         }
 
-        private void ChkDisableScheduledDefrag_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableScheduledDefrag_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableScheduledDefrag.IsChecked == true)
-                SystemTweaks.DisableScheduledDefrag();
-            else
-                SystemTweaks.EnableScheduledDefrag();
+            await ApplyVerifiedToggleAsync(ChkDisableScheduledDefrag, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableScheduledDefrag();
+                else
+                    SystemTweaks.EnableScheduledDefrag();
+            });
         }
 
-        private void ChkDisableShortcutText_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableShortcutText_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableShortcutText.IsChecked == true)
-                SystemTweaks.DisableShortcutText();
-            else
-                SystemTweaks.EnableShortcutText();
+            await ApplyVerifiedToggleAsync(ChkDisableShortcutText, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableShortcutText();
+                else
+                    SystemTweaks.EnableShortcutText();
+            });
         }
 
-        private void ChkIoPageLockLimit_Click(object sender, RoutedEventArgs e)
+        private async void ChkIoPageLockLimit_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkIoPageLockLimit.IsChecked == true)
-                SystemTweaks.EnableIoPageLockLimit();
-            else
-                SystemTweaks.DisableIoPageLockLimit();
+            await ApplyVerifiedToggleAsync(ChkIoPageLockLimit, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableIoPageLockLimit();
+                else
+                    SystemTweaks.DisableIoPageLockLimit();
+            });
         }
 
-        private void ChkLinkResolveIgnoreLinkInfo_Click(object sender, RoutedEventArgs e)
+        private async void ChkLinkResolveIgnoreLinkInfo_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkLinkResolveIgnoreLinkInfo.IsChecked == true)
-                SystemTweaks.EnableLinkResolveIgnoreLinkInfo();
-            else
-                SystemTweaks.DisableLinkResolveIgnoreLinkInfo();
+            await ApplyVerifiedToggleAsync(ChkLinkResolveIgnoreLinkInfo, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableLinkResolveIgnoreLinkInfo();
+                else
+                    SystemTweaks.DisableLinkResolveIgnoreLinkInfo();
+            });
         }
 
-        private void ChkMouseHoverTime_Click(object sender, RoutedEventArgs e)
+        private async void ChkMouseHoverTime_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkMouseHoverTime.IsChecked == true)
-                SystemTweaks.EnableMouseHoverTime();
-            else
-                SystemTweaks.DisableMouseHoverTime();
+            await ApplyVerifiedToggleAsync(ChkMouseHoverTime, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableMouseHoverTime();
+                else
+                    SystemTweaks.DisableMouseHoverTime();
+            });
         }
 
-        private void ChkNoInternetOpenWith_Click(object sender, RoutedEventArgs e)
+        private async void ChkNoInternetOpenWith_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkNoInternetOpenWith.IsChecked == true)
-                SystemTweaks.EnableNoInternetOpenWith();
-            else
-                SystemTweaks.DisableNoInternetOpenWith();
+            await ApplyVerifiedToggleAsync(ChkNoInternetOpenWith, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableNoInternetOpenWith();
+                else
+                    SystemTweaks.DisableNoInternetOpenWith();
+            });
         }
 
-        private void ChkNoResolveSearch_Click(object sender, RoutedEventArgs e)
+        private async void ChkNoResolveSearch_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkNoResolveSearch.IsChecked == true)
-                SystemTweaks.EnableNoResolveSearch();
-            else
-                SystemTweaks.DisableNoResolveSearch();
+            await ApplyVerifiedToggleAsync(ChkNoResolveSearch, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableNoResolveSearch();
+                else
+                    SystemTweaks.DisableNoResolveSearch();
+            });
         }
 
-        private void ChkNoResolveTrack_Click(object sender, RoutedEventArgs e)
+        private async void ChkNoResolveTrack_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkNoResolveTrack.IsChecked == true)
-                SystemTweaks.EnableNoResolveTrack();
-            else
-                SystemTweaks.DisableNoResolveTrack();
+            await ApplyVerifiedToggleAsync(ChkNoResolveTrack, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableNoResolveTrack();
+                else
+                    SystemTweaks.DisableNoResolveTrack();
+            });
         }
 
-        private void ChkNumLockonStartup_Click(object sender, RoutedEventArgs e)
+        private async void ChkNumLockonStartup_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkNumLockonStartup.IsChecked == true)
-                SystemTweaks.EnableNumLockonStartup();
-            else
-                SystemTweaks.DisableNumLockonStartup();
+            await ApplyVerifiedToggleAsync(ChkNumLockonStartup, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableNumLockonStartup();
+                else
+                    SystemTweaks.DisableNumLockonStartup();
+            });
         }
 
-        private void ChkOptimizeNetworkTransfer_Click(object sender, RoutedEventArgs e)
+        private async void ChkOptimizeNetworkTransfer_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkOptimizeNetworkTransfer.IsChecked == true)
-                SystemTweaks.EnableOptimizeNetworkTransfer();
-            else
-                SystemTweaks.DisableOptimizeNetworkTransfer();
+            await ApplyVerifiedToggleAsync(ChkOptimizeNetworkTransfer, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableOptimizeNetworkTransfer();
+                else
+                    SystemTweaks.DisableOptimizeNetworkTransfer();
+            });
         }
 
-        private void ChkOptimizeProcessorPerformance_Click(object sender, RoutedEventArgs e)
+        private async void ChkOptimizeProcessorPerformance_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkOptimizeProcessorPerformance.IsChecked == true)
-                SystemTweaks.EnableOptimizeProcessorPerformance();
-            else
-                SystemTweaks.DisableOptimizeProcessorPerformance();
+            await ApplyVerifiedToggleAsync(ChkOptimizeProcessorPerformance, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableOptimizeProcessorPerformance();
+                else
+                    SystemTweaks.DisableOptimizeProcessorPerformance();
+            });
         }
 
-        private void ChkOptimizeRefreshPolicy_Click(object sender, RoutedEventArgs e)
+        private async void ChkOptimizeRefreshPolicy_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkOptimizeRefreshPolicy.IsChecked == true)
-                SystemTweaks.EnableOptimizeRefreshPolicy();
-            else
-                SystemTweaks.DisableOptimizeRefreshPolicy();
+            await ApplyVerifiedToggleAsync(ChkOptimizeRefreshPolicy, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableOptimizeRefreshPolicy();
+                else
+                    SystemTweaks.DisableOptimizeRefreshPolicy();
+            });
         }
 
-        private void ChkShutdownAcceleration_Click(object sender, RoutedEventArgs e)
+        private async void ChkShutdownAcceleration_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkShutdownAcceleration.IsChecked == true)
-                SystemTweaks.EnableShutdownAcceleration();
-            else
-                SystemTweaks.DisableShutdownAcceleration();
+            await ApplyVerifiedToggleAsync(ChkShutdownAcceleration, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableShutdownAcceleration();
+                else
+                    SystemTweaks.DisableShutdownAcceleration();
+            });
         }
 
-        private void ChkSnippingPrintScreen_Click(object sender, RoutedEventArgs e)
+        private async void ChkSnippingPrintScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkSnippingPrintScreen.IsChecked == true)
-                SystemTweaks.EnableSnippingPrintScreen();
-            else
-                SystemTweaks.DisableSnippingPrintScreen();
+            await ApplyVerifiedToggleAsync(ChkSnippingPrintScreen, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableSnippingPrintScreen();
+                else
+                    SystemTweaks.DisableSnippingPrintScreen();
+            });
         }
 
         // PRIVACY
-        private void ChkDisableWebSearch_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWebSearch_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableWebSearch.IsChecked == true)
-                SystemTweaks.DisableWebSearch();
-            else
-                SystemTweaks.EnableWebSearch();
+            await ApplyVerifiedToggleAsync(ChkDisableWebSearch, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableWebSearch();
+                else
+                    SystemTweaks.EnableWebSearch();
+            });
         }
 
-        private void ChkDisableMSACloudSearch_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMSACloudSearch_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableMSACloudSearch.IsChecked == true)
-                SystemTweaks.DisableMSACloudSearch();
-            else
-                SystemTweaks.EnableMSACloudSearch();
+            await ApplyVerifiedToggleAsync(ChkDisableMSACloudSearch, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableMSACloudSearch();
+                else
+                    SystemTweaks.EnableMSACloudSearch();
+            });
         }
 
-        private void ChkDisableAADCloudSearch_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAADCloudSearch_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAADCloudSearch.IsChecked == true)
-                SystemTweaks.DisableAADCloudSearch();
-            else
-                SystemTweaks.EnableAADCloudSearch();
+            await ApplyVerifiedToggleAsync(ChkDisableAADCloudSearch, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAADCloudSearch();
+                else
+                    SystemTweaks.EnableAADCloudSearch();
+            });
         }
 
-        private void ChkDisableDeviceSearchHistory_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableDeviceSearchHistory_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableDeviceSearchHistory.IsChecked == true)
-                SystemTweaks.DisableDeviceSearchHistory();
-            else
-                SystemTweaks.EnableDeviceSearchHistory();
+            await ApplyVerifiedToggleAsync(ChkDisableDeviceSearchHistory, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableDeviceSearchHistory();
+                else
+                    SystemTweaks.EnableDeviceSearchHistory();
+            });
         }
 
-        private void ChkDisableDiagTrack_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableDiagTrack_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableDiagTrack.IsChecked == true)
-                SystemTweaks.DisableDiagTrack();
-            else
-                SystemTweaks.EnableDiagTrack();
+            await ApplyVerifiedToggleAsync(ChkDisableDiagTrack, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableDiagTrack();
+                else
+                    SystemTweaks.EnableDiagTrack();
+            });
         }
 
-        private void ChkDiagnosticDataOff_Click(object sender, RoutedEventArgs e)
+        private async void ChkDiagnosticDataOff_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDiagnosticDataOff.IsChecked == true)
-                SystemTweaks.DiagnosticDataOff();
-            else
-                SystemTweaks.DiagnosticDataOn();
+            await ApplyVerifiedToggleAsync(ChkDiagnosticDataOff, active =>
+            {
+                if (active)
+                    SystemTweaks.DiagnosticDataOff();
+                else
+                    SystemTweaks.DiagnosticDataOn();
+            });
         }
 
-        private void ChkDisableAdsOnLockScreen_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAdsOnLockScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAdsOnLockScreen.IsChecked == true)
-                SystemTweaks.DisableAdsOnLockScreen();
-            else
-                SystemTweaks.EnableAdsOnLockScreen();
+            await ApplyVerifiedToggleAsync(ChkDisableAdsOnLockScreen, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAdsOnLockScreen();
+                else
+                    SystemTweaks.EnableAdsOnLockScreen();
+            });
         }
 
-        private void ChkDisableAutoInstallationApps_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoInstallationApps_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAutoInstallationApps.IsChecked == true)
-                SystemTweaks.DisableAutoInstallationApps();
-            else
-                SystemTweaks.EnableAutoInstallationApps();
+            await ApplyVerifiedToggleAsync(ChkDisableAutoInstallationApps, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAutoInstallationApps();
+                else
+                    SystemTweaks.EnableAutoInstallationApps();
+            });
         }
 
-        private void ChkDisableAutoplay_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoplay_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAutoplay.IsChecked == true)
-                SystemTweaks.DisableAutoplay();
-            else
-                SystemTweaks.EnableAutoplay();
+            await ApplyVerifiedToggleAsync(ChkDisableAutoplay, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAutoplay();
+                else
+                    SystemTweaks.EnableAutoplay();
+            });
         }
 
-        private void ChkDisableVBSCodeIntegrity_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableVBSCodeIntegrity_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableVBSCodeIntegrity.IsChecked == true)
-                SystemTweaks.DisableVBSCodeIntegrity();
-            else
-                SystemTweaks.EnableVBSCodeIntegrity();
+            await ApplyVerifiedToggleAsync(ChkDisableVBSCodeIntegrity, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableVBSCodeIntegrity();
+                else
+                    SystemTweaks.EnableVBSCodeIntegrity();
+            });
         }
 
-        private void ChkDisableOfferSuggestions_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableOfferSuggestions_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableOfferSuggestions.IsChecked == true)
-                SystemTweaks.DisableOfferSuggestions();
-            else
-                SystemTweaks.EnableOfferSuggestions();
+            await ApplyVerifiedToggleAsync(ChkDisableOfferSuggestions, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableOfferSuggestions();
+                else
+                    SystemTweaks.EnableOfferSuggestions();
+            });
         }
 
-        private void ChkDisablePersonalizedAdsStoreApps_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisablePersonalizedAdsStoreApps_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisablePersonalizedAdsStoreApps.IsChecked == true)
-                SystemTweaks.DisablePersonalizedAdsStoreApps();
-            else
-                SystemTweaks.EnablePersonalizedAdsStoreApps();
+            await ApplyVerifiedToggleAsync(ChkDisablePersonalizedAdsStoreApps, active =>
+            {
+                if (active)
+                    SystemTweaks.DisablePersonalizedAdsStoreApps();
+                else
+                    SystemTweaks.EnablePersonalizedAdsStoreApps();
+            });
         }
 
-        private void ChkDisableRemoteRegAccess_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableRemoteRegAccess_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableRemoteRegAccess.IsChecked == true)
-                SystemTweaks.DisableRemoteRegAccess();
-            else
-                SystemTweaks.EnableRemoteRegAccess();
+            await ApplyVerifiedToggleAsync(ChkDisableRemoteRegAccess, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableRemoteRegAccess();
+                else
+                    SystemTweaks.EnableRemoteRegAccess();
+            });
         }
 
-        private void ChkDisableSettingsAppSuggestions_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSettingsAppSuggestions_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableSettingsAppSuggestions.IsChecked == true)
-                SystemTweaks.DisableSettingsAppSuggestions();
-            else
-                SystemTweaks.EnableSettingsAppSuggestions();
+            await ApplyVerifiedToggleAsync(ChkDisableSettingsAppSuggestions, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableSettingsAppSuggestions();
+                else
+                    SystemTweaks.EnableSettingsAppSuggestions();
+            });
         }
 
-        private void ChkDisableTailoredExperiences_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableTailoredExperiences_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableTailoredExperiences.IsChecked == true)
-                SystemTweaks.DisableTailoredExperiences();
-            else
-                SystemTweaks.EnableTailoredExperiences();
+            await ApplyVerifiedToggleAsync(ChkDisableTailoredExperiences, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableTailoredExperiences();
+                else
+                    SystemTweaks.EnableTailoredExperiences();
+            });
         }
 
-        private void ChkDisableTipsAndSuggestions_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableTipsAndSuggestions_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableTipsAndSuggestions.IsChecked == true)
-                SystemTweaks.DisableTipsAndSuggestions();
-            else
-                SystemTweaks.EnableTipsAndSuggestions();
+            await ApplyVerifiedToggleAsync(ChkDisableTipsAndSuggestions, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableTipsAndSuggestions();
+                else
+                    SystemTweaks.EnableTipsAndSuggestions();
+            });
         }
 
-        private void ChkDisableWCE_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWCE_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableWCE.IsChecked == true)
-                SystemTweaks.DisableWCE();
-            else
-                SystemTweaks.EnableWCE();
+            await ApplyVerifiedToggleAsync(ChkDisableWCE, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableWCE();
+                else
+                    SystemTweaks.EnableWCE();
+            });
         }
 
-        private void ChkDisableVisualStudioTelemetry_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableVisualStudioTelemetry_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableVisualStudioTelemetry.IsChecked == true)
-                SystemTweaks.DisableVisualStudioTelemetry();
-            else
-                SystemTweaks.EnableVisualStudioTelemetry();
+            await ApplyVerifiedToggleAsync(ChkDisableVisualStudioTelemetry, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableVisualStudioTelemetry();
+                else
+                    SystemTweaks.EnableVisualStudioTelemetry();
+            });
         }
 
-        private void ChkDisableWindowsFeedback_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWindowsFeedback_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableWindowsFeedback.IsChecked == true)
-                SystemTweaks.DisableWindowsFeedback();
-            else
-                SystemTweaks.EnableWindowsFeedback();
+            await ApplyVerifiedToggleAsync(ChkDisableWindowsFeedback, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableWindowsFeedback();
+                else
+                    SystemTweaks.EnableWindowsFeedback();
+            });
         }
 
         // EXPLORER
-        private void ChkDisableAutoSuggest_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoSuggest_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAutoSuggest.IsChecked == true)
-                SystemTweaks.DisableAutoSuggest();
-            else
-                SystemTweaks.EnableAutoSuggest();
+            await ApplyVerifiedToggleAsync(ChkDisableAutoSuggest, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAutoSuggest();
+                else
+                    SystemTweaks.EnableAutoSuggest();
+            });
         }
 
-        private void ChkDisableAppendCompletion_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAppendCompletion_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAppendCompletion.IsChecked == true)
-                SystemTweaks.DisableAppendCompletion();
-            else
-                SystemTweaks.EnableAppendCompletion();
+            await ApplyVerifiedToggleAsync(ChkDisableAppendCompletion, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAppendCompletion();
+                else
+                    SystemTweaks.EnableAppendCompletion();
+            });
         }
 
-        private void ChkShowExtensions_Click(object sender, RoutedEventArgs e)
+        private async void ChkShowExtensions_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkShowExtensions.IsChecked == true)
-                SystemTweaks.ShowExtensions();
-            else
-                SystemTweaks.HideExtensions();
+            await ApplyVerifiedToggleAsync(ChkShowExtensions, active =>
+            {
+                if (active)
+                    SystemTweaks.ShowExtensions();
+                else
+                    SystemTweaks.HideExtensions();
+            });
         }
 
-        private void ChkShowHidden_Click(object sender, RoutedEventArgs e)
+        private async void ChkShowHidden_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkShowHidden.IsChecked == true)
-                SystemTweaks.ShowHidden();
-            else
-                SystemTweaks.HideHidden();
+            await ApplyVerifiedToggleAsync(ChkShowHidden, active =>
+            {
+                if (active)
+                    SystemTweaks.ShowHidden();
+                else
+                    SystemTweaks.HideHidden();
+            });
         }
 
-        private void ChkShowHiddenSystem_Click(object sender, RoutedEventArgs e)
+        private async void ChkShowHiddenSystem_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkShowHiddenSystem.IsChecked == true)
-                SystemTweaks.ShowHiddenSystem();
-            else
-                SystemTweaks.HideHiddenSystem();
+            await ApplyVerifiedToggleAsync(ChkShowHiddenSystem, active =>
+            {
+                if (active)
+                    SystemTweaks.ShowHiddenSystem();
+                else
+                    SystemTweaks.HideHiddenSystem();
+            });
         }
 
-        private void ChkShowThisPC_Click(object sender, RoutedEventArgs e)
+        private async void ChkShowThisPC_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkShowThisPC.IsChecked == true)
-                SystemTweaks.ShowThisPC();
-            else
-                SystemTweaks.HideThisPC();
+            await ApplyVerifiedToggleAsync(ChkShowThisPC, active =>
+            {
+                if (active)
+                    SystemTweaks.ShowThisPC();
+                else
+                    SystemTweaks.HideThisPC();
+            });
         }
 
-        private void ChkOpenFileExplorerThisPC_Click(object sender, RoutedEventArgs e)
+        private async void ChkOpenFileExplorerThisPC_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkOpenFileExplorerThisPC.IsChecked == true)
-                SystemTweaks.OpenFileExplorerThisPC();
-            else
-                SystemTweaks.DisableOpenFileExplorerThisPC();
+            await ApplyVerifiedToggleAsync(ChkOpenFileExplorerThisPC, active =>
+            {
+                if (active)
+                    SystemTweaks.OpenFileExplorerThisPC();
+                else
+                    SystemTweaks.DisableOpenFileExplorerThisPC();
+            });
         }
 
-        private void ChkIncreaseIconCache_Click(object sender, RoutedEventArgs e)
+        private async void ChkIncreaseIconCache_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkIncreaseIconCache.IsChecked == true)
-                SystemTweaks.IncreaseIconCache();
-            else
-                SystemTweaks.ResetIconCache();
+            await ApplyVerifiedToggleAsync(ChkIncreaseIconCache, active =>
+            {
+                if (active)
+                    SystemTweaks.IncreaseIconCache();
+                else
+                    SystemTweaks.ResetIconCache();
+            });
         }
 
-        private void ChkDisableRecentFiles_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableRecentFiles_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableRecentFiles.IsChecked == true)
-                SystemTweaks.DisableRecentFiles();
-            else
-                SystemTweaks.EnableRecentFiles();
+            await ApplyVerifiedToggleAsync(ChkDisableRecentFiles, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableRecentFiles();
+                else
+                    SystemTweaks.EnableRecentFiles();
+            });
         }
 
-        private void ChkDisableFrequentFolders_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableFrequentFolders_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableFrequentFolders.IsChecked == true)
-                SystemTweaks.DisableFrequentFolders();
-            else
-                SystemTweaks.EnableFrequentFolders();
+            await ApplyVerifiedToggleAsync(ChkDisableFrequentFolders, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableFrequentFolders();
+                else
+                    SystemTweaks.EnableFrequentFolders();
+            });
         }
 
-        private void ChkDisableSyncProviderNotifications_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSyncProviderNotifications_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableSyncProviderNotifications.IsChecked == true)
-                SystemTweaks.DisableSyncProviderNotifications();
-            else
-                SystemTweaks.EnableSyncProviderNotifications();
+            await ApplyVerifiedToggleAsync(ChkDisableSyncProviderNotifications, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableSyncProviderNotifications();
+                else
+                    SystemTweaks.EnableSyncProviderNotifications();
+            });
         }
 
         // START MENU
-        private void ChkDisableStartMenuAppSuggestions_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableStartMenuAppSuggestions_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableStartMenuAppSuggestions.IsChecked == true)
-                SystemTweaks.DisableStartMenuAppSuggestions();
-            else
-                SystemTweaks.EnableStartMenuAppSuggestions();
+            await ApplyVerifiedToggleAsync(ChkDisableStartMenuAppSuggestions, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableStartMenuAppSuggestions();
+                else
+                    SystemTweaks.EnableStartMenuAppSuggestions();
+            });
         }
 
-        private void ChkHideMostUsedApps_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideMostUsedApps_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideMostUsedApps.IsChecked == true)
-                SystemTweaks.HideMostUsedApps();
-            else
-                SystemTweaks.ShowMostUsedApps();
+            await ApplyVerifiedToggleAsync(ChkHideMostUsedApps, active =>
+            {
+                if (active)
+                    SystemTweaks.HideMostUsedApps();
+                else
+                    SystemTweaks.ShowMostUsedApps();
+            });
         }
 
-        private void ChkHideStartMenuRecentlyAdded_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideStartMenuRecentlyAdded_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideStartMenuRecentlyAdded.IsChecked == true)
-                SystemTweaks.HideStartMenuRecentlyAdded();
-            else
-                SystemTweaks.ShowStartMenuRecentlyAdded();
+            await ApplyVerifiedToggleAsync(ChkHideStartMenuRecentlyAdded, active =>
+            {
+                if (active)
+                    SystemTweaks.HideStartMenuRecentlyAdded();
+                else
+                    SystemTweaks.ShowStartMenuRecentlyAdded();
+            });
         }
 
-        private void ChkHideStartMenuRecentlyOpened_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideStartMenuRecentlyOpened_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideStartMenuRecentlyOpened.IsChecked == true)
-                SystemTweaks.HideStartMenuRecentlyOpened();
-            else
-                SystemTweaks.ShowStartMenuRecentlyOpened();
+            await ApplyVerifiedToggleAsync(ChkHideStartMenuRecentlyOpened, active =>
+            {
+                if (active)
+                    SystemTweaks.HideStartMenuRecentlyOpened();
+                else
+                    SystemTweaks.ShowStartMenuRecentlyOpened();
+            });
         }
 
-        private void ChkHideStartMenuAccountNotifications_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideStartMenuAccountNotifications_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideStartMenuAccountNotifications.IsChecked == true)
-                SystemTweaks.HideStartMenuAccountNotifications();
-            else
-                SystemTweaks.ShowStartMenuAccountNotifications();
+            await ApplyVerifiedToggleAsync(ChkHideStartMenuAccountNotifications, active =>
+            {
+                if (active)
+                    SystemTweaks.HideStartMenuAccountNotifications();
+                else
+                    SystemTweaks.ShowStartMenuAccountNotifications();
+            });
         }
 
-        private void ChkHideStartMenuRecommendations_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideStartMenuRecommendations_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideStartMenuRecommendations.IsChecked == true)
-                SystemTweaks.HideStartMenuRecommendations();
-            else
-                SystemTweaks.ShowStartMenuRecommendations();
+            await ApplyVerifiedToggleAsync(ChkHideStartMenuRecommendations, active =>
+            {
+                if (active)
+                    SystemTweaks.HideStartMenuRecommendations();
+                else
+                    SystemTweaks.ShowStartMenuRecommendations();
+            });
         }
 
         // OPTIONAL
-        private void ChkEnableDarkMode_Click(object sender, RoutedEventArgs e)
+        private async void ChkEnableDarkMode_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkEnableDarkMode.IsChecked == true)
-                SystemTweaks.EnableDarkMode();
-            else
-                SystemTweaks.DisableDarkMode();
+            await ApplyVerifiedToggleAsync(ChkEnableDarkMode, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableDarkMode();
+                else
+                    SystemTweaks.DisableDarkMode();
+            });
         }
 
-        private void ChkClassicContextMenu_Click(object sender, RoutedEventArgs e)
+        private async void ChkClassicContextMenu_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkClassicContextMenu.IsChecked == true)
-                SystemTweaks.EnableClassicContextMenu();
-            else
-                SystemTweaks.DisableClassicContextMenu();
+            await ApplyVerifiedToggleAsync(ChkClassicContextMenu, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableClassicContextMenu();
+                else
+                    SystemTweaks.DisableClassicContextMenu();
+            });
         }
 
-        private void ChkAUOptions_Click(object sender, RoutedEventArgs e)
+        private async void ChkAUOptions_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkAUOptions.IsChecked == true)
-                SystemTweaks.EnableAUOptions();
-            else
-                SystemTweaks.DisableAUOptions();
+            await ApplyVerifiedToggleAsync(ChkAUOptions, active =>
+            {
+                if (active)
+                    SystemTweaks.EnableAUOptions();
+                else
+                    SystemTweaks.DisableAUOptions();
+            });
         }
 
-        private void ChkDisableAutoWindowsUpdates_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoWindowsUpdates_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableAutoWindowsUpdates.IsChecked == true)
-                SystemTweaks.DisableAutoWindowsUpdates();
-            else
-                SystemTweaks.EnableAutoWindowsUpdates();
+            await ApplyVerifiedToggleAsync(ChkDisableAutoWindowsUpdates, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableAutoWindowsUpdates();
+                else
+                    SystemTweaks.EnableAutoWindowsUpdates();
+            });
         }
 
-        private void ChkDisableHibernate_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableHibernate_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableHibernate.IsChecked == true)
-                SystemTweaks.DisableHibernate();
-            else
-                SystemTweaks.EnableHibernate();
+            await ApplyVerifiedToggleAsync(ChkDisableHibernate, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableHibernate();
+                else
+                    SystemTweaks.EnableHibernate();
+            });
         }
 
-        private void ChkDisableHybridSleep_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableHybridSleep_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableHybridSleep.IsChecked == true)
-                SystemTweaks.DisableHybridSleep();
-            else
-                SystemTweaks.EnableHybridSleep();
+            await ApplyVerifiedToggleAsync(ChkDisableHybridSleep, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableHybridSleep();
+                else
+                    SystemTweaks.EnableHybridSleep();
+            });
         }
 
-        private void ChkDisablePrintSpooler_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisablePrintSpooler_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisablePrintSpooler.IsChecked == true)
-                SystemTweaks.DisablePrintSpooler();
-            else
-                SystemTweaks.EnablePrintSpooler();
+            await ApplyVerifiedToggleAsync(ChkDisablePrintSpooler, active =>
+            {
+                if (active)
+                    SystemTweaks.DisablePrintSpooler();
+                else
+                    SystemTweaks.EnablePrintSpooler();
+            });
         }
 
-        private void ChkDisableSleep_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSleep_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableSleep.IsChecked == true)
-                SystemTweaks.DisableSleep();
-            else
-                SystemTweaks.EnableSleep();
+            await ApplyVerifiedToggleAsync(ChkDisableSleep, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableSleep();
+                else
+                    SystemTweaks.EnableSleep();
+            });
         }
 
-        private void ChkDisableSystemRestore_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSystemRestore_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableSystemRestore.IsChecked == true)
-                SystemTweaks.DisableSystemRestore();
-            else
-                SystemTweaks.EnableSystemRestore();
+            await ApplyVerifiedToggleAsync(ChkDisableSystemRestore, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableSystemRestore();
+                else
+                    SystemTweaks.EnableSystemRestore();
+            });
         }
 
-        private void ChkDisableTurnOffDisplay_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableTurnOffDisplay_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableTurnOffDisplay.IsChecked == true)
-                SystemTweaks.DisableTurnOffDisplay();
-            else
-                SystemTweaks.EnableTurnOffDisplay();
+            await ApplyVerifiedToggleAsync(ChkDisableTurnOffDisplay, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableTurnOffDisplay();
+                else
+                    SystemTweaks.EnableTurnOffDisplay();
+            });
         }
 
-        private void ChkHideWindowsSecurityNotifications_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideWindowsSecurityNotifications_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideWindowsSecurityNotifications.IsChecked == true)
-                SystemTweaks.HideWindowsSecurityNotifications();
-            else
-                SystemTweaks.ShowWindowsSecurityNotifications();
+            await ApplyVerifiedToggleAsync(ChkHideWindowsSecurityNotifications, active =>
+            {
+                if (active)
+                    SystemTweaks.HideWindowsSecurityNotifications();
+                else
+                    SystemTweaks.ShowWindowsSecurityNotifications();
+            });
         }
 
-        private void ChkHideWindowsSecurityNoncriticalNotifications_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideWindowsSecurityNoncriticalNotifications_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkHideWindowsSecurityNoncriticalNotifications.IsChecked == true)
-                SystemTweaks.HideWindowsSecurityNoncriticalNotifications();
-            else
-                SystemTweaks.ShowWindowsSecurityNoncriticalNotifications();
+            await ApplyVerifiedToggleAsync(ChkHideWindowsSecurityNoncriticalNotifications, active =>
+            {
+                if (active)
+                    SystemTweaks.HideWindowsSecurityNoncriticalNotifications();
+                else
+                    SystemTweaks.ShowWindowsSecurityNoncriticalNotifications();
+            });
         }
 
-        private void ChkDisableWindowsSearch_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWindowsSearch_Click(object sender, RoutedEventArgs e)
         {
-            if (ChkDisableWindowsSearch.IsChecked == true)
-                SystemTweaks.DisableWindowsSearch();
-            else
-                SystemTweaks.EnableWindowsSearch();
+            await ApplyVerifiedToggleAsync(ChkDisableWindowsSearch, active =>
+            {
+                if (active)
+                    SystemTweaks.DisableWindowsSearch();
+                else
+                    SystemTweaks.EnableWindowsSearch();
+            });
         }
 
-        private void ChkUninstallOneDrive_Click(object sender, RoutedEventArgs e)
+        private async void ChkUninstallOneDrive_Click(object sender, RoutedEventArgs e)
         {
+            if (!_loadCompleted)
+            {
+                RejectWhileLoading(ChkUninstallOneDrive);
+                return;
+            }
             if (ChkUninstallOneDrive.IsChecked == true)
             {
                 var result = MessageBox.Show("⚠️ Isso vai desinstalar o OneDrive completamente. Continuar?", "Aviso", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-                if (result == MessageBoxResult.Yes)
-                {
-                    SystemTweaks.UninstallOneDrive();
-                }
-                else
+                if (result != MessageBoxResult.Yes)
                 {
                     ChkUninstallOneDrive.IsChecked = false;
+                    return;
                 }
             }
+            await ApplyVerifiedToggleAsync(ChkUninstallOneDrive, active =>
+            {
+                if (active)
+                    SystemTweaks.UninstallOneDrive();
+            });
         }
 
-        private void ChkDisableMSDefender_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMSDefender_Click(object sender, RoutedEventArgs e)
         {
+            if (!_loadCompleted)
+            {
+                RejectWhileLoading(ChkDisableMSDefender);
+                return;
+            }
             if (ChkDisableMSDefender.IsChecked == true)
             {
                 var result = MessageBox.Show("⚠️ Isso vai desativar o Microsoft Defender. O sistema ficará vulnerável. Continuar?", "Aviso CRÍTICO", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-                if (result == MessageBoxResult.Yes)
-                {
-                    SystemTweaks.DisableMSDefender();
-                }
-                else
+                if (result != MessageBoxResult.Yes)
                 {
                     ChkDisableMSDefender.IsChecked = false;
+                    return;
                 }
             }
-            else
+            await ApplyVerifiedToggleAsync(ChkDisableMSDefender, active =>
             {
-                var enableResult = SystemTweaks.EnableMSDefender();
-                if (!enableResult.Success)
+                if (active)
+                    SystemTweaks.DisableMSDefender();
+                else
                 {
-                    ChkDisableMSDefender.IsChecked = true;
-                    MessageBox.Show("Não foi possível confirmar as políticas do Defender: " + enableResult.Message,
-                        "Windows Defender", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    var enableResult = SystemTweaks.EnableMSDefender();
+                    if (!enableResult.Success)
+                        throw new InvalidOperationException("Não foi possível confirmar as políticas do Defender: " + enableResult.Message);
                 }
-            }
+            });
         }
 
         private async Task LoadCurrentStatus()
         {
             KitLugia.Core.Logger.Log("🔍 WinTune: Carregando estado atual das otimizações...");
-            
-            // SYSTEM
-            if (ChkDisableGameBar != null) ChkDisableGameBar.IsChecked = SystemTweaks.IsGameBarDisabled();
-            if (ChkAutoEndTasks != null) ChkAutoEndTasks.IsChecked = SystemTweaks.IsAutoEndTasksEnabled();
-            if (ChkDisableAeDebug != null) ChkDisableAeDebug.IsChecked = SystemTweaks.IsAeDebugDisabled();
-            if (ChkDisableAnimationEffectMaxMin != null) ChkDisableAnimationEffectMaxMin.IsChecked = SystemTweaks.IsAnimationEffectMaxMinDisabled();
-            if (ChkDisableAutoDefragIdle != null) ChkDisableAutoDefragIdle.IsChecked = SystemTweaks.IsAutoDefragIdleDisabled();
-            if (ChkDisableBackgroundApps != null) ChkDisableBackgroundApps.IsChecked = SystemTweaks.IsBackgroundAppsDisabled();
-            if (ChkDisableBootOptimize != null) ChkDisableBootOptimize.IsChecked = SystemTweaks.IsBootOptimizeDisabled();
-            if (ChkDisableCustomInking != null) ChkDisableCustomInking.IsChecked = SystemTweaks.IsCustomInkingDisabled();
-            if (ChkDisableCrashAutoReboot != null) ChkDisableCrashAutoReboot.IsChecked = SystemTweaks.IsCrashAutoRebootDisabled();
-            if (ChkDisableErrorReporting != null) ChkDisableErrorReporting.IsChecked = SystemTweaks.IsErrorReportingDisabled();
-            if (ChkDisableGoogleUpdateTask != null) ChkDisableGoogleUpdateTask.IsChecked = SystemTweaks.IsGoogleUpdateTaskDisabled();
-            if (ChkDisableLockScreen != null) ChkDisableLockScreen.IsChecked = SystemTweaks.IsLockScreenDisabled();
-            if (ChkDisableLowDiskSpaceChecks != null) ChkDisableLowDiskSpaceChecks.IsChecked = SystemTweaks.IsLowDiskSpaceChecksDisabled();
-            if (ChkDisableMemoryPagination != null) ChkDisableMemoryPagination.IsChecked = SystemTweaks.IsMemoryPaginationDisabled();
-            if (ChkDisableMenuShowDelay != null) ChkDisableMenuShowDelay.IsChecked = SystemTweaks.IsMenuShowDelayDisabled();
-            if (ChkDisableMicrosoftEdgeUpdateTask != null) ChkDisableMicrosoftEdgeUpdateTask.IsChecked = SystemTweaks.IsMicrosoftEdgeUpdateTaskDisabled();
-            if (ChkDisablePrefetchParameters != null) ChkDisablePrefetchParameters.IsChecked = SystemTweaks.IsPrefetchParametersDisabled();
-            if (ChkDisableScheduledDefrag != null) ChkDisableScheduledDefrag.IsChecked = SystemTweaks.IsScheduledDefragDisabled();
-            if (ChkDisableShortcutText != null) ChkDisableShortcutText.IsChecked = SystemTweaks.IsShortcutTextDisabled();
-            if (ChkIoPageLockLimit != null) ChkIoPageLockLimit.IsChecked = SystemTweaks.IsIoPageLockLimitEnabled();
-            if (ChkLinkResolveIgnoreLinkInfo != null) ChkLinkResolveIgnoreLinkInfo.IsChecked = SystemTweaks.IsLinkResolveIgnoreLinkInfoEnabled();
-            if (ChkMouseHoverTime != null) ChkMouseHoverTime.IsChecked = SystemTweaks.IsMouseHoverTimeEnabled();
-            if (ChkNoInternetOpenWith != null) ChkNoInternetOpenWith.IsChecked = SystemTweaks.IsNoInternetOpenWithEnabled();
-            if (ChkNoResolveSearch != null) ChkNoResolveSearch.IsChecked = SystemTweaks.IsNoResolveSearchEnabled();
-            if (ChkNoResolveTrack != null) ChkNoResolveTrack.IsChecked = SystemTweaks.IsNoResolveTrackEnabled();
-            if (ChkNumLockonStartup != null) ChkNumLockonStartup.IsChecked = SystemTweaks.IsNumLockonStartupEnabled();
-            if (ChkOptimizeNetworkTransfer != null) ChkOptimizeNetworkTransfer.IsChecked = SystemTweaks.IsNetworkTransferOptimized();
-            if (ChkOptimizeProcessorPerformance != null) ChkOptimizeProcessorPerformance.IsChecked = SystemTweaks.IsProcessorPerformanceOptimized();
-            if (ChkOptimizeRefreshPolicy != null) ChkOptimizeRefreshPolicy.IsChecked = SystemTweaks.IsRefreshPolicyOptimized();
-            if (ChkShutdownAcceleration != null) ChkShutdownAcceleration.IsChecked = SystemTweaks.IsShutdownAccelerationEnabled();
-            if (ChkSnippingPrintScreen != null) ChkSnippingPrintScreen.IsChecked = SystemTweaks.IsSnippingPrintScreenEnabled();
 
-            // PRIVACY
-            if (ChkDisableWebSearch != null) ChkDisableWebSearch.IsChecked = SystemTweaks.IsWebSearchDisabled();
-            if (ChkDisableMSACloudSearch != null) ChkDisableMSACloudSearch.IsChecked = SystemTweaks.IsMSACloudSearchDisabled();
-            if (ChkDisableAADCloudSearch != null) ChkDisableAADCloudSearch.IsChecked = SystemTweaks.IsAADCloudSearchDisabled();
-            if (ChkDisableDeviceSearchHistory != null) ChkDisableDeviceSearchHistory.IsChecked = SystemTweaks.IsDeviceSearchHistoryDisabled();
-            if (ChkDisableDiagTrack != null) ChkDisableDiagTrack.IsChecked = SystemTweaks.IsDiagTrackDisabled();
-            if (ChkDiagnosticDataOff != null) ChkDiagnosticDataOff.IsChecked = SystemTweaks.IsDiagnosticDataOff();
-            if (ChkDisableAdsOnLockScreen != null) ChkDisableAdsOnLockScreen.IsChecked = SystemTweaks.IsAdsOnLockScreenDisabled();
-            if (ChkDisableAutoInstallationApps != null) ChkDisableAutoInstallationApps.IsChecked = SystemTweaks.IsAutoInstallationAppsDisabled();
-            if (ChkDisableAutoplay != null) ChkDisableAutoplay.IsChecked = SystemTweaks.IsAutoplayDisabled();
-            if (ChkDisableVBSCodeIntegrity != null) ChkDisableVBSCodeIntegrity.IsChecked = SystemTweaks.IsVBSCodeIntegrityDisabled();
-            if (ChkDisableOfferSuggestions != null) ChkDisableOfferSuggestions.IsChecked = SystemTweaks.IsOfferSuggestionsDisabled();
-            if (ChkDisablePersonalizedAdsStoreApps != null) ChkDisablePersonalizedAdsStoreApps.IsChecked = SystemTweaks.IsPersonalizedAdsStoreAppsDisabled();
-            if (ChkDisableRemoteRegAccess != null) ChkDisableRemoteRegAccess.IsChecked = SystemTweaks.IsRemoteRegAccessDisabled();
-            if (ChkDisableSettingsAppSuggestions != null) ChkDisableSettingsAppSuggestions.IsChecked = SystemTweaks.IsSettingsAppSuggestionsDisabled();
-            if (ChkDisableTailoredExperiences != null) ChkDisableTailoredExperiences.IsChecked = SystemTweaks.IsTailoredExperiencesDisabled();
-            if (ChkDisableTipsAndSuggestions != null) ChkDisableTipsAndSuggestions.IsChecked = SystemTweaks.IsTipsAndSuggestionsDisabled();
-            if (ChkDisableWCE != null) ChkDisableWCE.IsChecked = SystemTweaks.IsWCEDisabled();
-            if (ChkDisableVisualStudioTelemetry != null) ChkDisableVisualStudioTelemetry.IsChecked = SystemTweaks.IsVisualStudioTelemetryDisabled();
-            if (ChkDisableWindowsFeedback != null) ChkDisableWindowsFeedback.IsChecked = SystemTweaks.IsWindowsFeedbackDisabled();
+            // Captura dos controles na UI; todas as leituras de registro/servico acontecem no worker.
+            var readers = new (System.Windows.Controls.CheckBox CheckBox, Func<bool> Read)[]
+            {
+                (ChkDisableGameBar, SystemTweaks.IsGameBarDisabled),
+                (ChkAutoEndTasks, SystemTweaks.IsAutoEndTasksEnabled),
+                (ChkDisableAeDebug, SystemTweaks.IsAeDebugDisabled),
+                (ChkDisableAnimationEffectMaxMin, SystemTweaks.IsAnimationEffectMaxMinDisabled),
+                (ChkDisableAutoDefragIdle, SystemTweaks.IsAutoDefragIdleDisabled),
+                (ChkDisableBackgroundApps, SystemTweaks.IsBackgroundAppsDisabled),
+                (ChkDisableBootOptimize, SystemTweaks.IsBootOptimizeDisabled),
+                (ChkDisableCustomInking, SystemTweaks.IsCustomInkingDisabled),
+                (ChkDisableCrashAutoReboot, SystemTweaks.IsCrashAutoRebootDisabled),
+                (ChkDisableErrorReporting, SystemTweaks.IsErrorReportingDisabled),
+                (ChkDisableGoogleUpdateTask, SystemTweaks.IsGoogleUpdateTaskDisabled),
+                (ChkDisableLockScreen, SystemTweaks.IsLockScreenDisabled),
+                (ChkDisableLowDiskSpaceChecks, SystemTweaks.IsLowDiskSpaceChecksDisabled),
+                (ChkDisableMemoryPagination, SystemTweaks.IsMemoryPaginationDisabled),
+                (ChkDisableMenuShowDelay, SystemTweaks.IsMenuShowDelayDisabled),
+                (ChkDisableMicrosoftEdgeUpdateTask, SystemTweaks.IsMicrosoftEdgeUpdateTaskDisabled),
+                (ChkDisablePrefetchParameters, SystemTweaks.IsPrefetchParametersDisabled),
+                (ChkDisableScheduledDefrag, SystemTweaks.IsScheduledDefragDisabled),
+                (ChkDisableShortcutText, SystemTweaks.IsShortcutTextDisabled),
+                (ChkIoPageLockLimit, SystemTweaks.IsIoPageLockLimitEnabled),
+                (ChkLinkResolveIgnoreLinkInfo, SystemTweaks.IsLinkResolveIgnoreLinkInfoEnabled),
+                (ChkMouseHoverTime, SystemTweaks.IsMouseHoverTimeEnabled),
+                (ChkNoInternetOpenWith, SystemTweaks.IsNoInternetOpenWithEnabled),
+                (ChkNoResolveSearch, SystemTweaks.IsNoResolveSearchEnabled),
+                (ChkNoResolveTrack, SystemTweaks.IsNoResolveTrackEnabled),
+                (ChkNumLockonStartup, SystemTweaks.IsNumLockonStartupEnabled),
+                (ChkOptimizeNetworkTransfer, SystemTweaks.IsNetworkTransferOptimized),
+                (ChkOptimizeProcessorPerformance, SystemTweaks.IsProcessorPerformanceOptimized),
+                (ChkOptimizeRefreshPolicy, SystemTweaks.IsRefreshPolicyOptimized),
+                (ChkShutdownAcceleration, SystemTweaks.IsShutdownAccelerationEnabled),
+                (ChkSnippingPrintScreen, SystemTweaks.IsSnippingPrintScreenEnabled),
+                (ChkDisableWebSearch, SystemTweaks.IsWebSearchDisabled),
+                (ChkDisableMSACloudSearch, SystemTweaks.IsMSACloudSearchDisabled),
+                (ChkDisableAADCloudSearch, SystemTweaks.IsAADCloudSearchDisabled),
+                (ChkDisableDeviceSearchHistory, SystemTweaks.IsDeviceSearchHistoryDisabled),
+                (ChkDisableDiagTrack, SystemTweaks.IsDiagTrackDisabled),
+                (ChkDiagnosticDataOff, SystemTweaks.IsDiagnosticDataOff),
+                (ChkDisableAdsOnLockScreen, SystemTweaks.IsAdsOnLockScreenDisabled),
+                (ChkDisableAutoInstallationApps, SystemTweaks.IsAutoInstallationAppsDisabled),
+                (ChkDisableAutoplay, SystemTweaks.IsAutoplayDisabled),
+                (ChkDisableVBSCodeIntegrity, SystemTweaks.IsVBSCodeIntegrityDisabled),
+                (ChkDisableOfferSuggestions, SystemTweaks.IsOfferSuggestionsDisabled),
+                (ChkDisablePersonalizedAdsStoreApps, SystemTweaks.IsPersonalizedAdsStoreAppsDisabled),
+                (ChkDisableRemoteRegAccess, SystemTweaks.IsRemoteRegAccessDisabled),
+                (ChkDisableSettingsAppSuggestions, SystemTweaks.IsSettingsAppSuggestionsDisabled),
+                (ChkDisableTailoredExperiences, SystemTweaks.IsTailoredExperiencesDisabled),
+                (ChkDisableTipsAndSuggestions, SystemTweaks.IsTipsAndSuggestionsDisabled),
+                (ChkDisableWCE, SystemTweaks.IsWCEDisabled),
+                (ChkDisableVisualStudioTelemetry, SystemTweaks.IsVisualStudioTelemetryDisabled),
+                (ChkDisableWindowsFeedback, SystemTweaks.IsWindowsFeedbackDisabled),
+                (ChkDisableAutoSuggest, SystemTweaks.IsAutoSuggestDisabled),
+                (ChkDisableAppendCompletion, SystemTweaks.IsAppendCompletionDisabled),
+                (ChkShowExtensions, SystemTweaks.IsExtensionsShown),
+                (ChkShowHidden, SystemTweaks.IsHiddenShown),
+                (ChkShowHiddenSystem, SystemTweaks.IsHiddenSystemShown),
+                (ChkShowThisPC, SystemTweaks.IsThisPCShown),
+                (ChkOpenFileExplorerThisPC, SystemTweaks.IsFileExplorerThisPCEnabled),
+                (ChkIncreaseIconCache, SystemTweaks.IsIconCacheIncreased),
+                (ChkDisableRecentFiles, SystemTweaks.IsRecentFilesDisabled),
+                (ChkDisableFrequentFolders, SystemTweaks.IsFrequentFoldersDisabled),
+                (ChkDisableSyncProviderNotifications, SystemTweaks.IsSyncProviderNotificationsDisabled),
+                (ChkDisableStartMenuAppSuggestions, SystemTweaks.IsStartMenuAppSuggestionsDisabled),
+                (ChkHideMostUsedApps, SystemTweaks.IsMostUsedAppsHidden),
+                (ChkHideStartMenuRecentlyAdded, SystemTweaks.IsStartMenuRecentlyAddedHidden),
+                (ChkHideStartMenuRecentlyOpened, SystemTweaks.IsStartMenuRecentlyOpenedHidden),
+                (ChkHideStartMenuAccountNotifications, SystemTweaks.IsStartMenuAccountNotificationsHidden),
+                (ChkHideStartMenuRecommendations, SystemTweaks.IsStartMenuRecommendationsHidden),
+                (ChkEnableDarkMode, SystemTweaks.IsDarkModeEnabled),
+                (ChkClassicContextMenu, SystemTweaks.IsClassicContextMenuEnabled),
+                (ChkAUOptions, SystemTweaks.IsAUOptionsEnabled),
+                (ChkDisableAutoWindowsUpdates, SystemTweaks.IsAutoWindowsUpdatesDisabled),
+                (ChkDisableHibernate, SystemTweaks.IsHibernateDisabled),
+                (ChkDisableHybridSleep, SystemTweaks.IsHybridSleepDisabled),
+                (ChkDisablePrintSpooler, SystemTweaks.IsPrintSpoolerDisabled),
+                (ChkDisableSleep, SystemTweaks.IsSleepDisabled),
+                (ChkDisableSystemRestore, SystemTweaks.IsSystemRestoreDisabled),
+                (ChkDisableTurnOffDisplay, SystemTweaks.IsTurnOffDisplayDisabled),
+                (ChkHideWindowsSecurityNotifications, SystemTweaks.IsWindowsSecurityNotificationsHidden),
+                (ChkHideWindowsSecurityNoncriticalNotifications, SystemTweaks.IsWindowsSecurityNoncriticalNotificationsHidden),
+                (ChkDisableWindowsSearch, SystemTweaks.IsWindowsSearchDisabled),
+                (ChkUninstallOneDrive, SystemTweaks.IsOneDriveUninstalled),
+                (ChkDisableMSDefender, SystemTweaks.IsMSDefenderDisabled),
+            };
+            _toggleReaders.Clear();
+            foreach (var r in readers)
+                _toggleReaders[r.CheckBox] = r.Read;
 
-            // EXPLORER
-            if (ChkDisableAutoSuggest != null) ChkDisableAutoSuggest.IsChecked = SystemTweaks.IsAutoSuggestDisabled();
-            if (ChkDisableAppendCompletion != null) ChkDisableAppendCompletion.IsChecked = SystemTweaks.IsAppendCompletionDisabled();
-            if (ChkShowExtensions != null) ChkShowExtensions.IsChecked = SystemTweaks.IsExtensionsShown();
-            if (ChkShowHidden != null) ChkShowHidden.IsChecked = SystemTweaks.IsHiddenShown();
-            if (ChkShowHiddenSystem != null) ChkShowHiddenSystem.IsChecked = SystemTweaks.IsHiddenSystemShown();
-            if (ChkShowThisPC != null) ChkShowThisPC.IsChecked = SystemTweaks.IsThisPCShown();
-            if (ChkOpenFileExplorerThisPC != null) ChkOpenFileExplorerThisPC.IsChecked = SystemTweaks.IsFileExplorerThisPCEnabled();
-            if (ChkIncreaseIconCache != null) ChkIncreaseIconCache.IsChecked = SystemTweaks.IsIconCacheIncreased();
-            if (ChkDisableRecentFiles != null) ChkDisableRecentFiles.IsChecked = SystemTweaks.IsRecentFilesDisabled();
-            if (ChkDisableFrequentFolders != null) ChkDisableFrequentFolders.IsChecked = SystemTweaks.IsFrequentFoldersDisabled();
-            if (ChkDisableSyncProviderNotifications != null) ChkDisableSyncProviderNotifications.IsChecked = SystemTweaks.IsSyncProviderNotificationsDisabled();
+            bool loadSucceeded = false;
+            try
+            {
+                var states = await Task.Run(() =>
+                {
+                    var result = new bool[readers.Length];
+                    for (int i = 0; i < readers.Length; i++)
+                        result[i] = readers[i].Read();
+                    return result;
+                });
+                for (int i = 0; i < readers.Length; i++)
+                    if (readers[i].CheckBox != null)
+                        readers[i].CheckBox.IsChecked = states[i];
 
-            // START MENU
-            if (ChkDisableStartMenuAppSuggestions != null) ChkDisableStartMenuAppSuggestions.IsChecked = SystemTweaks.IsStartMenuAppSuggestionsDisabled();
-            if (ChkHideMostUsedApps != null) ChkHideMostUsedApps.IsChecked = SystemTweaks.IsMostUsedAppsHidden();
-            if (ChkHideStartMenuRecentlyAdded != null) ChkHideStartMenuRecentlyAdded.IsChecked = SystemTweaks.IsStartMenuRecentlyAddedHidden();
-            if (ChkHideStartMenuRecentlyOpened != null) ChkHideStartMenuRecentlyOpened.IsChecked = SystemTweaks.IsStartMenuRecentlyOpenedHidden();
-            if (ChkHideStartMenuAccountNotifications != null) ChkHideStartMenuAccountNotifications.IsChecked = SystemTweaks.IsStartMenuAccountNotificationsHidden();
-            if (ChkHideStartMenuRecommendations != null) ChkHideStartMenuRecommendations.IsChecked = SystemTweaks.IsStartMenuRecommendationsHidden();
-
-            // OPTIONAL
-            if (ChkEnableDarkMode != null) ChkEnableDarkMode.IsChecked = SystemTweaks.IsDarkModeEnabled();
-            if (ChkClassicContextMenu != null) ChkClassicContextMenu.IsChecked = SystemTweaks.IsClassicContextMenuEnabled();
-            if (ChkAUOptions != null) ChkAUOptions.IsChecked = SystemTweaks.IsAUOptionsEnabled();
-            if (ChkDisableAutoWindowsUpdates != null) ChkDisableAutoWindowsUpdates.IsChecked = SystemTweaks.IsAutoWindowsUpdatesDisabled();
-            if (ChkDisableHibernate != null) ChkDisableHibernate.IsChecked = SystemTweaks.IsHibernateDisabled();
-            if (ChkDisableHybridSleep != null) ChkDisableHybridSleep.IsChecked = SystemTweaks.IsHybridSleepDisabled();
-            if (ChkDisablePrintSpooler != null) ChkDisablePrintSpooler.IsChecked = SystemTweaks.IsPrintSpoolerDisabled();
-            if (ChkDisableSleep != null) ChkDisableSleep.IsChecked = SystemTweaks.IsSleepDisabled();
-            if (ChkDisableSystemRestore != null) ChkDisableSystemRestore.IsChecked = SystemTweaks.IsSystemRestoreDisabled();
-            if (ChkDisableTurnOffDisplay != null) ChkDisableTurnOffDisplay.IsChecked = SystemTweaks.IsTurnOffDisplayDisabled();
-            if (ChkHideWindowsSecurityNotifications != null) ChkHideWindowsSecurityNotifications.IsChecked = SystemTweaks.IsWindowsSecurityNotificationsHidden();
-            if (ChkHideWindowsSecurityNoncriticalNotifications != null) ChkHideWindowsSecurityNoncriticalNotifications.IsChecked = SystemTweaks.IsWindowsSecurityNoncriticalNotificationsHidden();
-            if (ChkDisableWindowsSearch != null) ChkDisableWindowsSearch.IsChecked = SystemTweaks.IsWindowsSearchDisabled();
-            if (ChkUninstallOneDrive != null) ChkUninstallOneDrive.IsChecked = SystemTweaks.IsOneDriveUninstalled();
-            if (ChkDisableMSDefender != null) ChkDisableMSDefender.IsChecked = SystemTweaks.IsMSDefenderDisabled();
-
-            KitLugia.Core.Logger.Log("✅ WinTune: Estado carregado com sucesso");
-            await Task.CompletedTask;
+                loadSucceeded = true;
+                KitLugia.Core.Logger.Log("✅ WinTune: Estado carregado com sucesso");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("WinTunePage.LoadCurrentStatus", ex.Message);
+                if (Application.Current.MainWindow is MainWindow mw)
+                    mw.ShowError("WIN TUNE", "Não foi possível consultar todos os estados. Nenhum ajuste foi alterado; volte à página para tentar outra leitura.");
+            }
+            finally
+            {
+                // So libera os cliques se a leitura terminou com sucesso.
+                _loadCompleted = loadSucceeded;
+            }
         }
 
         public void Cleanup()

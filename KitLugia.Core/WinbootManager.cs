@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -31,8 +32,8 @@ namespace KitLugia.Core
         {
             try
             {
-                // Método simples e confiável via bcdedit ou presença de winload.efi
-                return File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "winload.efi"));
+                // A presença de winload.efi no disco não prova que a sessão atual iniciou em UEFI.
+                return HopFirmware.IsUefi();
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return false; }
         }
@@ -965,96 +966,160 @@ namespace KitLugia.Core
         public static async Task<string?> CreateRamdiskEntry(string description, string driveLetter, string wimPath, string sdiPath, bool skipCleanup = false, string? fixedGuid = null)
         {
             Log($"Configurando entrada BCD ramdisk: {description}...");
-            if (string.IsNullOrEmpty(wimPath))
+            string? createdGuid = null;
+            bool createdEntry = false;
+            string cleanDrive = NormalizeBootDriveLetter(driveLetter);
+            string? normalizedWimPath = NormalizeBcdFilePath(wimPath);
+            string? normalizedSdiPath = NormalizeBcdFilePath(sdiPath);
+            string? normalizedFixedGuid = null;
+            if (cleanDrive.Length != 1 || normalizedWimPath == null || normalizedSdiPath == null)
             {
-                Log("ERRO: wimPath não pode ser vazio.");
+                Log("ERRO: unidade, caminho WIM ou caminho SDI inválido. Nenhuma alteração BCD foi feita.");
                 return null;
+            }
+            string wimFullPath = $"{cleanDrive}:\\{normalizedWimPath.TrimStart('\\')}";
+            string sdiFullPath = $"{cleanDrive}:\\{normalizedSdiPath.TrimStart('\\')}";
+            if (!File.Exists(wimFullPath) || !File.Exists(sdiFullPath))
+            {
+                Log($"ERRO: arquivo necessário ausente. WIM={File.Exists(wimFullPath)} ({wimFullPath}); SDI={File.Exists(sdiFullPath)} ({sdiFullPath}). Nenhuma alteração BCD foi feita.");
+                return null;
+            }
+            if (!IsWimImage(wimFullPath))
+            {
+                Log($"ERRO: o arquivo selecionado não possui assinatura WIM válida: {wimFullPath}. Nenhuma alteração BCD foi feita.");
+                return null;
+            }
+            if (!string.IsNullOrWhiteSpace(fixedGuid))
+            {
+                if (!Guid.TryParse(fixedGuid.Trim('{', '}'), out Guid parsedFixedGuid))
+                {
+                    Log("ERRO: fixedGuid não é um GUID válido.");
+                    return null;
+                }
+                normalizedFixedGuid = "{" + parsedFixedGuid.ToString("D") + "}";
             }
             try
             {
-                // Remove entradas antigas para evitar múltiplas no boot menu
-                if (!skipCleanup)
+                // Normaliza a letra da unidade: aceita "E" ou "E:" e garante "E:" (evita "E::")
+                string part = cleanDrive + ":";
+                string cleanDesc = SanitizeDescription(description);
+                if (!cleanDesc.Contains("KitLugia", StringComparison.OrdinalIgnoreCase))
+                    cleanDesc = "KitLugia_" + cleanDesc;
+                string expectedWinload = IsEfiMode() ? "winload.efi" : "winload.exe";
+
+                // GUIDs fixos são compartilhados por operações agendadas. Se já existirem,
+                // só reutilizamos quando a configuração inteira já corresponde ao pedido.
+                if (!string.IsNullOrWhiteSpace(normalizedFixedGuid))
                 {
-                    await CleanupOldWinpeEntries();
-                    await CleanupOldRamdiskEntries(description);
+                    string fixedId = normalizedFixedGuid;
+                    var (existingCode, existingOutput) = await RunBcdeditArgs("/enum", fixedId);
+                    if (existingCode == 0)
+                    {
+                        var (optionsCode, optionsOutput) = await RunBcdeditArgs("/enum", "{ramdiskoptions}");
+                        string expectedDevice = $"ramdisk=[{part}]{normalizedWimPath}";
+                        if (Regex.Matches(existingOutput, Regex.Escape(expectedDevice), RegexOptions.IgnoreCase).Count >= 2 &&
+                            existingOutput.Contains(expectedWinload, StringComparison.OrdinalIgnoreCase) &&
+                            Regex.IsMatch(existingOutput, @"winpe\s+Yes", RegexOptions.IgnoreCase) &&
+                            optionsCode == 0 && optionsOutput.Contains(normalizedSdiPath, StringComparison.OrdinalIgnoreCase) &&
+                            optionsOutput.Contains($"partition={part}", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Log($"Entrada BCD fixa {fixedId} já está configurada e validada; reutilizando sem regravá-la.");
+                            return fixedId;
+                        }
+                        throw new InvalidOperationException($"A entrada fixa {fixedId} já existe com parâmetros diferentes. Foi preservada sem qualquer alteração.");
+                    }
                 }
 
-                // Normaliza a letra da unidade: aceita "E" ou "E:" e garante "E:" (evita "E::")
-                string part = driveLetter.Trim().TrimEnd(':') + ":";
-                string cleanDesc = SanitizeDescription(description);
-
-                // Tenta configurar {ramdiskoptions} — se falhar, continua mesmo assim
-                var (rcCode, _) = await RunProcessCaptured("bcdedit.exe",
-                    $"/create {{ramdiskoptions}} /d \"{cleanDesc}\"");
-                Log($"> bcdedit /create {{ramdiskoptions}} /d \"{cleanDesc}\" (código {rcCode})");
-
-                // Usa partition=C: (com dois pontos)
-                var (sdCode, sdOut) = await RunProcessCaptured("bcdedit.exe",
-                    $"/set {{ramdiskoptions}} ramdisksdidevice partition={part}");
-                Log($"> bcdedit /set {{ramdiskoptions}} ramdisksdidevice partition={part} (código {sdCode})");
-                if (sdCode != 0)
-                    Log($"  Aviso: {sdOut}");
-
-                var (spCode, spOut) = await RunProcessCaptured("bcdedit.exe",
-                    $"/set {{ramdiskoptions}} ramdisksdipath {sdiPath}");
-                Log($"> bcdedit /set {{ramdiskoptions}} ramdisksdipath {sdiPath} (código {spCode})");
-
-                string createResult;
-                string newGuid;
-                if (!string.IsNullOrEmpty(fixedGuid))
+                // {ramdiskoptions} é compartilhado pela store. Só cria se ainda não existir.
+                var (ramdiskEnumCode, currentOptions) = await RunBcdeditArgs("/enum", "{ramdiskoptions}");
+                bool optionsMatch = ramdiskEnumCode == 0 &&
+                    currentOptions.Contains(normalizedSdiPath, StringComparison.OrdinalIgnoreCase) &&
+                    currentOptions.Contains($"partition={part}", StringComparison.OrdinalIgnoreCase);
+                if (ramdiskEnumCode == 0 && !optionsMatch)
                 {
-                    // Entrada única: tenta criar com GUID fixo; se já existe, reusa (código != 0 é normal)
-                    var (fxCode, fxOut) = await RunProcessCaptured("bcdedit.exe",
-                        $"/create {fixedGuid} /d \"{cleanDesc}\" /application osloader");
-                    Log($"> bcdedit /create {fixedGuid} /d \"{cleanDesc}\" /application osloader (código {fxCode})");
+                    var (allEntriesCode, allEntriesOutput) = await RunBcdeditArgs("/enum", "all");
+                    if (allEntriesCode != 0)
+                        throw new InvalidOperationException("Não foi possível enumerar os loaders existentes para verificar o objeto global {ramdiskoptions}. A alteração foi cancelada para não quebrar entradas desconhecidas.");
+                    bool existingRamdiskLoader = allEntriesOutput.Contains("ramdisk=", StringComparison.OrdinalIgnoreCase);
+                    if (existingRamdiskLoader)
+                        throw new InvalidOperationException("A store já contém outros loaders RAMDisk que usam {ramdiskoptions} com outro SDI. Para não quebrar essas entradas, o Kit recusou alterar o objeto global compartilhado.");
+                }
+                if (ramdiskEnumCode != 0)
+                {
+                    var (createOptionsCode, createOptionsOutput) = await RunBcdeditArgs("/create", "{ramdiskoptions}", "/d", "KitLugia RAM Disk Options");
+                    if (createOptionsCode != 0)
+                        throw new InvalidOperationException($"Não foi possível localizar/criar {{ramdiskoptions}}: {createOptionsOutput}");
+                }
+
+                await RunBcdeditChecked("configurar dispositivo boot.sdi", "/set", "{ramdiskoptions}", "ramdisksdidevice", $"partition={part}");
+                await RunBcdeditChecked("configurar caminho boot.sdi", "/set", "{ramdiskoptions}", "ramdisksdipath", normalizedSdiPath);
+
+                string newGuid;
+                if (!string.IsNullOrEmpty(normalizedFixedGuid))
+                {
+                    // Entrada fixa: se já existir, só reutiliza após confirmar que a store a conhece.
+                    var (fxCode, fxOut) = await RunBcdeditArgs("/create", normalizedFixedGuid, "/d", cleanDesc, "/application", "osloader");
                     if (fxCode != 0)
-                        Log($"  Entrada fixa já existe ou erro: {fxOut.Trim()}");
-                    newGuid = fixedGuid;
+                        throw new InvalidOperationException($"A entrada BCD fixa {normalizedFixedGuid} apareceu ou foi alterada entre a pré-validação e a criação. Foi preservada sem sobrescrita: {fxOut}");
+                    else createdEntry = true;
+                    newGuid = normalizedFixedGuid;
                 }
                 else
                 {
-                    createResult = await RunBcdeditLogged($"/create /d \"{cleanDesc}\" /application osloader");
-                    var match = Regex.Match(createResult, @"{[a-fA-F0-9-]+}");
-                    if (!match.Success)
-                    {
-                        Log("ERRO: Falha ao obter GUID da nova entrada BCD.");
-                        return null;
-                    }
-                    newGuid = match.Value;
+                    // GUID gerado pelo Kit: não depende de localizar/interpretar texto de saída do BCDEdit.
+                    newGuid = "{" + Guid.NewGuid().ToString("D") + "}";
+                    var (createCode, createOutput) = await RunBcdeditArgs("/create", newGuid, "/d", cleanDesc, "/application", "osloader");
+                    if (createCode != 0)
+                        throw new InvalidOperationException($"Falha ao criar o loader RAMDisk {newGuid}: {createOutput}");
+                    createdEntry = true;
                 }
 
+                createdGuid = newGuid;
                 Log($"ID: {newGuid}");
 
-                await RunBcdeditLogged($"/set {newGuid} device ramdisk=[{part}]{wimPath},{{ramdiskoptions}}");
-                await RunBcdeditLogged($"/set {newGuid} osdevice ramdisk=[{part}]{wimPath},{{ramdiskoptions}}");
-                await RunBcdeditLogged($"/set {newGuid} path \\windows\\system32\\boot\\winload.efi");
-                await RunBcdeditLogged($"/set {newGuid} systemroot \\windows");
-                await RunBcdeditLogged($"/set {newGuid} detecthal yes");
-                await RunBcdeditLogged($"/set {newGuid} winpe yes");
-                await RunBcdeditLogged($"/set {newGuid} recoveryenabled No");
+                await RunBcdeditChecked("configurar device RAMDisk", "/set", newGuid, "device", $"ramdisk=[{part}]{normalizedWimPath},{{ramdiskoptions}}");
+                await RunBcdeditChecked("configurar osdevice RAMDisk", "/set", newGuid, "osdevice", $"ramdisk=[{part}]{normalizedWimPath},{{ramdiskoptions}}");
+                string winloadPath = IsEfiMode()
+                    ? "\\windows\\system32\\boot\\winload.efi"
+                    : "\\windows\\system32\\boot\\winload.exe";
+                await RunBcdeditChecked("configurar carregador WinPE", "/set", newGuid, "path", winloadPath);
+                await RunBcdeditChecked("configurar systemroot", "/set", newGuid, "systemroot", "\\windows");
+                await RunBcdeditChecked("configurar detecthal", "/set", newGuid, "detecthal", "yes");
+                await RunBcdeditChecked("configurar WinPE", "/set", newGuid, "winpe", "yes");
+                await RunBcdeditChecked("configurar recoveryenabled", "/set", newGuid, "recoveryenabled", "No");
 
-                if (string.IsNullOrEmpty(fixedGuid))
+                var (verifyCode, verifyOutput) = await RunBcdeditArgs("/enum", newGuid);
+                string expectedRamdiskDevice = $"ramdisk=[{part}]{normalizedWimPath}";
+                if (verifyCode != 0 || Regex.Matches(verifyOutput, Regex.Escape(expectedRamdiskDevice), RegexOptions.IgnoreCase).Count < 2 ||
+                    !verifyOutput.Contains(Path.GetFileName(winloadPath), StringComparison.OrdinalIgnoreCase) ||
+                    !Regex.IsMatch(verifyOutput, @"winpe\s+Yes", RegexOptions.IgnoreCase))
+                    throw new InvalidOperationException($"A releitura da entrada BCD {newGuid} não confirmou todas as propriedades essenciais: {verifyOutput}");
+
+                if (string.IsNullOrEmpty(normalizedFixedGuid))
                 {
-                    // Entrada única (GUID fixo): NÃO vai para o displayorder — o boot é feito via
-                    // /bootsequence one-time, sem poluir o menu do Windows.
-                    var (dispCode, dispOut) = await RunProcessCaptured("bcdedit.exe",
-                        $"/displayorder {newGuid} /addlast");
-                    Log($"> bcdedit /displayorder {newGuid} /addlast (código {dispCode})");
-                    if (dispCode != 0)
-                        Log($"  Aviso: {dispOut}");
+                    // Entrada dinâmica: fica visível no menu de boot do Windows.
+                    await RunBcdeditChecked("adicionar loader ao menu", "/displayorder", newGuid, "/addlast");
 
                     // Garante timeout para o menu aparecer e dar tempo de escolher
-                    var (toCode, toOut) = await RunProcessCaptured("bcdedit.exe", "/timeout 10");
+                    var (toCode, toOut) = await RunBcdeditArgs("/timeout", "10");
                     Log($"> bcdedit /timeout 10 (código {toCode})");
                     if (toCode != 0)
                         Log($"  Aviso: {toOut}");
                 }
 
-                Log($"BCD: Entrada ramdisk criada. GUID: {newGuid}");
+                if (!skipCleanup && !string.IsNullOrEmpty(description))
+                    await CleanupOldRamdiskEntries(cleanDesc, newGuid);
+
+                Log($"BCD: Entrada RAMDisk criada e relida com sucesso. GUID: {newGuid}");
                 return newGuid;
             }
             catch (Exception ex)
             {
+                if (createdEntry && !string.IsNullOrWhiteSpace(createdGuid))
+                {
+                    var (deleteCode, deleteOutput) = await RunBcdeditArgs("/delete", createdGuid, "/f");
+                    if (deleteCode != 0) Log($"ERRO ao remover entrada parcial {createdGuid}: {deleteOutput}");
+                }
                 Log($"ERRO BCD ramdisk: {ex.Message}");
                 return null;
             }
@@ -1150,7 +1215,7 @@ namespace KitLugia.Core
         /// evitando duplicação no menu de boot ao re-rodar o WinbootPage.
         /// Parsing independente de idioma (bcdedit localiza os cabeçalhos).
         /// </summary>
-        private static async Task CleanupOldRamdiskEntries(string description)
+        private static async Task CleanupOldRamdiskEntries(string description, string? preserveGuid = null)
         {
             try
             {
@@ -1171,7 +1236,8 @@ namespace KitLugia.Core
                     if (guidMatch.Success)
                     {
                         // Fecha bloco anterior
-                        if (currentGuid != null && ShouldDeleteRamdiskEntry(currentDesc, usesRamdisk, cleanDesc))
+                        if (currentGuid != null && !currentGuid.Equals(preserveGuid, StringComparison.OrdinalIgnoreCase) &&
+                            ShouldDeleteRamdiskEntry(currentDesc, usesRamdisk, cleanDesc))
                         {
                             Log($"Removendo entrada BCD ramdisk antiga: {currentGuid} ({currentDesc})");
                             await RunBcdeditLogged($"/delete {currentGuid} /f");
@@ -1197,7 +1263,8 @@ namespace KitLugia.Core
                 }
 
                 // Último bloco
-                if (currentGuid != null && ShouldDeleteRamdiskEntry(currentDesc, usesRamdisk, cleanDesc))
+                if (currentGuid != null && !currentGuid.Equals(preserveGuid, StringComparison.OrdinalIgnoreCase) &&
+                    ShouldDeleteRamdiskEntry(currentDesc, usesRamdisk, cleanDesc))
                 {
                     Log($"Removendo entrada BCD ramdisk antiga: {currentGuid} ({currentDesc})");
                     await RunBcdeditLogged($"/delete {currentGuid} /f");
@@ -1216,7 +1283,9 @@ namespace KitLugia.Core
         {
             if (string.IsNullOrEmpty(desc)) return false;
             bool sameDesc = SanitizeDescription(desc) == cleanDesc && !string.IsNullOrEmpty(cleanDesc);
-            return sameDesc || (usesRamdisk && desc.Contains("KitLugia", StringComparison.OrdinalIgnoreCase));
+            return !string.IsNullOrEmpty(cleanDesc)
+                ? sameDesc && usesRamdisk
+                : usesRamdisk && desc.Contains("KitLugia", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -1299,7 +1368,66 @@ namespace KitLugia.Core
             return await CreateLegacyBootSectorEntry("KitLugia Linux", driveLetter, relPath);
         }
 
-        // REMOVIDO: Método experimental de firmware removido para garantir 100% de segurança no PC do usuário.
+        // O fluxo UEFI direto está implementado em CreateDirectFirmwareBoot; não usa BCD bootsequence.
+
+        private static string NormalizeBootDriveLetter(string? driveLetter)
+        {
+            string value = (driveLetter ?? string.Empty).Trim().TrimEnd('\\', '/').TrimEnd(':');
+            return value.Length == 1 && char.IsLetter(value[0]) ? value.ToUpperInvariant() : string.Empty;
+        }
+
+        private static string? NormalizeBcdFilePath(string? path)
+        {
+            string value = (path ?? string.Empty).Trim().Replace('/', '\\');
+            while (value.Contains("\\\\", StringComparison.Ordinal)) value = value.Replace("\\\\", "\\", StringComparison.Ordinal);
+            if (value.Length < 2 || value.Any(c => char.IsControl(c) || c is ':' or '"' or '<' or '>' or '|' or '?' or '*' or ',' or '{' or '}') ||
+                value.Split('\\').Any(segment => segment == "..")) return null;
+            if (!value.StartsWith('\\')) value = "\\" + value;
+            return value;
+        }
+
+        private static bool IsWimImage(string path)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (stream.Length < 8) return false;
+                Span<byte> signature = stackalloc byte[8];
+                stream.ReadExactly(signature);
+                return signature.SequenceEqual(new byte[] { 0x4D, 0x53, 0x57, 0x49, 0x4D, 0x00, 0x00, 0x00 });
+            }
+            catch { return false; }
+        }
+
+        private static async Task<(int ExitCode, string Output)> RunBcdeditArgs(params string[] arguments)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "bcdedit.exe",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (string argument in arguments) psi.ArgumentList.Add(argument);
+            using var process = Process.Start(psi);
+            if (process == null) return (-1, "Não foi possível iniciar bcdedit.exe.");
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            string output = await stdout.ConfigureAwait(false) + await stderr.ConfigureAwait(false);
+            Log($"> bcdedit {string.Join(" ", arguments.Select(a => a.Contains(' ') ? $"\"{a}\"" : a))} (código {process.ExitCode})");
+            return (process.ExitCode, output);
+        }
+
+        private static async Task<string> RunBcdeditChecked(string operation, params string[] arguments)
+        {
+            var (code, output) = await RunBcdeditArgs(arguments);
+            if (code != 0)
+                throw new InvalidOperationException($"Falha ao {operation} (bcdedit exit code {code}): {output}");
+            return output;
+        }
 
         private static async Task<string> RunBcdeditLogged(string args)
         {
@@ -1375,12 +1503,21 @@ namespace KitLugia.Core
         {
             return await Task.Run(() =>
             {
-                string drive = driveLetter.Replace(":", "");
+                string drive = NormalizeBootDriveLetter(driveLetter);
+                if (drive.Length != 1) return (BootFileInfo?)null;
+
+                // install.wim/esd é a imagem instalada, não um loader WinPE.
+                // Sem sources\\boot.wim, não classificar um Windows source como mídia inicializável.
+                if (!File.Exists($"{drive}:\\sources\\boot.wim") &&
+                    (File.Exists($"{drive}:\\sources\\install.wim") || File.Exists($"{drive}:\\sources\\install.esd")))
+                {
+                    Log("ISO contém install.wim/esd, mas não sources\\boot.wim. Não há um loader WinPE válido para criar entrada BCD.");
+                    return (BootFileInfo?)null;
+                }
                 
                 // 1. Check for Standard Windows / WinPE
                 string[] commonWims = { 
-                    $"{drive}:\\sources\\boot.wim", 
-                    $"{drive}:\\sources\\install.wim",
+                    $"{drive}:\\sources\\boot.wim",
                     $"{drive}:\\SSTR\\strelec10x64Eng.wim", // Sergei Strelec
                     $"{drive}:\\SSTR\\strelec10x64.wim",
                     $"{drive}:\\SSTR\\strelec8x64.wim"
@@ -1390,18 +1527,15 @@ namespace KitLugia.Core
                 {
                     if (File.Exists(wim))
                     {
-                        string sdi = $"{drive}:\\boot\\boot.sdi";
-                        if (!File.Exists(sdi))
+                        string[] sdiCandidates =
                         {
-                            // Try to find any .sdi (enumeração resiliente: não aborta na 1ª pasta protegida)
-                            var sdiFiles = Directory.GetFiles($"{drive}:\\", "*.sdi", new System.IO.EnumerationOptions
-                            {
-                                IgnoreInaccessible = true,
-                                RecurseSubdirectories = true,
-                                AttributesToSkip = System.IO.FileAttributes.ReparsePoint
-                            });
-                            sdi = sdiFiles.FirstOrDefault() ?? "";
-                        }
+                            $"{drive}:\\boot\\boot.sdi",
+                            $"{drive}:\\SSTR\\boot.sdi",
+                            $"{drive}:\\SSTR\\Boot\\boot.sdi",
+                            $"{drive}:\\sources\\boot.sdi",
+                            $"{drive}:\\boot.sdi"
+                        };
+                        string sdi = sdiCandidates.FirstOrDefault(File.Exists) ?? string.Empty;
 
                         return new BootFileInfo
                         {
@@ -1420,6 +1554,8 @@ namespace KitLugia.Core
                     $"{drive}:\\EFI\\fedora\\shimx64.efi",      // Fedora Signed
                     $"{drive}:\\EFI\\debian\\shimx64.efi",      // Debian
                     $"{drive}:\\EFI\\opensuse\\shim.efi",       // OpenSUSE
+                    $"{drive}:\\EFI\\CLOVER\\CLOVERX64.EFI",   // Clover
+                    $"{drive}:\\EFI\\refind\\refind_x64.efi",   // rEFInd
                     $"{drive}:\\EFI\\BOOT\\grubx64.efi",        // Fallback Grub
                     $"{drive}:\\EFI\\BOOT\\BOOTX64.EFI"         // Generic Fallback
                 };
@@ -1443,7 +1579,14 @@ namespace KitLugia.Core
                     {
                         // Found Linux, now find best loader based on mode
                         bool isSystemEfi = IsEfiMode();
-                        string bestLoader = isSystemEfi ? efiLoaders.FirstOrDefault(File.Exists) ?? linux : legacyLoaders.FirstOrDefault(File.Exists) ?? linux;
+                        string? bestLoader = isSystemEfi
+                            ? efiLoaders.FirstOrDefault(File.Exists)
+                            : legacyLoaders.FirstOrDefault(File.Exists);
+                        if (bestLoader == null)
+                        {
+                            Log($"Linux detectado, mas não há loader {(isSystemEfi ? "EFI" : "Legacy/ISOLINUX")} compatível com o modo de firmware atual.");
+                            return (BootFileInfo?)null;
+                        }
                         
                         string distro = "Linux (Genérico)";
                         if (File.Exists($"{drive}:\\.disk\\info")) distro = File.ReadAllText($"{drive}:\\.disk\\info");
@@ -1457,22 +1600,37 @@ namespace KitLugia.Core
                             IsEfi = isSystemEfi,
                             IsWim = false,
                             EfiPath = bestLoader.Contains(":") ? bestLoader.Substring(2) : bestLoader,
-                            SafetyWarning = "Modo Turbo: O KitLugia tentará ajustar o GRUB automaticamente para bootar deste drive."
+                            SafetyWarning = "O Kit preservará os arquivos originais do GRUB/Syslinux e iniciará o loader detectado diretamente pelo firmware. A configuração interna ainda pode depender do UUID, label e layout original da mídia."
                         };
                     }
                 }
 
-                foreach (var efi in efiLoaders)
+                if (IsEfiMode()) foreach (var efi in efiLoaders)
                 {
                     if (File.Exists(efi))
                     {
                         return new BootFileInfo
                         {
-                            Description = "Generic Multi-ISO / Linux",
+                            Description = "Generic EFI Bootloader",
                             IsEfi = true,
                             IsWim = false,
                             EfiPath = efi.Contains(":") ? efi.Substring(2) : efi,
-                            SafetyWarning = "Este tipo de ISO pode ser bloqueado pelo Windows (Erro 0xc000007b). Recomenda-se o uso do Menu de Boot (F12) se falhar."
+                            SafetyWarning = "Foi encontrado apenas um EFI loader genérico. Isso não identifica a distribuição nem garante compatibilidade da ISO; se a entrada direta falhar, use o menu do firmware (F11/F12)."
+                        };
+                    }
+                }
+
+                if (!IsEfiMode()) foreach (var legacy in legacyLoaders)
+                {
+                    if (File.Exists(legacy))
+                    {
+                        return new BootFileInfo
+                        {
+                            Description = "Generic Legacy Bootloader",
+                            IsEfi = false,
+                            IsWim = false,
+                            EfiPath = legacy.Substring(2),
+                            SafetyWarning = "Loader Legacy/ISOLINUX detectado. A inicialização depende do modo BIOS/CSM e do suporte do firmware."
                         };
                     }
                 }
@@ -1549,7 +1707,7 @@ namespace KitLugia.Core
             // Analisar output do 7zip para detectar tipo de ISO
             if (string.IsNullOrEmpty(output)) return null;
 
-            string lower = output.ToLower();
+            string lower = output.ToLowerInvariant().Replace('\\', '/');
 
             // Detectar Tiny Core
             if (lower.Contains("corepure64") || lower.Contains("tinycore"))
@@ -1563,20 +1721,26 @@ namespace KitLugia.Core
                 };
             }
 
-            // Detectar Clover
-            if (lower.Contains("clover") || lower.Contains("efi/boot"))
+            // Detectar Strelec antes das regras genéricas de EFI.
+            string[] strelecWims =
+            {
+                "sstr/strelec10x64eng.wim",
+                "sstr/strelec10x64.wim",
+                "sstr/strelec8x64.wim"
+            };
+            string? strelecWim = strelecWims.FirstOrDefault(lower.Contains);
+            if (strelecWim != null)
             {
                 return new BootFileInfo
                 {
-                    Description = "Clover Bootloader",
-                    IsWim = false,
-                    IsEfi = true,
-                    EfiPath = "EFI/BOOT/BOOTX64.EFI"
+                    Description = "Sergei Strelec PE",
+                    IsWim = true,
+                    WimPath = "\\" + strelecWim.Replace('/', '\\')
                 };
             }
 
-            // Detectar Windows
-            if (lower.Contains("sources/install.wim") || lower.Contains("sources/install.esd") || lower.Contains("bootmgr"))
+            // Detectar Windows somente quando a ISO contém o WinPE de inicialização.
+            if (lower.Contains("sources/boot.wim"))
             {
                 return new BootFileInfo
                 {
@@ -1589,6 +1753,18 @@ namespace KitLugia.Core
                 };
             }
 
+            // Detectar Clover por assinatura própria; EFI/BOOT é comum em várias distros.
+            if (lower.Contains("clover") || lower.Contains("efi/clover/"))
+            {
+                return new BootFileInfo
+                {
+                    Description = "Clover Bootloader",
+                    IsWim = false,
+                    IsEfi = true,
+                    EfiPath = lower.Contains("efi/clover/cloverx64.efi") ? "EFI/CLOVER/CLOVERX64.EFI" : "EFI/BOOT/BOOTX64.EFI"
+                };
+            }
+
             // Detectar Linux genérico
             if (lower.Contains("isolinux.bin") || lower.Contains("vmlinuz") || lower.Contains("initrd"))
             {
@@ -1598,6 +1774,26 @@ namespace KitLugia.Core
                     IsWim = false,
                     IsEfi = true,
                     EfiPath = "EFI/BOOT/BOOTX64.EFI"
+                };
+            }
+
+            // EFI genérico só depois de excluir Windows/WinPE e identificar as assinaturas conhecidas.
+            if (lower.Contains("efi/boot/bootx64.efi") || lower.Contains("efi/boot/grubx64.efi") ||
+                lower.Contains("efi/ubuntu/shimx64.efi") || lower.Contains("efi/fedora/shimx64.efi") ||
+                lower.Contains("efi/debian/shimx64.efi") || lower.Contains("efi/clover/cloverx64.efi") ||
+                lower.Contains("efi/refind/refind_x64.efi"))
+            {
+                string detectedEfiPath = new[]
+                {
+                    "EFI/ubuntu/shimx64.efi", "EFI/fedora/shimx64.efi", "EFI/debian/shimx64.efi",
+                    "EFI/CLOVER/CLOVERX64.EFI", "EFI/refind/refind_x64.efi", "EFI/BOOT/grubx64.efi", "EFI/BOOT/BOOTX64.EFI"
+                }.FirstOrDefault(candidate => lower.Contains(candidate.ToLowerInvariant())) ?? "EFI/BOOT/BOOTX64.EFI";
+                return new BootFileInfo
+                {
+                    Description = "Generic EFI Bootloader",
+                    IsWim = false,
+                    IsEfi = true,
+                    EfiPath = detectedEfiPath
                 };
             }
 
@@ -2246,7 +2442,8 @@ namespace KitLugia.Core
             });
         }
 
-        public static async Task<bool> PatchLinuxConfig(string driveLetter)
+        // Implementação antiga preservada apenas para referência; o fluxo atual nunca modifica grub.cfg/syslinux.cfg automaticamente.
+        private static async Task<bool> PatchLinuxConfigLegacy(string driveLetter)
         {
             Log("Iniciando varredura e patch de configurações Linux (Turbo Boot)...");
             return await Task.Run(() =>
@@ -2370,13 +2567,9 @@ namespace KitLugia.Core
             });
         }
 
-        /// <summary>
-        /// Substitui o Windows Boot Manager no ESP pelo rEFInd.
-        /// rEFInd auto-detecta Windows e Linux e mostra menu gráfico.
-        /// Funciona em qualquer firmware UEFI (inclusive VMware) pois
-        /// mantém a entrada de boot original do firmware.
-        /// </summary>
-        public static async Task<string?> CreateDirectNvramBoot(string winbootDrive, string linuxDescription)
+        /// <summary>LEGACY: implementação BCD baseada em clone de {bootmgr}; mantida apenas como referência, sem callers.</summary>
+        // Implementação antiga BCD/{bootmgr}; mantida privada e sem callers para impedir seu uso acidental.
+        private static async Task<string?> CreateDirectNvramBootLegacy(string winbootDrive, string linuxDescription)
         {
             Log("Criando Entrada de Boot EFI Direta (NVRAM/BCD)...");
 
@@ -2445,6 +2638,202 @@ namespace KitLugia.Core
                 Log($"Aviso: A placa-mãe não suporta fwbootmgr dinâmico. Você poderá escolher no submenu do Windows. Erro: {fwOut}");
 
             return guid;
+        }
+
+        private sealed record FirmwarePartitionInfo(int PartitionNumber, long OffsetBytes, long SizeBytes,
+            string PartitionGuid, int LogicalSectorSize, string FileSystem);
+
+        private static async Task<FirmwarePartitionInfo> GetFirmwarePartitionInfoAsync(string driveLetter)
+        {
+            string drive = NormalizeBootDriveLetter(driveLetter);
+            if (drive.Length != 1) throw new ArgumentException("Letra de unidade inválida.");
+
+            const string script = "$ErrorActionPreference='Stop'; $p=Get-Partition -DriveLetter $env:KL_WINBOOT_DRIVE -ErrorAction Stop; $d=Get-Disk -Number $p.DiskNumber -ErrorAction Stop; $v=Get-Volume -Partition $p -ErrorAction Stop; if($d.PartitionStyle -ne 'GPT'){throw 'A partição do carregador não está em disco GPT.'}; Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f [int]$p.DiskNumber,[int]$p.PartitionNumber,[int64]$p.Offset,[int64]$p.Size,[string]$p.Guid,[int]$d.LogicalSectorSize,[string]$d.PartitionStyle,[string]$v.FileSystem)";
+            using var process = new Process();
+            process.StartInfo = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            process.StartInfo.ArgumentList.Add("-NoProfile");
+            process.StartInfo.ArgumentList.Add("-NonInteractive");
+            process.StartInfo.ArgumentList.Add("-Command");
+            process.StartInfo.ArgumentList.Add(script);
+            process.StartInfo.Environment["KL_WINBOOT_DRIVE"] = drive;
+            if (!process.Start()) throw new InvalidOperationException("Não foi possível consultar a partição EFI.");
+
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                throw new TimeoutException("A consulta da partição EFI excedeu 20 segundos.");
+            }
+
+            string output = await stdout.ConfigureAwait(false);
+            string error = await stderr.ConfigureAwait(false);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException($"Consulta da partição {drive}: falhou: {error} {output}");
+            string? row = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .LastOrDefault(line => line.Trim().Split('|').Length == 8);
+            if (row == null) throw new InvalidDataException("PowerShell não retornou os dados estruturados da partição.");
+            string[] fields = row.Trim().Split('|');
+            if (!int.TryParse(fields[1], out int partitionNumber) ||
+                !long.TryParse(fields[2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long offset) ||
+                !long.TryParse(fields[3], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long size) ||
+                !Guid.TryParse(fields[4].Trim('{', '}'), out Guid partitionGuid) ||
+                !int.TryParse(fields[5], out int sectorSize) || partitionNumber <= 0 || offset < 0 || size <= 0 || sectorSize <= 0 ||
+                offset % sectorSize != 0 || size % sectorSize != 0)
+                throw new InvalidDataException("Identidade GPT ou geometria da partição inválida.");
+            string fileSystem = fields[7].Trim();
+            if (!fileSystem.Equals("FAT32", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"A partição {drive}: usa {fileSystem}, mas o boot EFI direto exige FAT32 para leitura nativa pelo firmware. O Kit não tentará inicializar GRUB de NTFS/exFAT.");
+            return new FirmwarePartitionInfo(partitionNumber, offset, size, partitionGuid.ToString("D"), sectorSize, fileSystem);
+        }
+
+        private static bool IsCompatibleEfiImage(string path, out string reason)
+        {
+            reason = "";
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var reader = new BinaryReader(stream);
+                if (stream.Length < 0x40 || reader.ReadUInt16() != 0x5A4D)
+                { reason = "Cabeçalho DOS inválido."; return false; }
+                stream.Position = 0x3C;
+                int peOffset = reader.ReadInt32();
+                if (peOffset < 0x40 || peOffset > stream.Length - 6)
+                { reason = "Offset PE inválido."; return false; }
+                stream.Position = peOffset;
+                if (reader.ReadUInt32() != 0x00004550)
+                { reason = "Assinatura PE inválida."; return false; }
+                ushort machine = reader.ReadUInt16();
+                stream.Position = peOffset + 20;
+                ushort optionalHeaderSize = reader.ReadUInt16();
+                stream.Position = peOffset + 24 + 68;
+                if (optionalHeaderSize < 70 || stream.Position + 2 > stream.Length)
+                { reason = "Cabeçalho opcional PE truncado."; return false; }
+                ushort subsystem = reader.ReadUInt16();
+                if (subsystem != 10)
+                { reason = $"O arquivo PE não é um EFI Application (subsystem={subsystem})."; return false; }
+                ushort expected = RuntimeInformation.OSArchitecture switch
+                {
+                    Architecture.X64 => 0x8664,
+                    Architecture.X86 => 0x014c,
+                    Architecture.Arm64 => 0xAA64,
+                    _ => 0
+                };
+                if (expected == 0 || machine != expected)
+                { reason = $"Arquitetura incompatível (PE 0x{machine:X4}; Windows {RuntimeInformation.OSArchitecture})."; return false; }
+                return true;
+            }
+            catch (Exception ex) { reason = ex.GetBaseException().Message; return false; }
+        }
+
+        /// <summary>Cria uma entrada de firmware Boot#### real e agenda BootNext uma única vez.</summary>
+        public static async Task<string?> CreateDirectFirmwareBoot(string winbootDrive, string linuxDescription)
+        {
+            int createdBootNumber = -1;
+            int? previousBootNext = null;
+            bool bootNextCaptured = false;
+            bool bootNextChanged = false;
+            try
+            {
+                string drive = NormalizeBootDriveLetter(winbootDrive);
+                if (drive.Length != 1) throw new ArgumentException("Letra da unidade Winboot inválida.");
+                if (!HopFirmware.IsUefi()) throw new InvalidOperationException("O Windows não foi iniciado em modo UEFI.");
+                previousBootNext = HopFirmware.BootNext();
+                bootNextCaptured = true;
+                if (previousBootNext is int pending)
+                    throw new InvalidOperationException($"Já existe BootNext pendente (Boot{pending:X4}); não será sobrescrito.");
+
+                string[] candidates =
+                {
+                    $"{drive}:\\EFI\\ubuntu\\shimx64.efi",
+                    $"{drive}:\\EFI\\fedora\\shimx64.efi",
+                    $"{drive}:\\EFI\\debian\\shimx64.efi",
+                    $"{drive}:\\EFI\\opensuse\\shim.efi",
+                    $"{drive}:\\EFI\\CLOVER\\CLOVERX64.EFI",
+                    $"{drive}:\\EFI\\refind\\refind_x64.efi",
+                    $"{drive}:\\EFI\\BOOT\\grubx64.efi",
+                    $"{drive}:\\EFI\\ubuntu\\grubx64.efi",
+                    $"{drive}:\\EFI\\BOOT\\BOOTX64.EFI"
+                };
+                string? loader = candidates.FirstOrDefault(File.Exists);
+                if (loader == null) throw new FileNotFoundException("Nenhum carregador EFI suportado foi encontrado.");
+                if (!IsCompatibleEfiImage(loader, out string imageError))
+                    throw new InvalidDataException($"O carregador EFI não passou na validação: {imageError}");
+
+                string relativePath = loader.Substring(2).Replace('/', '\\');
+                if (!relativePath.StartsWith('\\') || relativePath.Contains("..", StringComparison.Ordinal))
+                    throw new InvalidDataException("Caminho EFI relativo inválido.");
+
+                FirmwarePartitionInfo partition = await GetFirmwarePartitionInfoAsync(drive).ConfigureAwait(false);
+                long startLba = partition.OffsetBytes / partition.LogicalSectorSize;
+                long sizeLba = partition.SizeBytes / partition.LogicalSectorSize;
+                if (sizeLba <= 0) throw new InvalidDataException("Tamanho da partição em setores inválido.");
+
+                HopFirmware.CheckAccess();
+                if (!HopFirmware.BootNextSticks())
+                    throw new InvalidOperationException("O firmware não confirmou permissão para gravar BootNext.");
+
+                string description = "KitLugia Winboot EFI: " + SanitizeDescription(linuxDescription);
+                createdBootNumber = HopFirmware.CreateBootEntry(description, partition.PartitionNumber,
+                    startLba, sizeLba, partition.PartitionGuid, relativePath);
+                Log($"Entrada EFI criada: Boot{createdBootNumber:X4}, partição GPT {partition.PartitionGuid}, {relativePath}");
+
+                BootEntry? createdEntry = HopFirmware.ListEntries().FirstOrDefault(entry => entry.Number == createdBootNumber);
+                if (createdEntry == null || !string.Equals(createdEntry.PartitionGuid, "{" + partition.PartitionGuid + "}", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(createdEntry.Path, relativePath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("A releitura de Boot#### não corresponde à partição GPT e ao caminho EFI solicitados.");
+
+                if (HopFirmware.BootNext() is int changedByOtherTool)
+                    throw new InvalidOperationException($"Outro processo definiu BootNext=Boot{changedByOtherTool:X4} durante a preparação. O Kit não irá sobrescrevê-lo.");
+                bootNextChanged = true;
+                HopFirmware.SetBootNext(createdBootNumber);
+                if (HopFirmware.BootNext() != createdBootNumber)
+                    throw new InvalidOperationException("A releitura de BootNext não confirmou a entrada criada.");
+
+                foreach (int old in HopFirmware.FindEntries("KitLugia Winboot EFI:").Where(n => n != createdBootNumber))
+                {
+                    try { HopFirmware.DeleteBootEntry(old, clearBootNext: false); Log($"Entrada UEFI antiga do Kit removida: Boot{old:X4}"); }
+                    catch (Exception cleanupError) { Log($"Aviso ao remover Boot{old:X4}: {cleanupError.Message}"); }
+                }
+
+                if (HopFirmware.BootNext() != createdBootNumber)
+                    throw new InvalidOperationException("BootNext foi alterado depois da primeira confirmação; o Kit cancelou a operação.");
+
+                Log($"BootNext confirmado para Boot{createdBootNumber:X4}. A entrada Boot#### permanece gravada; a exibição no menu depende do firmware.");
+                return $"UEFI:Boot{createdBootNumber:X4}";
+            }
+            catch (Exception ex)
+            {
+                Log($"Falha ao preparar entrada UEFI: {ex.GetBaseException().Message}");
+                if (createdBootNumber >= 0)
+                {
+                    try { HopFirmware.DeleteBootEntry(createdBootNumber); }
+                    catch (Exception cleanupError) { Log($"Rollback não removeu Boot{createdBootNumber:X4}: {cleanupError.Message}"); }
+                }
+                try
+                {
+                    if (bootNextCaptured && bootNextChanged)
+                    {
+                        if (HopFirmware.BootNext() == createdBootNumber)
+                        {
+                            if (previousBootNext.HasValue) HopFirmware.SetBootNext(previousBootNext.Value);
+                            else HopFirmware.ClearBootNext();
+                        }
+                        else Log("BootNext já não aponta para a entrada desta operação; preservando o valor definido por outro processo.");
+                    }
+                }
+                catch (Exception restoreError) { Log($"Falha ao restaurar BootNext: {restoreError.Message}"); }
+                return null;
+            }
         }
 
         private static async Task<string?> MountEspAsync()
@@ -2925,7 +3314,7 @@ namespace KitLugia.Core
                         
                         // Limpa BCD primeiro
                         var (enumCode, enumOutput) = await RunProcessCaptured("bcdedit.exe", "/enum all");
-                        string bcdPattern = @"(identifier|identificador)\s+({[a-fA-F0-9-]+})[\s\S]*?description\s+(KitLugia Winboot Setup|Sergei Strelec PE|Generic Multi-ISO / Linux)";
+                        string bcdPattern = @"(identifier|identificador)\s+({[a-fA-F0-9-]+})[\s\S]*?description\s+(KitLugia Winboot Setup|Sergei Strelec PE|Generic Multi-ISO / Linux|Generic EFI Bootloader)";
                         var bcdMatches = Regex.Matches(enumOutput, bcdPattern, RegexOptions.IgnoreCase);
                         foreach (Match m in bcdMatches)
                         {

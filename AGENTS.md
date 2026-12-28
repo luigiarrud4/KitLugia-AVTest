@@ -13558,3 +13558,22 @@ os 'i' de informacao e textos mais faceis".
   TrayIconService.ReloadDiskProcessLimits() reaplica tudo via ApplyDiskGuardSettings.
 - Testes: DiskGuardProbe cobre ThrottleManually/ReleaseManual e config persistida
   (notepad 40% -> throttled -> lista vazia -> liberado). DiskCardProbe OK. Build 0/0.
+
+## 2026-12-27 — Task Scheduler: uso de CPU global no RAM Limiter
+- IDA Pro 9.3 confirmou `taskschd.msc` como console XML MMC; `taskschd.dll`/`schedsvc.dll` são C++/MSVC x64. `schedsvc.dll` usa PCW/Processor Information para disponibilidade da CPU, WMI para disco e `NtPowerInformation` para bateria/energia/execução; não contém rotina de temperatura CPU/GPU.
+- O Kit já possuía os equivalentes úteis: `GetSystemTimes`/PDH para CPU, `CallNtPowerInformation`, PDH/RAPL para watts, PDH Thermal Zone, D3DKMT para temperatura GPU e AC/DC em `GamingLatencyPowerProfile`.
+- Integração nova: RAM Limiter Governador agora exige CPU global <20%, além de CPU do alvo <3%, faults <100/s e RAM livre >=2 GB, antes de executar `EmptyWorkingSet`. A amostra global é coletada uma vez por ciclo e compartilhada entre grupos; se indisponível, não faz trim agressivo. Teto suave continua ativo e modo Direto preserva a configuração explícita.
+- `Win32Api.GetSystemCpuLoad()` ganhou cache de 200 ms para ProBalance/RAM Limiter não consumirem deltas quase nulos em chamadas próximas.
+- Validação: GUI Release 0 avisos/0 erros; RamLimiterBench OK (gate global, amostra única, cache, modos existentes); `git diff --check` OK. Nenhum processo real, Registro, tarefa, serviço, driver ou plano de energia foi alterado. Sem commit/deploy.
+- Documento: `docs/TASK_SCHEDULER_IDLE_INTEGRATION_2026-12-27.md`.
+
+### Complemento de validação — Task Scheduler / RAM Limiter
+- `RamLimiterBench` também executou uma leitura real e somente-leitura de `Win32Api.GetSystemCpuLoad()`: baseline `-1`, segunda amostra `68%` e chamada imediata retornou o mesmo `68%`, validando o cache de 200 ms. O harness não chamou EmptyWorkingSet nem alterou processos.
+- `dotnet build KitLugia.sln -c Release --no-restore`: 0 avisos / 0 erros.
+
+
+## 2026-12-27 — Aero Peek preservado
+- Removido EnableAeroPeek=0 do perfil Gaming Latency e removida sua exigência de estado na verificação.
+- Reversão do perfil não força mais EnableAeroPeek=1; a configuração fica fora do escopo do tweak.
+- App.OnStartup chama SystemTweaks.EnsureAeroPeekEnabled(), que só altera o valor quando encontra explicitamente DWORD 0, grava 1 e confirma a leitura. Valor ausente permanece no padrão do Windows.
+- Reparo Aero Snap/Peek também ativa e verifica EnableAeroPeek=1. Documentação: docs/AERO_PEEK_ORIGEM_E_DECISAO_2026-12-27.md.

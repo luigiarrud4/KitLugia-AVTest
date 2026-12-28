@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -22,6 +23,8 @@ namespace KitLugia.GUI.Pages
         private bool _loadedOnce;
         private bool _cleanedUp;
         private CancellationTokenSource? _statusLoadCts;
+        // Leitura real de cada toggle (mesma funcao usada na carga inicial e na relevura apos aplicar).
+        private readonly Dictionary<System.Windows.Controls.CheckBox, Func<bool>> _toggleReaders = new();
 
         private static int _sfcProgress;
         private static string _sfcStatus = "";
@@ -79,6 +82,7 @@ namespace KitLugia.GUI.Pages
             _statusLoadCts = cts;
             var token = cts.Token;
             _isLoading = true;
+            bool loadSucceeded = false;
 
             // Os controles são apenas capturados na UI; todas as consultas de Registro
             // e BCDEdit acontecem no worker. O código antigo fazia Task.Run seguido de
@@ -117,7 +121,7 @@ namespace KitLugia.GUI.Pages
                 (ChkDisableSnapAssist, StatusDisableSnapAssist, () => ReadRegCuDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssist", 1) == 0),
                 (ChkMouseAccel, StatusMouseAccel, () => ReadRegCuDword(@"Control Panel\Mouse", "MouseSpeed") == 0),
                 (ChkKeyboard, StatusKeyboard, () => ReadRegCuDword(@"Control Panel\Keyboard", "KeyboardSpeed") == 31),
-                (ChkCursorSuppression, StatusCursorSuppression, () => ReadRegCuCursorMask() == false),
+                (ChkCursorSuppression, StatusCursorSuppression, () => ReadRegCuCursorMask()),
                 (ChkDisableMinidumps, StatusDisableMinidumps, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled") == 0),
                 (ChkDisableAutoRebootCrash, StatusDisableAutoRebootCrash, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot") == 0),
                 (ChkZeroStartupDelay, StatusZeroStartupDelay, () => ReadRegDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec") == 0),
@@ -142,6 +146,10 @@ namespace KitLugia.GUI.Pages
                 (ChkKeyboardDataQueue, StatusKeyboardDataQueue, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", 0) == 100),
                 (ChkMouseDataQueue, StatusMouseDataQueue, () => ReadRegDword(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", 0) == 100)
             };
+
+            _toggleReaders.Clear();
+            foreach (var toggle in toggles)
+                _toggleReaders[toggle.CheckBox] = toggle.Read;
 
             try
             {
@@ -199,15 +207,23 @@ namespace KitLugia.GUI.Pages
                     BtnDism.IsEnabled = true;
                     BtnDism.Content = _dismStatus;
                 }
+
+                loadSucceeded = true;
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) { Logger.LogError("ExmTweaksPage.LoadCurrentStatus", ex.ToString()); }
+            catch (Exception ex)
+            {
+                Logger.LogError("ExmTweaksPage.LoadCurrentStatus", ex.ToString());
+                if (!token.IsCancellationRequested && IsLoaded && Application.Current.MainWindow is MainWindow mw)
+                    mw.ShowError("EXM TWEAKS", "Não foi possível consultar todos os estados. Nenhum ajuste foi alterado; volte à página para tentar outra leitura.");
+            }
             finally
             {
                 if (ReferenceEquals(_statusLoadCts, cts))
                 {
                     _statusLoadCts = null;
-                    _isLoading = false;
+                    // Só libera os cliques quando a leitura terminou com sucesso.
+                    _isLoading = !loadSucceeded;
                 }
                 cts.Dispose();
             }
@@ -223,6 +239,74 @@ namespace KitLugia.GUI.Pages
         {
             chk.IsChecked = isActive;
             UpdateLabel(status, isActive, textActive, textInactive);
+        }
+
+        // Escrita em background, relevura do estado real e so sincroniza/exibe sucesso
+        // quando o Registro (ou bcdedit) confirma o valor solicitado.
+        private async Task ApplyVerifiedToggleAsync(
+            System.Windows.Controls.CheckBox checkBox,
+            TextBlock status,
+            Action<bool> apply,
+            string title,
+            string messageActive,
+            string messageInactive)
+        {
+            if (_isLoading || _cleanedUp)
+            {
+                RejectWhileLoading(checkBox);
+                return;
+            }
+            bool requested = checkBox.IsChecked == true;
+            checkBox.IsEnabled = false;
+            try
+            {
+                await Task.Run(() => apply(requested));
+                bool actual = await Task.Run(() => _toggleReaders.TryGetValue(checkBox, out var read) && read());
+                SetToggle(checkBox, status, actual);
+                if (actual != requested)
+                {
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(title, "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real.");
+                    return;
+                }
+                ShowInfo(title, requested ? messageActive : messageInactive);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(title, ex.Message);
+                bool actual = await ReadActualStateAsync(checkBox, !requested);
+                SetToggle(checkBox, status, actual);
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError(title, ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
+            }
+        }
+
+        // Releitura protegida para uso dentro de blocos catch de handlers async void:
+        // uma excecao aqui nao pode escapar para o Dispatcher.
+        private async Task<bool> ReadActualStateAsync(System.Windows.Controls.CheckBox checkBox, bool fallback)
+        {
+            try
+            {
+                if (_toggleReaders.TryGetValue(checkBox, out var read))
+                    return await Task.Run(read);
+            }
+            catch (Exception verifyEx)
+            {
+                Logger.LogWarning("Verificação", $"Falha ao reler estado após erro: {verifyEx.Message}");
+            }
+            return fallback;
+        }
+
+        private void RejectWhileLoading(object sender)
+        {
+            if (sender is System.Windows.Controls.CheckBox cb)
+                cb.IsChecked = !(cb.IsChecked == true);
+            if (Application.Current.MainWindow is MainWindow mw)
+                mw.ShowError("EXM TWEAKS", "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
         }
 
         private static int ReadRegDword(string keyPath, string valueName, int defaultValue = 0)
@@ -313,196 +397,161 @@ namespace KitLugia.GUI.Pages
 
         // --- REDE ---
 
-        private void ChkTcpInitialRto_Click(object sender, RoutedEventArgs e)
+        private async void ChkTcpInitialRto_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkTcpInitialRto, StatusTcpInitialRto, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkTcpInitialRto.IsChecked == true;
-            if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto", 2000, RegistryValueKind.DWord);
-            else
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto", 3000, RegistryValueKind.DWord);
-            UpdateLabel(StatusTcpInitialRto, active);
-            ShowInfo("TCP InitialRto", active ? "Definido para 2000ms (estabilidade)." : "Restaurado para 3000ms (padrão).");
+                if (active)
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto", 2000, RegistryValueKind.DWord);
+                else
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "InitialRto", 3000, RegistryValueKind.DWord);
+            }, "TCP InitialRto", "Definido para 2000ms (estabilidade).", "Restaurado para 3000ms (padrão).");
         }
 
-        private void ChkTcpNonBestEffort_Click(object sender, RoutedEventArgs e)
+        private async void ChkTcpNonBestEffort_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkTcpNonBestEffort, StatusTcpNonBestEffort, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkTcpNonBestEffort.IsChecked == true;
-            if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit", 0, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Psched", true);
-                key?.DeleteValue("NonBestEffortLimit", false);
-            }
-            UpdateLabel(StatusTcpNonBestEffort, active);
-            ShowInfo("QoS", active ? "Política Limit reservable bandwidth habilitada com limite de reserva em 0%." : "Política removida; o Windows volta ao padrão (80% de reserva máxima para solicitações QoS).");
+                if (active)
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit", 0, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Psched", true);
+                    key?.DeleteValue("NonBestEffortLimit", false);
+                }
+            }, "QoS", "Política Limit reservable bandwidth habilitada com limite de reserva em 0%.", "Política removida; o Windows volta ao padrão (80% de reserva máxima para solicitações QoS).");
         }
 
-        private void ChkTcpDefaultTtl_Click(object sender, RoutedEventArgs e)
+        private async void ChkTcpDefaultTtl_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkTcpDefaultTtl, StatusTcpDefaultTtl, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkTcpDefaultTtl.IsChecked == true;
-            if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "DefaultTTL", 64, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
-                key?.DeleteValue("DefaultTTL", false);
-            }
-            UpdateLabel(StatusTcpDefaultTtl, active);
-            ShowInfo("TCP DefaultTTL", active ? "TTL definido para 64." : "Restaurado.");
+                if (active)
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "DefaultTTL", 64, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
+                    key?.DeleteValue("DefaultTTL", false);
+                }
+            }, "TCP DefaultTTL", "TTL definido para 64.", "Restaurado.");
         }
 
-        private void ChkTcp1323_Click(object sender, RoutedEventArgs e)
+        private async void ChkTcp1323_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkTcp1323, StatusTcp1323, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkTcp1323.IsChecked == true;
-            if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP1323Opts", 1, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
-                key?.DeleteValue("TCP1323Opts", false);
-            }
-            UpdateLabel(StatusTcp1323, active);
-            ShowInfo("TCP1323", active ? "Timestamps + Window Scaling ativados." : "Restaurado.");
+                if (active)
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP1323Opts", 1, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
+                    key?.DeleteValue("TCP1323Opts", false);
+                }
+            }, "TCP1323", "Timestamps + Window Scaling ativados.", "Restaurado.");
         }
 
-        private void ChkTcpMaxDupAcks_Click(object sender, RoutedEventArgs e)
+        private async void ChkTcpMaxDupAcks_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkTcpMaxDupAcks, StatusTcpMaxDupAcks, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkTcpMaxDupAcks.IsChecked == true;
-            if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "MaxDupAcks", 2, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
-                key?.DeleteValue("MaxDupAcks", false);
-            }
-            UpdateLabel(StatusTcpMaxDupAcks, active);
-            ShowInfo("MaxDupAcks", active ? "Threshold de ACK duplicado=2." : "Restaurado.");
+                if (active)
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "MaxDupAcks", 2, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", true);
+                    key?.DeleteValue("MaxDupAcks", false);
+                }
+            }, "MaxDupAcks", "Threshold de ACK duplicado=2.", "Restaurado.");
         }
 
-        private void ChkDisableWsd_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWsd_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableWsd, StatusDisableWsd, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableWsd.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableWsd", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableWsd, active);
-            ShowInfo("WSD", active ? "Web Services Discovery desligado." : "WSD ligado.");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableWsd", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "WSD", "Web Services Discovery desligado.", "WSD ligado.");
         }
 
-        private void ChkDisableMdns_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMdns_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableMdns, StatusDisableMdns, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableMdns.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mDNS", "Start", active ? 4 : 3, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableMdns, active);
-            ShowInfo("mDNS", active ? "mDNS desativado (Start=4)." : "mDNS manual (Start=3).");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mDNS", "Start", active ? 4 : 3, RegistryValueKind.DWord);
+            }, "mDNS", "mDNS desativado (Start=4).", "mDNS manual (Start=3).");
         }
 
-        private void ChkDisableLltd_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableLltd_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableLltd, StatusDisableLltd, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableLltd.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\lltdsvc", "Start", active ? 4 : 3, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableLltd, active);
-            ShowInfo("LLTD", active ? "lltdsvc desativado (Start=4)." : "lltdsvc manual (Start=3).");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\lltdsvc", "Start", active ? 4 : 3, RegistryValueKind.DWord);
+            }, "LLTD", "lltdsvc desativado (Start=4).", "lltdsvc manual (Start=3).");
         }
 
-        private void ChkDisableBandwidthThrottle_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableBandwidthThrottle_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableBandwidthThrottle, StatusDisableBandwidthThrottle, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableBandwidthThrottle.IsChecked == true;
-            if (active)
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "DisableBandwidthThrottle", 1, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", true);
-                key?.DeleteValue("DisableBandwidthThrottle", false);
-            }
-            UpdateLabel(StatusDisableBandwidthThrottle, active);
-            ShowInfo("Bandwidth Throttle", active ? "Limitação de banda desativada." : "Restaurado.");
+                if (active)
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "DisableBandwidthThrottle", 1, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", true);
+                    key?.DeleteValue("DisableBandwidthThrottle", false);
+                }
+            }, "Bandwidth Throttle", "Limitação de banda desativada.", "Restaurado.");
         }
 
         private async void BtnFlushNetworkCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
+            if (_isLoading || _cleanedUp) return;
             var btn = (System.Windows.Controls.Button)sender;
-            btn.IsEnabled = false;
-            btn.Content = "Limpando...";
-            UpdateLabel(StatusFlushNetworkCache, true, "Limpando...");
-            await Task.Run(() =>
+            try
             {
-                try
+                btn.IsEnabled = false;
+                btn.Content = "Limpando...";
+                UpdateLabel(StatusFlushNetworkCache, true, "Limpando...");
+                await Task.Run(() =>
                 {
-                    foreach (var cmd in new[]
+                    try
                     {
-                        "netsh int ip delete arpcache",
-                        "netsh int ip delete destinationcache",
-                        "netsh int ip delete routecache",
-                        "netsh int ip delete neighbors",
-                        "ipconfig /flushdns",
-                        "ipconfig /registerdns"
-                    })
-                    {
-                        var psi = new ProcessStartInfo("cmd.exe", $"/c {cmd}")
+                        foreach (var cmd in new[]
                         {
-                            CreateNoWindow = true,
-                            UseShellExecute = false
-                        };
-                        using var p = Process.Start(psi);
-                        p?.WaitForExit(5000);
+                            "netsh int ip delete arpcache",
+                            "netsh int ip delete destinationcache",
+                            "netsh int ip delete routecache",
+                            "netsh int ip delete neighbors",
+                            "ipconfig /flushdns",
+                            "ipconfig /registerdns"
+                        })
+                        {
+                            var psi = new ProcessStartInfo("cmd.exe", $"/c {cmd}")
+                            {
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            };
+                            using var p = Process.Start(psi);
+                            p?.WaitForExit(5000);
+                        }
                     }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            });
-            UpdateLabel(StatusFlushNetworkCache, true, "Cache Limpo!");
-            btn.Content = "Feito!";
-            btn.IsEnabled = true;
-            ShowSuccess("Rede", "ARP, DNS, Route, Destination e Neighbors limpos com sucesso.");
+                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                });
+                UpdateLabel(StatusFlushNetworkCache, true, "Cache Limpo!");
+                btn.Content = "Feito!";
+                btn.IsEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("Rede", ex.Message);
+                UpdateTransientLabel(StatusFlushNetworkCache, false, "", "Falhou");
+                btn.Content = "Falhou";
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("Rede", ex.Message);
+            }
+            finally
+            {
+                btn.IsEnabled = true;
+            }
         }
 
         // --- BCDEDIT ---
@@ -530,7 +579,9 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogWarning("BCDEDIT", ex.Message);
-                ChkX2Apic.IsChecked = !active;
+                bool actual = await ReadActualStateAsync(ChkX2Apic, !active);
+                ChkX2Apic.IsChecked = actual;
+                UpdateLabel(StatusX2Apic, actual);
                 ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
             }
             finally
@@ -562,7 +613,9 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogWarning("BCDEDIT", ex.Message);
-                ChkIncreaseUserVa.IsChecked = !active;
+                bool actual = await ReadActualStateAsync(ChkIncreaseUserVa, !active);
+                ChkIncreaseUserVa.IsChecked = actual;
+                UpdateLabel(StatusIncreaseUserVa, actual);
                 ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
             }
             finally
@@ -594,7 +647,9 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogWarning("BCDEDIT", ex.Message);
-                ChkDisableDynamicTick.IsChecked = !active;
+                bool actual = await ReadActualStateAsync(ChkDisableDynamicTick, !active);
+                ChkDisableDynamicTick.IsChecked = actual;
+                UpdateLabel(StatusDisableDynamicTick, actual);
                 ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
             }
             finally
@@ -626,7 +681,9 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogWarning("BCDEDIT", ex.Message);
-                ChkTpmBootEntropy.IsChecked = !active;
+                bool actual = await ReadActualStateAsync(ChkTpmBootEntropy, !active);
+                ChkTpmBootEntropy.IsChecked = actual;
+                UpdateLabel(StatusTpmBootEntropy, actual);
                 ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
             }
             finally
@@ -658,7 +715,9 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogWarning("BCDEDIT", ex.Message);
-                ChkUsePhysicalDest.IsChecked = !active;
+                bool actual = await ReadActualStateAsync(ChkUsePhysicalDest, !active);
+                ChkUsePhysicalDest.IsChecked = actual;
+                UpdateLabel(StatusUsePhysicalDest, actual);
                 ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
             }
             finally
@@ -690,7 +749,9 @@ namespace KitLugia.GUI.Pages
             catch (Exception ex)
             {
                 Logger.LogWarning("BCDEDIT", ex.Message);
-                ChkUseLegacyApic.IsChecked = !active;
+                bool actual = await ReadActualStateAsync(ChkUseLegacyApic, !active);
+                ChkUseLegacyApic.IsChecked = actual;
+                UpdateLabel(StatusUseLegacyApic, actual);
                 ShowInfo("BCDEDIT", "Falha ao executar bcdedit: " + ex.Message);
             }
             finally
@@ -722,358 +783,248 @@ namespace KitLugia.GUI.Pages
             Registry.SetValue($@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{serviceName}", "Start", startValue, RegistryValueKind.DWord);
         }
 
-        private void ChkDisableLicenseManager_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableLicenseManager_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableLicenseManager, StatusDisableLicenseManager, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableLicenseManager.IsChecked == true;
-            SetServiceStart("LicenseManager", active ? 4 : 3);
-            UpdateLabel(StatusDisableLicenseManager, active);
-            ShowInfo("License Manager", active ? "Licenças da Store desativadas." : "Restaurado.");
+                SetServiceStart("LicenseManager", active ? 4 : 3);
+            }, "License Manager", "Licenças da Store desativadas.", "Restaurado.");
         }
 
-        private void ChkDisableWlidsvc_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWlidsvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableWlidsvc, StatusDisableWlidsvc, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableWlidsvc.IsChecked == true;
-            SetServiceStart("wlidsvc", active ? 4 : 3);
-            UpdateLabel(StatusDisableWlidsvc, active);
-            ShowInfo("wlidsvc", active ? "Microsoft Account sign-in desligado." : "Restaurado.");
+                SetServiceStart("wlidsvc", active ? 4 : 3);
+            }, "wlidsvc", "Microsoft Account sign-in desligado.", "Restaurado.");
         }
 
-        private void ChkDisableShpamsvc_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableShpamsvc_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableShpamsvc, StatusDisableShpamsvc, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableShpamsvc.IsChecked == true;
-            SetServiceStart("shpamsvc", active ? 4 : 3);
-            UpdateLabel(StatusDisableShpamsvc, active);
-            ShowInfo("shpamsvc", active ? "Shared PC Account desligado." : "Restaurado.");
+                SetServiceStart("shpamsvc", active ? 4 : 3);
+            }, "shpamsvc", "Shared PC Account desligado.", "Restaurado.");
         }
 
-        private void ChkDisableTablet_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableTablet_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableTablet, StatusDisableTablet, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableTablet.IsChecked == true;
-            SetServiceStart("TabletInputService", active ? 4 : 3);
-            SetServiceStart("TouchKeyboard", active ? 4 : 3);
-            UpdateLabel(StatusDisableTablet, active);
-            ShowInfo("Tablet/Touch", active ? "Serviços tablet e touch desativados." : "Restaurado.");
+                SetServiceStart("TabletInputService", active ? 4 : 3);
+                SetServiceStart("TouchKeyboard", active ? 4 : 3);
+            }, "Tablet/Touch", "Serviços tablet e touch desativados.", "Restaurado.");
         }
 
         // --- WINDOWS SETTINGS ---
 
-        private void ChkDisableLockScreen_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableLockScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableLockScreen, StatusDisableLockScreen, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableLockScreen.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Personalization");
-            if (key != null && active)
-                key.SetValue("NoLockScreen", 1, RegistryValueKind.DWord);
-            else if (key != null)
-                key.DeleteValue("NoLockScreen", false);
-            UpdateLabel(StatusDisableLockScreen, active);
-            ShowInfo("Lock Screen", active ? "Tela de bloqueio removida." : "Restaurada.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Personalization");
+                if (key != null && active)
+                    key.SetValue("NoLockScreen", 1, RegistryValueKind.DWord);
+                else if (key != null)
+                    key.DeleteValue("NoLockScreen", false);
+            }, "Lock Screen", "Tela de bloqueio removida.", "Restaurada.");
         }
 
-        private void ChkDisableToast_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableToast_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableToast, StatusDisableToast, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableToast.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
-            if (key != null && active)
-                key.SetValue("DisableNotificationCenter", 1, RegistryValueKind.DWord);
-            else if (key != null)
-                key.DeleteValue("DisableNotificationCenter", false);
-            UpdateLabel(StatusDisableToast, active);
-            ShowInfo("Toast", active ? "Notificações toast desativadas." : "Restauradas.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
+                if (key != null && active)
+                    key.SetValue("DisableNotificationCenter", 1, RegistryValueKind.DWord);
+                else if (key != null)
+                    key.DeleteValue("DisableNotificationCenter", false);
+            }, "Toast", "Notificações toast desativadas.", "Restauradas.");
         }
 
-        private void ChkDisableClipboard_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableClipboard_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableClipboard, StatusDisableClipboard, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableClipboard.IsChecked == true;
-            Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Clipboard", "EnableClipboardHistory", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableClipboard, active);
-            ShowInfo("Clipboard", active ? "Histórico de clipboard desativado." : "Restaurado.");
+                Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Clipboard", "EnableClipboardHistory", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Clipboard", "Histórico de clipboard desativado.", "Restaurado.");
         }
 
-        private void ChkDisableAutoInstall_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoInstall_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableAutoInstall, StatusDisableAutoInstall, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableAutoInstall.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate", "AutoDownload", active ? 2 : 0, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableAutoInstall, active);
-            ShowInfo("Store", active ? "Auto-instalação de apps desativada." : "Restaurada.");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate", "AutoDownload", active ? 2 : 0, RegistryValueKind.DWord);
+            }, "Store", "Auto-instalação de apps desativada.", "Restaurada.");
         }
 
-        private void ChkDisableBiometrics_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableBiometrics_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableBiometrics, StatusDisableBiometrics, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableBiometrics.IsChecked == true;
-            SetServiceStart("WbioSrvc", active ? 4 : 3);
-            UpdateLabel(StatusDisableBiometrics, active);
-            ShowInfo("Biometria", active ? "Serviço biométrico desativado." : "Restaurado.");
+                SetServiceStart("WbioSrvc", active ? 4 : 3);
+            }, "Biometria", "Serviço biométrico desativado.", "Restaurado.");
         }
 
-        private void ChkDisableSensors_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSensors_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableSensors, StatusDisableSensors, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableSensors.IsChecked == true;
-            SetServiceStart("SensorService", active ? 4 : 3);
-            UpdateLabel(StatusDisableSensors, active);
-            ShowInfo("Sensores", active ? "Serviço de sensores desativado." : "Restaurado.");
+                SetServiceStart("SensorService", active ? 4 : 3);
+            }, "Sensores", "Serviço de sensores desativado.", "Restaurado.");
         }
 
-        private void ChkDisableVisualAnimations_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableVisualAnimations_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableVisualAnimations, StatusDisableVisualAnimations, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableVisualAnimations.IsChecked == true;
-            Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", active ? 2 : 0, RegistryValueKind.DWord);
-            Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "DragFullWindows", active ? 0 : 1, RegistryValueKind.String);
-            Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "SmoothScroll", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableVisualAnimations, active);
-            ShowInfo("Visual", active ? "Composição, arrasto e scroll suave desligados." : "Restaurado.");
+                Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", active ? 2 : 0, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "DragFullWindows", active ? 0 : 1, RegistryValueKind.String);
+                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "SmoothScroll", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Visual", "Composição, arrasto e scroll suave desligados.", "Restaurado.");
         }
 
-        private void ChkKillMenu_Click(object sender, RoutedEventArgs e)
+        private async void ChkKillMenu_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkKillMenu, StatusKillMenu, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkKillMenu.IsChecked == true;
-            if (active)
-            {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", 1, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", 1000, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", 2000, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "MenuShowDelay", 0, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", 2000, RegistryValueKind.String);
-            }
-            else
-            {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", 0, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", 5000, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", 5000, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "MenuShowDelay", 400, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", 5000, RegistryValueKind.String);
-            }
-            UpdateLabel(StatusKillMenu, active);
-            ShowInfo("Menu Kill", active ? "AutoEndTasks=1, HungApp 1s, WaitToKill 2s, Menu=0." : "Restaurado para padrão.");
+                if (active)
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", 1, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", 1000, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", 2000, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "MenuShowDelay", 0, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", 2000, RegistryValueKind.String);
+                }
+                else
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "AutoEndTasks", 0, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "HungAppTimeout", 5000, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WaitToKillAppTimeout", 5000, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "MenuShowDelay", 400, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "WaitToKillServiceTimeout", 5000, RegistryValueKind.String);
+                }
+            }, "Menu Kill", "AutoEndTasks=1, HungApp 1s, WaitToKill 2s, Menu=0.", "Restaurado para padrão.");
         }
 
-        private void ChkHideTaskView_Click(object sender, RoutedEventArgs e)
+        private async void ChkHideTaskView_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkHideTaskView, StatusHideTaskView, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkHideTaskView.IsChecked == true;
-            Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusHideTaskView, active);
-            ShowInfo("Task View", active ? "Botão Task View escondido." : "Restaurado.");
+                Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Task View", "Botão Task View escondido.", "Restaurado.");
         }
 
-        private void ChkDisableMica_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMica_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableMica, StatusDisableMica, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableMica.IsChecked == true;
-            Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\Dwm", "MicaEnabled", active ? 0 : 1, RegistryValueKind.DWord);
-            Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableMica, active);
-            ShowInfo("Mica", active ? "Efeitos Mica e transparência desligados." : "Restaurado.");
+                Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\Dwm", "MicaEnabled", active ? 0 : 1, RegistryValueKind.DWord);
+                Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Mica", "Efeitos Mica e transparência desligados.", "Restaurado.");
         }
 
-        private void ChkDisableSnapAssist_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSnapAssist_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableSnapAssist, StatusDisableSnapAssist, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableSnapAssist.IsChecked == true;
-            Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssist", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableSnapAssist, active);
-            ShowInfo("Snap Assist", active ? "Snap Layouts/Assist desativado." : "Restaurado.");
+                Registry.SetValue(@"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssist", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Snap Assist", "Snap Layouts/Assist desativado.", "Restaurado.");
         }
 
         // --- MOUSE / TECLADO ---
 
-        private void ChkMouseAccel_Click(object sender, RoutedEventArgs e)
+        private async void ChkMouseAccel_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkMouseAccel, StatusMouseAccel, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkMouseAccel.IsChecked == true;
-            if (active)
-            {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseSpeed", 0, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold1", 0, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold2", 0, RegistryValueKind.String);
-            }
-            else
-            {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseSpeed", 1, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold1", 6, RegistryValueKind.String);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold2", 10, RegistryValueKind.String);
-            }
-            UpdateLabel(StatusMouseAccel, active);
-            ShowInfo("Mouse", active ? "Aceleração do mouse desativada." : "Restaurada.");
+                if (active)
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseSpeed", 0, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold1", 0, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold2", 0, RegistryValueKind.String);
+                }
+                else
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseSpeed", 1, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold1", 6, RegistryValueKind.String);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Mouse", "MouseThreshold2", 10, RegistryValueKind.String);
+                }
+            }, "Mouse", "Aceleração do mouse desativada.", "Restaurada.");
         }
 
-        private void ChkKeyboard_Click(object sender, RoutedEventArgs e)
+        private async void ChkKeyboard_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkKeyboard, StatusKeyboard, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkKeyboard.IsChecked == true;
-            if (active)
-            {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardSpeed", 31, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardDelay", 0, RegistryValueKind.DWord);
-            }
-            else
-            {
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardSpeed", 1, RegistryValueKind.DWord);
-                Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardDelay", 1, RegistryValueKind.DWord);
-            }
-            UpdateLabel(StatusKeyboard, active);
-            ShowInfo("Teclado", active ? "KeyboardSpeed=31, KeyboardDelay=0." : "Restaurado.");
+                if (active)
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardSpeed", 31, RegistryValueKind.DWord);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardDelay", 0, RegistryValueKind.DWord);
+                }
+                else
+                {
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardSpeed", 1, RegistryValueKind.DWord);
+                    Registry.SetValue(@"HKEY_CURRENT_USER\Control Panel\Keyboard", "KeyboardDelay", 1, RegistryValueKind.DWord);
+                }
+            }, "Teclado", "KeyboardSpeed=31, KeyboardDelay=0.", "Restaurado.");
         }
 
-        private void ChkCursorSuppression_Click(object sender, RoutedEventArgs e)
+        private async void ChkCursorSuppression_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkCursorSuppression, StatusCursorSuppression, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkCursorSuppression.IsChecked == true;
-            if (active)
-            {
-                using var key = Registry.CurrentUser.CreateSubKey(@"Control Panel\Desktop");
-                var mask = (byte[])key.GetValue("UserPreferencesMask", new byte[] { 0x9E, 0x1E, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00 });
-                if (mask.Length >= 1)
-                    mask[0] = (byte)(mask[0] & ~0x10);
-                key.SetValue("UserPreferencesMask", mask, RegistryValueKind.Binary);
-            }
-            else
-            {
-                using var key = Registry.CurrentUser.CreateSubKey(@"Control Panel\Desktop");
-                var mask = (byte[])key.GetValue("UserPreferencesMask", new byte[] { 0x9E, 0x1E, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00 });
-                if (mask.Length >= 1)
-                    mask[0] = (byte)(mask[0] | 0x10);
-                key.SetValue("UserPreferencesMask", mask, RegistryValueKind.Binary);
-            }
-            UpdateLabel(StatusCursorSuppression, active);
-            ShowInfo("Cursor", active ? "Supressão de cursor desativada (cursor não some ao digitar)." : "Restaurada.");
+                if (active)
+                {
+                    using var key = Registry.CurrentUser.CreateSubKey(@"Control Panel\Desktop");
+                    var mask = (byte[])key.GetValue("UserPreferencesMask", new byte[] { 0x9E, 0x1E, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00 });
+                    if (mask.Length >= 1)
+                        mask[0] = (byte)(mask[0] & ~0x10);
+                    key.SetValue("UserPreferencesMask", mask, RegistryValueKind.Binary);
+                }
+                else
+                {
+                    using var key = Registry.CurrentUser.CreateSubKey(@"Control Panel\Desktop");
+                    var mask = (byte[])key.GetValue("UserPreferencesMask", new byte[] { 0x9E, 0x1E, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00 });
+                    if (mask.Length >= 1)
+                        mask[0] = (byte)(mask[0] | 0x10);
+                    key.SetValue("UserPreferencesMask", mask, RegistryValueKind.Binary);
+                }
+            }, "Cursor", "Supressão de cursor desativada (cursor não some ao digitar).", "Restaurada.");
         }
 
         // --- BOOT / CRASH ---
 
-        private void ChkDisableMinidumps_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMinidumps_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableMinidumps, StatusDisableMinidumps, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableMinidumps.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableMinidumps, active);
-            ShowInfo("Crash Dump", active ? "Minidumps desativados." : "Restaurado.");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Crash Dump", "Minidumps desativados.", "Restaurado.");
         }
 
-        private void ChkDisableAutoRebootCrash_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableAutoRebootCrash_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableAutoRebootCrash, StatusDisableAutoRebootCrash, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableAutoRebootCrash.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableAutoRebootCrash, active);
-            ShowInfo("Auto Reboot", active ? "Auto-reboot pós-crash desativado." : "Restaurado.");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Auto Reboot", "Auto-reboot pós-crash desativado.", "Restaurado.");
         }
 
-        private void ChkZeroStartupDelay_Click(object sender, RoutedEventArgs e)
+        private async void ChkZeroStartupDelay_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkZeroStartupDelay, StatusZeroStartupDelay, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkZeroStartupDelay.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", active ? 0 : 100, RegistryValueKind.DWord);
-            UpdateLabel(StatusZeroStartupDelay, active);
-            ShowInfo("Startup", active ? "Delay de inicialização removido." : "Restaurado.");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", active ? 0 : 100, RegistryValueKind.DWord);
+            }, "Startup", "Delay de inicialização removido.", "Restaurado.");
         }
 
-        private void ChkDisableBootAnimation_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableBootAnimation_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableBootAnimation, StatusDisableBootAnimation, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableBootAnimation.IsChecked == true;
-            Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\DWM", "EnableMachineBootAnimation", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableBootAnimation, active);
-            ShowInfo("Boot", active ? "Animação de boot removida." : "Restaurado.");
+                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\DWM", "EnableMachineBootAnimation", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "Boot", "Animação de boot removida.", "Restaurado.");
         }
 
         // --- CLEANUP ---
@@ -1086,129 +1037,169 @@ namespace KitLugia.GUI.Pages
 
         private async void BtnCleanWuCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
+            if (_isLoading || _cleanedUp) return;
             var btn = (System.Windows.Controls.Button)sender;
-            btn.IsEnabled = false;
-            btn.Content = "Limpando...";
-            UpdateTransientLabel(StatusCleanWuCache, true, "Limpando...");
-            await Task.Run(() =>
+            try
             {
-                try
+                btn.IsEnabled = false;
+                btn.Content = "Limpando...";
+                UpdateTransientLabel(StatusCleanWuCache, true, "Limpando...");
+                await Task.Run(() =>
                 {
-                    var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "SoftwareDistribution", "Download");
-                    if (Directory.Exists(dir))
+                    try
                     {
-                        foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
-                            TryDeleteFile(file);
+                        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "SoftwareDistribution", "Download");
+                        if (Directory.Exists(dir))
+                        {
+                            foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                                TryDeleteFile(file);
+                        }
                     }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            });
-            UpdateTransientLabel(StatusCleanWuCache, true, "Cache Limpo!");
-            btn.Content = "Feito!";
-            btn.IsEnabled = true;
-            ShowSuccess("Windows Update", "Cache de updates limpo com sucesso.");
+                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                });
+                UpdateTransientLabel(StatusCleanWuCache, true, "Cache Limpo!");
+                btn.Content = "Feito!";
+                btn.IsEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("Windows Update", ex.Message);
+                UpdateTransientLabel(StatusCleanWuCache, false, "", "Falhou");
+                btn.Content = "Falhou";
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("Windows Update", ex.Message);
+            }
+            finally
+            {
+                btn.IsEnabled = true;
+            }
         }
 
         private async void BtnCleanRecent_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
+            if (_isLoading || _cleanedUp) return;
             var btn = (System.Windows.Controls.Button)sender;
-            btn.IsEnabled = false;
-            btn.Content = "Limpando...";
-            UpdateTransientLabel(StatusCleanRecent, true, "Limpando...");
-            await Task.Run(() =>
+            try
             {
-                try
+                btn.IsEnabled = false;
+                btn.Content = "Limpando...";
+                UpdateTransientLabel(StatusCleanRecent, true, "Limpando...");
+                await Task.Run(() =>
                 {
-                    var recent = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
-                    if (Directory.Exists(recent))
+                    try
                     {
-                        foreach (var file in Directory.GetFiles(recent))
-                            TryDeleteFile(file);
+                        var recent = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
+                        if (Directory.Exists(recent))
+                        {
+                            foreach (var file in Directory.GetFiles(recent))
+                                TryDeleteFile(file);
+                        }
                     }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            });
-            UpdateTransientLabel(StatusCleanRecent, true, "Itens Limpos!");
-            btn.Content = "Feito!";
-            btn.IsEnabled = true;
-            ShowSuccess("Recent Items", "Lista de arquivos recentes limpa.");
+                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                });
+                UpdateTransientLabel(StatusCleanRecent, true, "Itens Limpos!");
+                btn.Content = "Feito!";
+                btn.IsEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("Recent Items", ex.Message);
+                UpdateTransientLabel(StatusCleanRecent, false, "", "Falhou");
+                btn.Content = "Falhou";
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("Recent Items", ex.Message);
+            }
+            finally
+            {
+                btn.IsEnabled = true;
+            }
         }
 
         private async void BtnCleanIeCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
+            if (_isLoading || _cleanedUp) return;
             var btn = (System.Windows.Controls.Button)sender;
-            btn.IsEnabled = false;
-            btn.Content = "Limpando...";
-            UpdateTransientLabel(StatusCleanIeCache, true, "Limpando...");
-            await Task.Run(() =>
+            try
             {
-                try
+                btn.IsEnabled = false;
+                btn.Content = "Limpando...";
+                UpdateTransientLabel(StatusCleanIeCache, true, "Limpando...");
+                await Task.Run(() =>
                 {
-                    var ieCache = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        @"Microsoft\Windows\INetCache");
-                    if (Directory.Exists(ieCache))
+                    try
                     {
-                        foreach (var file in Directory.GetFiles(ieCache, "*", SearchOption.AllDirectories))
-                            TryDeleteFile(file);
+                        var ieCache = Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            @"Microsoft\Windows\INetCache");
+                        if (Directory.Exists(ieCache))
+                        {
+                            foreach (var file in Directory.GetFiles(ieCache, "*", SearchOption.AllDirectories))
+                                TryDeleteFile(file);
+                        }
                     }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            });
-            UpdateTransientLabel(StatusCleanIeCache, true, "Cache Limpo!");
-            btn.Content = "Feito!";
-            btn.IsEnabled = true;
-            ShowSuccess("IE/Edge Cache", "Cache do Internet Explorer/Edge limpo.");
+                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                });
+                UpdateTransientLabel(StatusCleanIeCache, true, "Cache Limpo!");
+                btn.Content = "Feito!";
+                btn.IsEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("IE/Edge Cache", ex.Message);
+                UpdateTransientLabel(StatusCleanIeCache, false, "", "Falhou");
+                btn.Content = "Falhou";
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("IE/Edge Cache", ex.Message);
+            }
+            finally
+            {
+                btn.IsEnabled = true;
+            }
         }
 
         private async void BtnCleanDumpsLogs_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
+            if (_isLoading || _cleanedUp) return;
             var btn = (System.Windows.Controls.Button)sender;
-            btn.IsEnabled = false;
-            btn.Content = "Limpando...";
-            UpdateTransientLabel(StatusCleanDumpsLogs, true, "Limpando...");
-            await Task.Run(() =>
+            try
             {
-                try
+                btn.IsEnabled = false;
+                btn.Content = "Limpando...";
+                UpdateTransientLabel(StatusCleanDumpsLogs, true, "Limpando...");
+                await Task.Run(() =>
                 {
-                    var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                    DeleteFilesInDir(Path.Combine(winDir, "Minidump"));
-                    DeleteFilesInDir(Path.Combine(winDir, "Logs"));
-                    var wer = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        @"Microsoft\Windows\WER");
-                    if (Directory.Exists(wer))
+                    try
                     {
-                        foreach (var dir in Directory.GetDirectories(wer))
-                            TryDeleteDirectory(dir);
+                        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                        DeleteFilesInDir(Path.Combine(winDir, "Minidump"));
+                        DeleteFilesInDir(Path.Combine(winDir, "Logs"));
+                        var wer = Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            @"Microsoft\Windows\WER");
+                        if (Directory.Exists(wer))
+                        {
+                            foreach (var dir in Directory.GetDirectories(wer))
+                                TryDeleteDirectory(dir);
+                        }
                     }
-                }
-                catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-            });
-            UpdateTransientLabel(StatusCleanDumpsLogs, true, "Limpos!");
-            btn.Content = "Feito!";
-            btn.IsEnabled = true;
-            ShowSuccess("Limpeza", "Minidumps, Logs e WER reports removidos.");
+                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                });
+                UpdateTransientLabel(StatusCleanDumpsLogs, true, "Limpos!");
+                btn.Content = "Feito!";
+                btn.IsEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("Limpeza", ex.Message);
+                UpdateTransientLabel(StatusCleanDumpsLogs, false, "", "Falhou");
+                btn.Content = "Falhou";
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("Limpeza", ex.Message);
+            }
+            finally
+            {
+                btn.IsEnabled = true;
+            }
         }
 
         private async void BtnSfcScan_Click(object sender, RoutedEventArgs e)
@@ -1502,352 +1493,257 @@ namespace KitLugia.GUI.Pages
 
         // --- SISTEMA E MEMÓRIA ---
 
-        private void ChkDisablePrefetch_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisablePrefetch_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisablePrefetch, StatusDisablePrefetch, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisablePrefetch.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
-            Registry.SetValue(path, "EnablePrefetcher", active ? 0 : 3, RegistryValueKind.DWord);
-            Registry.SetValue(path, "EnableSuperfetch", active ? 0 : 3, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisablePrefetch, active);
-            ShowInfo("Prefetch", active ? "Prefetch e Superfetch desativados (reduz I/O em SSD)." : "Restaurado para padrão (3).");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+                Registry.SetValue(path, "EnablePrefetcher", active ? 0 : 3, RegistryValueKind.DWord);
+                Registry.SetValue(path, "EnableSuperfetch", active ? 0 : 3, RegistryValueKind.DWord);
+            }, "Prefetch", "Prefetch e Superfetch desativados (reduz I/O em SSD).", "Restaurado para padrão (3).");
         }
 
-        private void ChkLargeSystemCache_Click(object sender, RoutedEventArgs e)
+        private async void ChkLargeSystemCache_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkLargeSystemCache, StatusLargeSystemCache, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkLargeSystemCache.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
-            Registry.SetValue(path, "LargeSystemCache", active ? 1 : 0, RegistryValueKind.DWord);
-            UpdateLabel(StatusLargeSystemCache, active);
-            ShowInfo("Large Cache", active ? "LargeSystemCache ativado (mais RAM para cache de arquivos)." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+                Registry.SetValue(path, "LargeSystemCache", active ? 1 : 0, RegistryValueKind.DWord);
+            }, "Large Cache", "LargeSystemCache ativado (mais RAM para cache de arquivos).", "Restaurado.");
         }
 
-        private void ChkDisablePagingExecutive_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisablePagingExecutive_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisablePagingExecutive, StatusDisablePagingExecutive, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisablePagingExecutive.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
-            Registry.SetValue(path, "DisablePagingExecutive", active ? 1 : 0, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisablePagingExecutive, active);
-            ShowInfo("Paging", active ? "DisablePagingExecutive=1 (kernel/drivers fixos na RAM)." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+                Registry.SetValue(path, "DisablePagingExecutive", active ? 1 : 0, RegistryValueKind.DWord);
+            }, "Paging", "DisablePagingExecutive=1 (kernel/drivers fixos na RAM).", "Restaurado.");
         }
 
-        private void ChkDisableExceptionChain_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableExceptionChain_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableExceptionChain, StatusDisableExceptionChain, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableExceptionChain.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
-            if (active)
-                Registry.SetValue(path, "DisableExceptionChainValidation", 1, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(path, true);
-                key?.DeleteValue("DisableExceptionChainValidation", false);
-            }
-            UpdateLabel(StatusDisableExceptionChain, active);
-            ShowInfo("Exception Chain", active ? "Validação de cadeia de exceção desativada." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
+                if (active)
+                    Registry.SetValue(path, "DisableExceptionChainValidation", 1, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(path, true);
+                    key?.DeleteValue("DisableExceptionChainValidation", false);
+                }
+            }, "Exception Chain", "Validação de cadeia de exceção desativada.", "Restaurado.");
         }
 
-        private void ChkDisableCfg_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableCfg_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableCfg, StatusDisableCfg, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableCfg.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
-            Registry.SetValue(path, "EnableCfg", active ? 0 : 1, RegistryValueKind.DWord);
-            UpdateLabel(StatusDisableCfg, active);
-            ShowInfo("CFG", active ? "Control Flow Guard desativado (ganho FPS, menos segurança)." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+                Registry.SetValue(path, "EnableCfg", active ? 0 : 1, RegistryValueKind.DWord);
+            }, "CFG", "Control Flow Guard desativado (ganho FPS, menos segurança).", "Restaurado.");
         }
 
-        private void ChkDistributeTimers_Click(object sender, RoutedEventArgs e)
+        private async void ChkDistributeTimers_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDistributeTimers, StatusDistributeTimers, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDistributeTimers.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
-            Registry.SetValue(path, "DistributeTimers", active ? 1 : 0, RegistryValueKind.DWord);
-            UpdateLabel(StatusDistributeTimers, active);
-            ShowInfo("Timers", active ? "DistributeTimers=1 (timers distribuídos entre núcleos)." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
+                Registry.SetValue(path, "DistributeTimers", active ? 1 : 0, RegistryValueKind.DWord);
+            }, "Timers", "DistributeTimers=1 (timers distribuídos entre núcleos).", "Restaurado.");
         }
 
         // --- PRIVACIDADE E TELEMETRIA ---
 
-        private void ChkBlockCortana_Click(object sender, RoutedEventArgs e)
+        private async void ChkBlockCortana_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkBlockCortana, StatusBlockCortana, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkBlockCortana.IsChecked == true;
-            using var search = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Search");
-            if (search != null && active)
-            {
-                search.SetValue("AllowCortana", 0, RegistryValueKind.DWord);
-                search.SetValue("AllowCloudSearch", 0, RegistryValueKind.DWord);
-                search.SetValue("AllowCortanaAboveLock", 0, RegistryValueKind.DWord);
-                search.SetValue("AllowSearchToUseLocation", 0, RegistryValueKind.DWord);
-                search.SetValue("ConnectedSearchUseWeb", 0, RegistryValueKind.DWord);
-                search.SetValue("DisableWebSearch", 1, RegistryValueKind.DWord);
-            }
-            else if (search != null)
-            {
-                search.DeleteValue("AllowCortana", false);
-                search.DeleteValue("AllowCloudSearch", false);
-                search.DeleteValue("AllowCortanaAboveLock", false);
-                search.DeleteValue("AllowSearchToUseLocation", false);
-                search.DeleteValue("ConnectedSearchUseWeb", false);
-                search.DeleteValue("DisableWebSearch", false);
-            }
-            UpdateLabel(StatusBlockCortana, active);
-            ShowInfo("Cortana", active ? "Cortana bloqueada completamente via política de grupo." : "Restaurado.");
+                using var search = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Search");
+                if (search != null && active)
+                {
+                    search.SetValue("AllowCortana", 0, RegistryValueKind.DWord);
+                    search.SetValue("AllowCloudSearch", 0, RegistryValueKind.DWord);
+                    search.SetValue("AllowCortanaAboveLock", 0, RegistryValueKind.DWord);
+                    search.SetValue("AllowSearchToUseLocation", 0, RegistryValueKind.DWord);
+                    search.SetValue("ConnectedSearchUseWeb", 0, RegistryValueKind.DWord);
+                    search.SetValue("DisableWebSearch", 1, RegistryValueKind.DWord);
+                }
+                else if (search != null)
+                {
+                    search.DeleteValue("AllowCortana", false);
+                    search.DeleteValue("AllowCloudSearch", false);
+                    search.DeleteValue("AllowCortanaAboveLock", false);
+                    search.DeleteValue("AllowSearchToUseLocation", false);
+                    search.DeleteValue("ConnectedSearchUseWeb", false);
+                    search.DeleteValue("DisableWebSearch", false);
+                }
+            }, "Cortana", "Cortana bloqueada completamente via política de grupo.", "Restaurado.");
         }
 
-        private void ChkDisableActivityFeed_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableActivityFeed_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableActivityFeed, StatusDisableActivityFeed, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableActivityFeed.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\System");
-            if (key != null && active)
-                key.SetValue("EnableActivityFeed", 0, RegistryValueKind.DWord);
-            else if (key != null)
-                key.DeleteValue("EnableActivityFeed", false);
-            UpdateLabel(StatusDisableActivityFeed, active);
-            ShowInfo("Activity Feed", active ? "Activity Feed desativado (histórico não é mais coletado)." : "Restaurado.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\System");
+                if (key != null && active)
+                    key.SetValue("EnableActivityFeed", 0, RegistryValueKind.DWord);
+                else if (key != null)
+                    key.DeleteValue("EnableActivityFeed", false);
+            }, "Activity Feed", "Activity Feed desativado (histórico não é mais coletado).", "Restaurado.");
         }
 
-        private void ChkDisableWindowsFeeds_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableWindowsFeeds_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableWindowsFeeds, StatusDisableWindowsFeeds, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableWindowsFeeds.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds");
-            if (key != null && active)
-                key.SetValue("EnableFeeds", 0, RegistryValueKind.DWord);
-            else if (key != null)
-                key.DeleteValue("EnableFeeds", false);
-            UpdateLabel(StatusDisableWindowsFeeds, active);
-            ShowInfo("Feeds", active ? "Windows Feeds (News & Interests) desativado." : "Restaurado.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds");
+                if (key != null && active)
+                    key.SetValue("EnableFeeds", 0, RegistryValueKind.DWord);
+                else if (key != null)
+                    key.DeleteValue("EnableFeeds", false);
+            }, "Feeds", "Windows Feeds (News & Interests) desativado.", "Restaurado.");
         }
 
-        private void ChkBlockAdvertisingId_Click(object sender, RoutedEventArgs e)
+        private async void ChkBlockAdvertisingId_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkBlockAdvertisingId, StatusBlockAdvertisingId, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkBlockAdvertisingId.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"Software\Policies\Microsoft\Windows\AdvertisingInfo");
-            if (key != null && active)
-                key.SetValue("DisabledByGroupPolicy", 1, RegistryValueKind.DWord);
-            else if (key != null)
-                key.DeleteValue("DisabledByGroupPolicy", false);
-            UpdateLabel(StatusBlockAdvertisingId, active);
-            ShowInfo("Advertising ID", active ? "Advertising ID bloqueado por política de grupo." : "Restaurado.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"Software\Policies\Microsoft\Windows\AdvertisingInfo");
+                if (key != null && active)
+                    key.SetValue("DisabledByGroupPolicy", 1, RegistryValueKind.DWord);
+                else if (key != null)
+                    key.DeleteValue("DisabledByGroupPolicy", false);
+            }, "Advertising ID", "Advertising ID bloqueado por política de grupo.", "Restaurado.");
         }
 
-        private void ChkDisableConsumerFeatures_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableConsumerFeatures_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableConsumerFeatures, StatusDisableConsumerFeatures, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableConsumerFeatures.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\CloudContent");
-            if (key != null && active)
-            {
-                key.SetValue("DisableWindowsConsumerFeatures", 1, RegistryValueKind.DWord);
-                key.SetValue("DisableThirdPartySuggestions", 1, RegistryValueKind.DWord);
-            }
-            else if (key != null)
-            {
-                key.DeleteValue("DisableWindowsConsumerFeatures", false);
-                key.DeleteValue("DisableThirdPartySuggestions", false);
-            }
-            UpdateLabel(StatusDisableConsumerFeatures, active);
-            ShowInfo("Consumer Features", active ? "Sugestões e promoções da Microsoft bloqueadas." : "Restaurado.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\CloudContent");
+                if (key != null && active)
+                {
+                    key.SetValue("DisableWindowsConsumerFeatures", 1, RegistryValueKind.DWord);
+                    key.SetValue("DisableThirdPartySuggestions", 1, RegistryValueKind.DWord);
+                }
+                else if (key != null)
+                {
+                    key.DeleteValue("DisableWindowsConsumerFeatures", false);
+                    key.DeleteValue("DisableThirdPartySuggestions", false);
+                }
+            }, "Consumer Features", "Sugestões e promoções da Microsoft bloqueadas.", "Restaurado.");
         }
 
-        private void ChkDisableErrorReporting_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableErrorReporting_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableErrorReporting, StatusDisableErrorReporting, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableErrorReporting.IsChecked == true;
-            using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting");
-            if (key != null && active)
-            {
-                key.SetValue("Disabled", 1, RegistryValueKind.DWord);
-                key.SetValue("DoReport", 0, RegistryValueKind.DWord);
-                key.SetValue("LoggingDisabled", 1, RegistryValueKind.DWord);
-            }
-            else if (key != null)
-            {
-                key.DeleteValue("Disabled", false);
-                key.DeleteValue("DoReport", false);
-                key.DeleteValue("LoggingDisabled", false);
-            }
-            UpdateLabel(StatusDisableErrorReporting, active);
-            ShowInfo("WER", active ? "Error Reporting desativado (relatórios não são enviados)." : "Restaurado.");
+                using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting");
+                if (key != null && active)
+                {
+                    key.SetValue("Disabled", 1, RegistryValueKind.DWord);
+                    key.SetValue("DoReport", 0, RegistryValueKind.DWord);
+                    key.SetValue("LoggingDisabled", 1, RegistryValueKind.DWord);
+                }
+                else if (key != null)
+                {
+                    key.DeleteValue("Disabled", false);
+                    key.DeleteValue("DoReport", false);
+                    key.DeleteValue("LoggingDisabled", false);
+                }
+            }, "WER", "Error Reporting desativado (relatórios não são enviados).", "Restaurado.");
         }
 
         // --- REDE AVANÇADA ---
 
-        private void ChkNetworkThrottlingIndex_Click(object sender, RoutedEventArgs e)
+        private async void ChkNetworkThrottlingIndex_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkNetworkThrottlingIndex, StatusNetworkThrottlingIndex, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkNetworkThrottlingIndex.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
-            if (active)
-            {
-                Registry.SetValue(path, "NetworkThrottlingIndex", -1, RegistryValueKind.DWord);
-                Registry.SetValue(path, "SystemResponsiveness", 0, RegistryValueKind.DWord);
-            }
-            else
-            {
-                Registry.SetValue(path, "NetworkThrottlingIndex", 10, RegistryValueKind.DWord);
-                Registry.SetValue(path, "SystemResponsiveness", 20, RegistryValueKind.DWord);
-            }
-            UpdateLabel(StatusNetworkThrottlingIndex, active);
-            ShowInfo("Network Throttle", active ? "NetworkThrottlingIndex=0xFFFFFFFF (sem limitação) e SystemResponsiveness=0." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+                if (active)
+                {
+                    Registry.SetValue(path, "NetworkThrottlingIndex", -1, RegistryValueKind.DWord);
+                    Registry.SetValue(path, "SystemResponsiveness", 0, RegistryValueKind.DWord);
+                }
+                else
+                {
+                    Registry.SetValue(path, "NetworkThrottlingIndex", 10, RegistryValueKind.DWord);
+                    Registry.SetValue(path, "SystemResponsiveness", 20, RegistryValueKind.DWord);
+                }
+            }, "Network Throttle", "NetworkThrottlingIndex=0xFFFFFFFF (sem limitação) e SystemResponsiveness=0.", "Restaurado.");
         }
 
         // --- SERVIÇOS DO SISTEMA ---
 
-        private void ChkDisableSpooler_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSpooler_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableSpooler, StatusDisableSpooler, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableSpooler.IsChecked == true;
-            SetServiceStart("Spooler", active ? 4 : 3);
-            UpdateLabel(StatusDisableSpooler, active);
-            ShowInfo("Spooler", active ? "Print Spooler desativado (economiza RAM)." : "Restaurado.");
+                SetServiceStart("Spooler", active ? 4 : 3);
+            }, "Spooler", "Print Spooler desativado (economiza RAM).", "Restaurado.");
         }
 
-        private void ChkDisableBluetooth_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableBluetooth_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableBluetooth, StatusDisableBluetooth, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableBluetooth.IsChecked == true;
-            int val = active ? 4 : 3;
-            SetServiceStart("BTAGService", val);
-            SetServiceStart("bthserv", val);
-            SetServiceStart("BthAvctpSvc", val);
-            SetServiceStart("BluetoothUserService", val);
-            UpdateLabel(StatusDisableBluetooth, active);
-            ShowInfo("Bluetooth", active ? "Serviços Bluetooth desativados." : "Restaurado.");
+                int val = active ? 4 : 3;
+                SetServiceStart("BTAGService", val);
+                SetServiceStart("bthserv", val);
+                SetServiceStart("BthAvctpSvc", val);
+                SetServiceStart("BluetoothUserService", val);
+            }, "Bluetooth", "Serviços Bluetooth desativados.", "Restaurado.");
         }
 
-        private void ChkDisableMapsBroker_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableMapsBroker_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableMapsBroker, StatusDisableMapsBroker, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableMapsBroker.IsChecked == true;
-            SetServiceStart("MapsBroker", active ? 4 : 3);
-            UpdateLabel(StatusDisableMapsBroker, active);
-            ShowInfo("MapsBroker", active ? "MapsBroker desativado (mapas offline não baixam)." : "Restaurado.");
+                SetServiceStart("MapsBroker", active ? 4 : 3);
+            }, "MapsBroker", "MapsBroker desativado (mapas offline não baixam).", "Restaurado.");
         }
 
-        private void ChkDisableSysMain_Click(object sender, RoutedEventArgs e)
+        private async void ChkDisableSysMain_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkDisableSysMain, StatusDisableSysMain, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkDisableSysMain.IsChecked == true;
-            SetServiceStart("SysMain", active ? 4 : 3);
-            UpdateLabel(StatusDisableSysMain, active);
-            ShowInfo("SysMain", active ? "SysMain (Superfetch) desativado (recomendado para SSD)." : "Restaurado.");
+                SetServiceStart("SysMain", active ? 4 : 3);
+            }, "SysMain", "SysMain (Superfetch) desativado (recomendado para SSD).", "Restaurado.");
         }
 
         // --- PERIFÉRICOS ---
 
-        private void ChkKeyboardDataQueue_Click(object sender, RoutedEventArgs e)
+        private async void ChkKeyboardDataQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkKeyboardDataQueue, StatusKeyboardDataQueue, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkKeyboardDataQueue.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters";
-            if (active)
-                Registry.SetValue(path, "KeyboardDataQueueSize", 100, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(path, true);
-                key?.DeleteValue("KeyboardDataQueueSize", false);
-            }
-            UpdateLabel(StatusKeyboardDataQueue, active);
-            ShowInfo("Keyboard Queue", active ? "Fila de dados do teclado=100 (menos input loss)." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters";
+                if (active)
+                    Registry.SetValue(path, "KeyboardDataQueueSize", 100, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(path, true);
+                    key?.DeleteValue("KeyboardDataQueueSize", false);
+                }
+            }, "Keyboard Queue", "Fila de dados do teclado=100 (menos input loss).", "Restaurado.");
         }
 
-        private void ChkMouseDataQueue_Click(object sender, RoutedEventArgs e)
+        private async void ChkMouseDataQueue_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
+            await ApplyVerifiedToggleAsync(ChkMouseDataQueue, StatusMouseDataQueue, active =>
             {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
-            bool active = ChkMouseDataQueue.IsChecked == true;
-            var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters";
-            if (active)
-                Registry.SetValue(path, "MouseDataQueueSize", 100, RegistryValueKind.DWord);
-            else
-            {
-                using var key = Registry.LocalMachine.OpenSubKey(path, true);
-                key?.DeleteValue("MouseDataQueueSize", false);
-            }
-            UpdateLabel(StatusMouseDataQueue, active);
-            ShowInfo("Mouse Queue", active ? "Fila de dados do mouse=100 (maior precisão)." : "Restaurado.");
+                var path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters";
+                if (active)
+                    Registry.SetValue(path, "MouseDataQueueSize", 100, RegistryValueKind.DWord);
+                else
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(path, true);
+                    key?.DeleteValue("MouseDataQueueSize", false);
+                }
+            }, "Mouse Queue", "Fila de dados do mouse=100 (maior precisão).", "Restaurado.");
         }
 
         // --- HELPERS ---

@@ -1117,6 +1117,19 @@ namespace KitLugia.GUI.Pages
 
             try
             {
+                UpdateStatus("Analisando a estrutura da ISO antes de criar a partição...");
+                var isoPreflight = await WinbootManager.IdentifyIsoType(selectedIsoPath);
+                if (!isoPreflight.HasValue && !isMultiIso)
+                    throw new InvalidOperationException("O Kit não reconheceu a estrutura desta ISO. Nenhuma partição foi criada. Marque Multi-ISO somente se quiser tentar uma mídia EFI personalizada.");
+                if (isoPreflight.HasValue && !isoPreflight.Value.IsWim && !isMultiIso)
+                {
+                    // GRUB/shim precisam de um filesystem legível pelo firmware UEFI. Para mídia EFI/Linux,
+                    // força FAT32 automaticamente em vez de criar NTFS e só descobrir o problema no boot.
+                    isMultiIso = true;
+                    if (ChkMultiIso != null) ChkMultiIso.IsChecked = true;
+                    WinbootManager.Log($"ISO não-WIM detectada ({isoPreflight.Value.Description}). Ativando modo Multi-ISO/FAT32 para compatibilidade de leitura UEFI.");
+                }
+
                 // 1. Criar Partição (Tamanho Adaptativo)
                 int requiredGb = WinbootManager.CalculateRequiredSizeGB(_injectedPath, selectedIsoPath);
                 int sizeMb = requiredGb * 1024;
@@ -1295,14 +1308,14 @@ namespace KitLugia.GUI.Pages
                 }
                 else
                 {
-                    // Linux / Generic Multi-ISO
-                    UpdateStatus("Aplicando Turbo Boot (Patch Linux)...");
-                    await WinbootManager.PatchLinuxConfig(winbootDrive);
+                    // Linux / mídia com EFI loader genérico
+                    UpdateStatus("Validando carregador EFI sem alterar a configuração original...");
+                    WinbootManager.Log("Patch automático de GRUB/Syslinux desativado: preservar os arquivos originais evita substituir UUIDs/labels e quebrar mídias que dependem da configuração original.");
 
                     if (WinbootManager.IsEfiMode())
                     {
-                        UpdateStatus("Acelerando para Linux via NVRAM Direta...");
-                        bootGuid = await WinbootManager.CreateDirectNvramBoot(winbootDrive, bootInfo.Value.Description);
+                        UpdateStatus("Criando entrada UEFI real e validando BootNext...");
+                        bootGuid = await WinbootManager.CreateDirectFirmwareBoot(winbootDrive, bootInfo.Value.Description);
                     }
                     else
                     {
@@ -1330,7 +1343,15 @@ namespace KitLugia.GUI.Pages
 
                 if (!bootInfo.Value.IsWim)
                 {
-                    if (bootGuid == "{kitlugia-refind-esp}")
+                    if (bootGuid.StartsWith("UEFI:Boot", StringComparison.OrdinalIgnoreCase))
+                    {
+                        msg += $" MODO UEFI DIRETO ({bootGuid}) \n\n" +
+                               "1. Reinicie o computador para usar esta entrada uma única vez.\n" +
+                               "2. O firmware iniciará o carregador EFI detectado na partição selecionada.\n" +
+                               "3. A entrada EFI permanece gravada; a exibição no menu F11/F12 depende do firmware.\n\n" +
+                               "O Kit confirmou a gravação de BootNext, mas o resultado final ainda depende do firmware, do Secure Boot e da compatibilidade do carregador. A configuração interna do GRUB também pode depender do UUID/label e do layout original da mídia; o Kit preserva essa configuração.";
+                    }
+                    else if (bootGuid == "{kitlugia-refind-esp}")
                     {
                         msg += " 🚀 MODO rEFInd (GERENCIADOR DE BOOT UNIVERSAL) 🚀 \n\n" +
                                "1. Reinicie o computador agora\n" +
@@ -1341,19 +1362,18 @@ namespace KitLugia.GUI.Pages
                     }
                     else if (bootGuid == "{kitlugia-manual-f12}")
                     {
-                        msg += " MODO MANUAL (PONTE NAO DISPONIVEL) \n\n" +
+                        msg += " MODO MANUAL (ENTRADA UEFI NÃO CONFIRMADA) \n\n" +
                                "1. Reinicie o computador\n" +
                                "2. Aperte F12 (ou DEL/F2) durante o boot\n" +
-                               "3. Selecione a particao KITLUGIA no menu da BIOS\n\n" +
-                               "CAUSA: Nao foi possivel configurar o Menu de Boot automatico (BCD).";
+                               "3. Selecione a unidade/partição Winboot no menu do firmware\n\n" +
+                               "O Kit não gravou uma entrada UEFI que não conseguiu confirmar. Consulte o log.";
                     }
                     else
                     {
-                        msg += " 🚀 MODO DUAL BOOT INTEGRADO (STRELEC ENGINE) \n\n" +
+                        msg += " MODO DE BOOT PREPARADO \n\n" +
                                "1. Reinicie o computador\n" +
-                               "2. Na Tela Azul (Windows Boot Menu), escolha a entrada de Linux\n" +
-                               "3. O KitLugia usará o motor do Strelec para carregar o GRUB automaticamente.\n\n" +
-                               "VANTAGEM: Você não precisa apertar F12. Funciona direto pela Tela Azul!";
+                               "2. Use o menu de boot do firmware (F11/F12) para selecionar a mídia.\n\n" +
+                               "O Kit não adiciona carregadores EFI genéricos ao menu BCD do Windows.";
                     }
                 }
                 else

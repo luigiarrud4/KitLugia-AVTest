@@ -30,6 +30,7 @@ namespace KitLugia.GUI.Pages
         private string _searchText = "";
         private DispatcherTimer? _refreshTimer;
         private bool _isPrivacyOperation;
+        private bool _loadCompleted;
         private readonly CancellationTokenSource _lifetimeCts = new();
         private bool _cleanedUp;
 
@@ -107,7 +108,7 @@ namespace KitLugia.GUI.Pages
                 var vm = new PrivacyCategoryViewModel { Name = cat.Key };
                 foreach (var setting in cat.Value)
                 {
-                    vm.Settings.Add(new PrivacySettingViewModel(setting, RefreshStatus, vm.RefreshAllEnabled));
+                    vm.Settings.Add(new PrivacySettingViewModel(setting, RefreshStatus, vm.RefreshAllEnabled, () => _loadCompleted));
                 }
                 vm.RefreshAllEnabled(); // Inicializa o estado do checkbox da categoria
                 Categories.Add(vm);
@@ -160,6 +161,7 @@ namespace KitLugia.GUI.Pages
             if (_cleanedUp || _isPrivacyOperation) return;
             var cancellationToken = _lifetimeCts.Token;
             _isPrivacyOperation = true;
+            bool loadSucceeded = false;
             try
             {
                 var allSettings = Categories.SelectMany(c => c.Settings).ToList();
@@ -181,8 +183,7 @@ namespace KitLugia.GUI.Pages
                     if (PrivacySettingViewModel.IsRecentlyToggled(setting.Name))
                         continue;
 
-                    if (setting.IsEnabled != state)
-                        setting.IsEnabled = state;
+                    setting.SyncFromRegistry(state);
                 }
 
                 foreach (var cat in Categories)
@@ -207,6 +208,7 @@ namespace KitLugia.GUI.Pages
                 int total = allSettings.Count;
                 int percent = total > 0 ? (int)((double)secured / total * 100) : 0;
                 TxtPrivacyScore.Text = $"Resultado: {secured} de {total} proteções ativas ({percent}%)";
+                loadSucceeded = true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             catch (Exception ex)
@@ -216,6 +218,9 @@ namespace KitLugia.GUI.Pages
             finally
             {
                 _isPrivacyOperation = false;
+                // Libera os toggles somente apos a 1a leitura bem-sucedida; se falhou,
+                // os cliques continuam bloqueados ate o proximo refresh bem-sucedido.
+                if (!_loadCompleted) _loadCompleted = loadSucceeded;
             }
         }
 
@@ -383,10 +388,23 @@ namespace KitLugia.GUI.Pages
             }
         }
 
+        private void RejectCategoryClickWhileLoading(System.Windows.Controls.CheckBox checkBox)
+        {
+            checkBox.IsChecked = !(checkBox.IsChecked == true);
+            (Application.Current.MainWindow as MainWindow)?.ShowError("PRIVACIDADE",
+                "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+        }
+
         private void CategoryCheckBox_Checked(object sender, RoutedEventArgs e)
         {
             if (sender is System.Windows.Controls.CheckBox checkBox && checkBox.Tag is PrivacyCategoryViewModel category)
             {
+                if (!_loadCompleted)
+                {
+                    RejectCategoryClickWhileLoading(checkBox);
+                    e.Handled = true;
+                    return;
+                }
                 category.AllEnabled = true;
                 e.Handled = true;
             }
@@ -396,6 +414,12 @@ namespace KitLugia.GUI.Pages
         {
             if (sender is System.Windows.Controls.CheckBox checkBox && checkBox.Tag is PrivacyCategoryViewModel category)
             {
+                if (!_loadCompleted)
+                {
+                    RejectCategoryClickWhileLoading(checkBox);
+                    e.Handled = true;
+                    return;
+                }
                 category.AllEnabled = false;
                 e.Handled = true;
             }
@@ -501,17 +525,21 @@ namespace KitLugia.GUI.Pages
         private readonly OOShutUpManager.PrivacySetting _model;
         private readonly Action _refreshCallback;
         private readonly Action _categoryRefreshCallback;
+        private readonly Func<bool> _loadCompletedProvider;
         private bool _isEnabled;
+        private bool _isToggling;
         private static readonly Dictionary<string, DateTime> _pendingToggles = new();
         public static bool IsRecentlyToggled(string name) =>
             _pendingToggles.TryGetValue(name, out var t) && (DateTime.Now - t).TotalSeconds < 3;
 
-        public PrivacySettingViewModel(OOShutUpManager.PrivacySetting model, Action refreshCallback, Action? categoryRefreshCallback = null)
+        public PrivacySettingViewModel(OOShutUpManager.PrivacySetting model, Action refreshCallback,
+            Action? categoryRefreshCallback = null, Func<bool>? loadCompletedProvider = null)
         {
             _model = model;
             _refreshCallback = refreshCallback;
             _categoryRefreshCallback = categoryRefreshCallback ?? (() => { });
-            Refresh(); // Carrega estado inicial
+            _loadCompletedProvider = loadCompletedProvider ?? (() => true);
+            // Leitura inicial feita em background por RefreshStatus (sem bloquear a UI thread)
         }
 
         public string Name => _model.Name;
@@ -524,23 +552,68 @@ namespace KitLugia.GUI.Pages
             get => _isEnabled;
             set
             {
-                if (_isEnabled != value)
+                if (_isEnabled == value) return;
+
+                if (!_loadCompletedProvider())
                 {
-                    _isEnabled = value;
+                    // Carga inicial ainda em andamento: nao grava sobre estado desconhecido
                     OnPropertyChanged(nameof(IsEnabled));
+                    (Application.Current.MainWindow as MainWindow)?.ShowError("PRIVACIDADE",
+                        "A página ainda está carregando os estados reais. Aguarde o carregamento e tente novamente; o controle não foi alterado.");
+                    return;
+                }
+                if (_isToggling)
+                {
+                    // Operação em andamento neste item: rejeita clique sobreposto
+                    OnPropertyChanged(nameof(IsEnabled));
+                    return;
+                }
 
-                    // Registra momento do toggle (previne RefreshStatus de sobrescrever)
-                    _pendingToggles[_model.Name] = DateTime.Now;
+                _isToggling = true;
+                _isEnabled = value;
+                OnPropertyChanged(nameof(IsEnabled));
 
-                    // Aplica mudança em background
-                    var model = _model;
-                    if (value)
-                        Task.Run(() => { try { OOShutUpManager.ApplyPrivacySetting(model); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); } });
-                    else
-                        Task.Run(() => { try { OOShutUpManager.RevertPrivacySetting(model); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); } });
+                // Registra momento do toggle (previne RefreshStatus de sobrescrever)
+                _pendingToggles[_model.Name] = DateTime.Now;
 
-                    // Atualiza checkbox da categoria (sem chamar RefreshStatus — o timer faz isso)
-                    _categoryRefreshCallback?.Invoke();
+                _ = ApplyVerifiedAsync(_model, value);
+            }
+        }
+
+        // Aplica/reverte em background, relê o registro/serviço real e sincroniza
+        // o switch apenas com o estado confirmado; nunca confia cegamente no clique.
+        private async Task ApplyVerifiedAsync(OOShutUpManager.PrivacySetting model, bool requested)
+        {
+            bool applied = false;
+            bool actual = !requested;
+            try
+            {
+                applied = await Task.Run(() => requested
+                    ? OOShutUpManager.ApplyPrivacySetting(model)
+                    : OOShutUpManager.RevertPrivacySetting(model));
+                try { actual = await Task.Run(() => OOShutUpManager.IsPrivacySettingApplied(model)); }
+                catch (Exception readEx) { Logger.LogWarning("PrivacySetting", $"Falha ao reler estado após aplicação: {readEx.Message}"); }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("PrivacySetting", $"{model.Name}: {ex.Message}");
+                try { actual = await Task.Run(() => OOShutUpManager.IsPrivacySettingApplied(model)); }
+                catch (Exception readEx) { Logger.LogWarning("PrivacySetting", $"Falha ao reler estado após erro: {readEx.Message}"); }
+            }
+            finally
+            {
+                _pendingToggles[model.Name] = DateTime.Now;
+                _isToggling = false;
+                if (_isEnabled != actual)
+                {
+                    _isEnabled = actual;
+                    OnPropertyChanged(nameof(IsEnabled));
+                }
+                _categoryRefreshCallback?.Invoke();
+                if (!applied || actual != requested)
+                {
+                    (Application.Current.MainWindow as MainWindow)?.ShowError("PRIVACIDADE",
+                        $"Não foi possível confirmar a alteração de '{model.Name}'. O controle foi sincronizado com o estado real.");
                 }
             }
         }
@@ -554,12 +627,12 @@ namespace KitLugia.GUI.Pages
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); return _isEnabled; }
         }
 
-        public void Refresh()
+        public void SyncFromRegistry(bool state)
         {
-            bool newState = OOShutUpManager.IsPrivacySettingApplied(_model);
-            if (_isEnabled != newState)
+            if (_isToggling || IsRecentlyToggled(_model.Name)) return;
+            if (_isEnabled != state)
             {
-                _isEnabled = newState;
+                _isEnabled = state;
                 OnPropertyChanged(nameof(IsEnabled));
             }
         }

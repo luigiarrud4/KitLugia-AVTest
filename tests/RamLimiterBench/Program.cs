@@ -125,6 +125,29 @@ internal static class Program
                 adaptiveBlock.Contains("shouldDeprioritize && individualExceedsFloor"),
                 "só instâncias individualmente acima do piso recebem a dica de prioridade");
 
+            int governorStart = src.IndexOf("// ── GOVERNADOR v4", applyLimitsStart, StringComparison.Ordinal);
+            int governorEnd = governorStart < 0 ? -1 : src.IndexOf("// Teto de contenção", governorStart, StringComparison.Ordinal);
+            string governorBlock = governorStart >= 0 && governorEnd > governorStart
+                ? src[governorStart..governorEnd] : "";
+            int cpuSample = src.IndexOf("int systemCpuLoad = Win32Api.GetSystemCpuLoad();", applyLimitsStart, StringComparison.Ordinal);
+            int processLoop = src.IndexOf("foreach (var limit in _processRamLimits.Values)", applyLimitsStart, StringComparison.Ordinal);
+            Check("Governador exige CPU global ociosa antes de esvaziar working sets",
+                cpuSample >= 0 && processLoop > cpuSample &&
+                governorBlock.Contains("GlobalIdleCpuPercent = 20") &&
+                governorBlock.Contains("systemCpuLoad >= 0 && systemCpuLoad < GlobalIdleCpuPercent") &&
+                governorBlock.Contains("faultsPerSec < IdleFaultsPerSec") &&
+                governorBlock.Contains("maxCpu < IdleCpuPercent"),
+                "o alvo e o sistema precisam estar ociosos; métrica indisponível bloqueia o trim agressivo");
+            Check("A amostra global é única por ciclo e compartilhada entre grupos",
+                cpuSample >= 0 && processLoop > cpuSample &&
+                src.IndexOf("int systemCpuLoad = Win32Api.GetSystemCpuLoad();", cpuSample + 1, StringComparison.Ordinal) < 0,
+                "não consome um delta separado por executável configurado");
+            Check("Leitura global de CPU amortiza chamadas concorrentes",
+                src.Contains("_prevSystemCpuSampleUtc") &&
+                src.Contains("_lastSystemCpuLoad") &&
+                src.Contains("TotalMilliseconds < 200"),
+                "ProBalance e RAM Limiter compartilham a mesma amostra sem transformar chamadas próximas em 0%");
+
             int directStart = applyLimitsStart < 0 ? -1 : src.IndexOf("if (limit.DirectMode)", applyLimitsStart, StringComparison.Ordinal);
             int directEnd = directStart < 0 ? -1 : src.IndexOf("// ── GOVERNADOR v4", directStart, StringComparison.Ordinal);
             string directBlock = directStart >= 0 && directEnd > directStart
@@ -329,6 +352,19 @@ internal static class Program
                 removeLimitBlock.Contains("return false"),
                 "mantém o limite desativado para retry em vez de descartar estado pendente");
         }
+
+        Console.WriteLine();
+        Console.WriteLine("--- 2) Amostragem real de CPU global (somente leitura) ---");
+        int firstCpuSample = KitLugia.GUI.Services.Win32Api.GetSystemCpuLoad();
+        Thread.Sleep(250);
+        int secondCpuSample = KitLugia.GUI.Services.Win32Api.GetSystemCpuLoad();
+        int cachedCpuSample = KitLugia.GUI.Services.Win32Api.GetSystemCpuLoad();
+        Check("GetSystemTimes produz percentual válido após o baseline",
+            firstCpuSample == -1 && secondCpuSample is >= 0 and <= 100,
+            $"primeira={firstCpuSample}, segunda={secondCpuSample}");
+        Check("Chamadas próximas reutilizam a amostra de 200 ms",
+            cachedCpuSample == secondCpuSample,
+            $"segunda={secondCpuSample}%, imediata={cachedCpuSample}%");
 
         Console.WriteLine();
         Console.WriteLine("--- Segurança ---");

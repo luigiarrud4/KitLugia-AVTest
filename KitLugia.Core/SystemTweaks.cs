@@ -767,8 +767,17 @@ namespace KitLugia.Core
         {
             try
             {
-                string sub = k.Replace(@"HKEY_LOCAL_MACHINE\", "").Replace(@"HKEY_CURRENT_USER\", "");
-                RegistryKey baseKey = k.StartsWith("HKEY_LOCAL") ? Registry.LocalMachine : Registry.CurrentUser;
+                const string hklmPrefix = @"HKEY_LOCAL_MACHINE\";
+                const string hkcuPrefix = @"HKEY_CURRENT_USER\";
+                string sub = k;
+                RegistryKey baseKey = Registry.LocalMachine;
+                if (k.StartsWith(hklmPrefix, StringComparison.OrdinalIgnoreCase))
+                    sub = k.Substring(hklmPrefix.Length);
+                else if (k.StartsWith(hkcuPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    baseKey = Registry.CurrentUser;
+                    sub = k.Substring(hkcuPrefix.Length);
+                }
                 using var r = baseKey.OpenSubKey(sub, true); r?.DeleteValue(v, false);
             }
             catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
@@ -2641,13 +2650,21 @@ namespace KitLugia.Core
             var drives = new List<string>();
             try
             {
-                using var searcher = new ManagementObjectSearcher("SELECT * FROM Win32_DiskDrive WHERE InterfaceType = 'NVMe'");
+                // Em muitos PCs o NVMe chega pelo WMI como InterfaceType=SCSI, mas o
+                // PNPDeviceID traz VEN_NVME. Olhar só InterfaceType escondia o drive
+                // e desabilitava o troque de NVMe mesmo com um NVMe instalado.
+                using var searcher = new ManagementObjectSearcher(
+                    "SELECT Model, InterfaceType, PNPDeviceID FROM Win32_DiskDrive");
                 foreach (ManagementObject obj in searcher.Get().Cast<ManagementObject>())
                 {
                     using (obj)
                     {
                         string model = obj["Model"]?.ToString() ?? "Unknown NVMe";
-                        drives.Add(model);
+                        string iface = obj["InterfaceType"]?.ToString() ?? string.Empty;
+                        string pnp = obj["PNPDeviceID"]?.ToString() ?? string.Empty;
+                        if (iface.Equals("NVMe", StringComparison.OrdinalIgnoreCase) ||
+                            pnp.Contains("VEN_NVME", StringComparison.OrdinalIgnoreCase))
+                            drives.Add(model);
                     }
                 }
             }
@@ -3851,7 +3868,6 @@ namespace KitLugia.Core
                 using var dwmKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM", true) ?? Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\DWM", true);
                 dwmKey.SetValue("Composition", 1, RegistryValueKind.DWord);
                 dwmKey.SetValue("Animations", 0, RegistryValueKind.DWord);
-                dwmKey.SetValue("EnableAeroPeek", 0, RegistryValueKind.DWord);
                 dwmKey.SetValue("OverlayTestMode", 5, RegistryValueKind.DWord);
 
                 // Disable Game DVR
@@ -3874,6 +3890,40 @@ namespace KitLugia.Core
             {
                 Logger.LogError("OptimizeGamingLatency", ex.Message);
                 return (false, "Falha ao definir limites de latência do sistema.");
+            }
+        }
+
+        /// <summary>
+        /// Restores Aero Peek only when Windows explicitly has it disabled.
+        /// Called during application startup; it does not touch animation or DWM overlay settings.
+        /// </summary>
+        public static bool EnsureAeroPeekEnabled()
+        {
+            try
+            {
+                const string dwmSubKey = @"Software\Microsoft\Windows\DWM";
+                using var dwmKey = Registry.CurrentUser.OpenSubKey(dwmSubKey, writable: true);
+                if (dwmKey == null)
+                {
+                    Logger.LogWarning("AeroPeek.Startup", "Chave DWM ausente; mantendo o padrão do Windows.");
+                    return true;
+                }
+
+                object? current = dwmKey.GetValue("EnableAeroPeek", null);
+                if (current == null || Convert.ToInt32(current) != 0)
+                    return true;
+
+                dwmKey.SetValue("EnableAeroPeek", 1, RegistryValueKind.DWord);
+                bool enabled = Convert.ToInt32(dwmKey.GetValue("EnableAeroPeek", 0)) == 1;
+                Logger.Log(enabled
+                    ? "[AERO PEEK] Reativado no primeiro startup em que o Kit detectou o recurso desativado."
+                    : "[AERO PEEK] O Windows não confirmou a reativação no startup.");
+                return enabled;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("AeroPeek.Startup", ex.ToString());
+                return false;
             }
         }
 
@@ -4547,7 +4597,6 @@ namespace KitLugia.Core
                     !RegistryDwordEquals(profilePath, "SystemResponsiveness", 0) ||
                     !RegistryDwordEquals(dwmPath, "Composition", 1) ||
                     !RegistryDwordEquals(dwmPath, "Animations", 0) ||
-                    !RegistryDwordEquals(dwmPath, "EnableAeroPeek", 0) ||
                     !RegistryDwordEquals(dwmPath, "OverlayTestMode", 5) ||
                     !RegistryDwordEquals(gameConfigPath, "GameDVR_Enabled", 0) ||
                     !RegistryDwordEquals(capturePath, "AppCaptureEnabled", 0) ||
@@ -4612,7 +4661,6 @@ namespace KitLugia.Core
                 if (dwmKey != null)
                 {
                     dwmKey.SetValue("Animations", 1, RegistryValueKind.DWord);
-                    dwmKey.SetValue("EnableAeroPeek", 1, RegistryValueKind.DWord);
                     dwmKey.DeleteValue("OverlayTestMode", false);
                 }
 
@@ -4655,7 +4703,6 @@ namespace KitLugia.Core
                 !RegistryDwordEquals(profilePath, "NetworkThrottlingIndex", 10) ||
                 !RegistryDwordEquals(profilePath, "SystemResponsiveness", 20) ||
                 !RegistryDwordEquals(dwmPath, "Animations", 1) ||
-                !RegistryDwordEquals(dwmPath, "EnableAeroPeek", 1) ||
                 !RegistryDwordEquals(gameConfigPath, "GameDVR_Enabled", 1) ||
                 !RegistryDwordEquals(capturePath, "AppCaptureEnabled", 1))
                 return false;
@@ -10380,6 +10427,115 @@ namespace KitLugia.Core
         }
 
         /// <summary>
+        /// Altera uma tarefa das pastas de telemetria. Quando o Agendador nega a
+        /// escrita ao token administrativo (tarefas com DACL só-SYSTEM, como
+        /// SdbinstMergeDbTask), cria uma tarefa temporária como SYSTEM para executar
+        /// o mesmo /Change, confirma o estado e remove a auxiliar.
+        /// </summary>
+        private static bool TrySetProtectedTelemetryTaskEnabled(string taskPath, bool enabled, out string message)
+        {
+            message = "";
+            if (string.IsNullOrWhiteSpace(taskPath) || taskPath.Contains('"') ||
+                taskPath.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            {
+                message = $"Caminho de tarefa inválido: {taskPath}";
+                return false;
+            }
+            bool monitored = TelemetryTaskFolders.Any(folder =>
+                taskPath.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            if (!monitored)
+            {
+                message = $"Tarefa fora das pastas de telemetria monitoradas: {taskPath}";
+                return false;
+            }
+
+            string helperName = "KitLugia.TelemetrySystem." + Guid.NewGuid().ToString("N");
+            bool helperRegistered = false;
+            try
+            {
+                using var ts = new TaskService();
+                var td = ts.NewTask();
+                td.RegistrationInfo.Description = "KitLugia: altera tarefa protegida de telemetria como SYSTEM.";
+                td.RegistrationInfo.Author = "KitLugia";
+                td.Principal.UserId = "SYSTEM";
+                td.Principal.LogonType = TaskLogonType.ServiceAccount;
+                td.Principal.RunLevel = TaskRunLevel.Highest;
+                td.Actions.Add(new ExecAction(
+                    Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
+                    $"/Change /TN \"{taskPath}\" /{(enabled ? "Enable" : "Disable")}",
+                    null));
+                td.Settings.Enabled = true;
+                td.Settings.Hidden = true;
+                td.Settings.AllowDemandStart = true;
+                td.Settings.DisallowStartIfOnBatteries = false;
+                td.Settings.StopIfGoingOnBatteries = false;
+                td.Settings.ExecutionTimeLimit = TimeSpan.FromSeconds(30);
+                td.Settings.MultipleInstances = TaskInstancesPolicy.IgnoreNew;
+
+                ts.RootFolder.RegisterTaskDefinition(helperName, td, TaskCreation.CreateOrUpdate,
+                    "SYSTEM", null, TaskLogonType.ServiceAccount);
+                helperRegistered = true;
+
+                var helper = ts.GetTask("\\" + helperName);
+                if (helper == null)
+                {
+                    message = "O Agendador não devolveu a tarefa auxiliar SYSTEM.";
+                    return false;
+                }
+                helper.Run();
+
+                DateTime deadline = DateTime.UtcNow.AddSeconds(12);
+                while (DateTime.UtcNow < deadline)
+                {
+                    System.Threading.Thread.Sleep(200);
+                    try
+                    {
+                        using var verifyService = new TaskService();
+                        var target = verifyService.GetTask(taskPath);
+                        if (target != null && target.Enabled == enabled)
+                            return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        message = $"Falha ao reler {taskPath}: {ex.Message}";
+                    }
+                }
+
+                string state = "desconhecido";
+                try
+                {
+                    using var verifyService = new TaskService();
+                    var target = verifyService.GetTask(taskPath);
+                    state = target?.Enabled.ToString() ?? "tarefa ausente";
+                }
+                catch { }
+                message = $"A tarefa auxiliar SYSTEM não alterou {taskPath} para {(enabled ? "habilitada" : "desabilitada")} (estado={state}).";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                message = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (helperRegistered)
+                {
+                    try
+                    {
+                        using var cleanup = new TaskService();
+                        try { cleanup.GetTask("\\" + helperName)?.Stop(); } catch { }
+                        cleanup.RootFolder.DeleteTask(helperName, false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogWarning("TelemetryTasks", $"Falha ao remover tarefa auxiliar {helperName}: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Desativa/reativa TODAS as tarefas das pastas de telemetria. Retorna o numero de tarefas alteradas.
         /// </summary>
         public static int ApplyTelemetryScheduledTasks(bool disable)
@@ -10418,8 +10574,17 @@ namespace KitLugia.Core
                                     }
                                     catch (Exception ex)
                                     {
-                                        failed++;
-                                        Logger.LogWarning("TelemetryTasks", $"Tarefa inacessível: {task.Path} - {ex.Message}");
+                                        bool targetEnabled = !disable;
+                                        if (TrySetProtectedTelemetryTaskEnabled(task.Path, targetEnabled, out string systemError))
+                                        {
+                                            changed++;
+                                            Logger.Log($"Tarefa {(disable ? "desativada" : "ativada")} via SYSTEM: {task.Path}");
+                                        }
+                                        else
+                                        {
+                                            failed++;
+                                            Logger.LogWarning("TelemetryTasks", $"Tarefa inacessível: {task.Path} - {ex.Message}; fallback SYSTEM: {systemError}");
+                                        }
                                     }
                                 }
                             }
@@ -10442,10 +10607,14 @@ namespace KitLugia.Core
         }
 
         /// <summary>
-        /// True se TODAS as tarefas monitoradas estao desativadas (ou a pasta nao existe).
+        /// Conta as tarefas monitoradas sem alterar nada. Retorna false quando a
+        /// enumeracao falha (para nao confundir falha de leitura com "tudo desativado").
         /// </summary>
-        public static bool AreTelemetryTasksDisabled()
+        public static bool TryGetTelemetryTaskCounts(out int total, out int enabled, out string message)
         {
+            total = 0;
+            enabled = 0;
+            message = "";
             lock (TelemetryTaskSync)
             {
                 try
@@ -10458,29 +10627,44 @@ namespace KitLugia.Core
                             try { folder = ts.GetFolder(folderPath); }
                             catch (Exception ex)
                             {
-                                Logger.LogWarning("AreTelemetryTasksDisabled", $"Falha ao enumerar {folderPath}: {ex.Message}");
+                                message = $"Falha ao enumerar {folderPath}: {ex.Message}";
+                                Logger.LogWarning("TelemetryTasks", message);
                                 return false;
                             }
                             if (folder == null) continue;
                             try
                             {
                                 foreach (var task in folder.Tasks)
-                                    if (task.Enabled) return false;
+                                {
+                                    total++;
+                                    if (task.Enabled) enabled++;
+                                }
                             }
                             catch (Exception ex)
                             {
-                                Logger.LogWarning("AreTelemetryTasksDisabled", $"Falha ao percorrer tarefas de {folderPath}: {ex.Message}");
+                                message = $"Falha ao percorrer tarefas de {folderPath}: {ex.Message}";
+                                Logger.LogWarning("TelemetryTasks", message);
                                 return false;
                             }
                         }
-                        // A versão/SKU pode não instalar essas pastas/tarefas. Se todas
-                        // as pastas existentes foram enumeradas sem erro e não há tarefa
-                        // alvo habilitada, o perfil é um no-op válido, não uma falha.
                         return true;
                     }
                 }
-                catch (Exception ex) { Logger.LogError("AreTelemetryTasksDisabled", ex.Message); return false; }
+                catch (Exception ex)
+                {
+                    message = ex.Message;
+                    Logger.LogError("TelemetryTasks", ex.Message);
+                    return false;
+                }
             }
+        }
+
+        /// <summary>
+        /// True se TODAS as tarefas monitoradas estao desativadas (ou a pasta nao existe).
+        /// </summary>
+        public static bool AreTelemetryTasksDisabled()
+        {
+            return TryGetTelemetryTaskCounts(out _, out int enabled, out _) && enabled == 0;
         }
 
 
@@ -10631,18 +10815,22 @@ namespace KitLugia.Core
             Logger.Log("[TWEAKS] NTFS revertido ao padrão");
         }
 
+        private static int? ParseFsutilState(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output)) return null;
+            var match = Regex.Match(output, @"[=:]\s*(\d)\b");
+            return match.Success && int.TryParse(match.Groups[1].Value, out int state) ? state : null;
+        }
+
         public static bool IsNtfsOptimized()
         {
             try
             {
                 var out1 = SystemUtils.RunExternalProcess("fsutil", "behavior query disablelastaccess", hidden: true);
                 var out2 = SystemUtils.RunExternalProcess("fsutil", "behavior query disable8dot3", hidden: true);
-                bool lastAccessOff = out1.Contains("= 1") || out1.Contains("= 0 ") is false && out1.Contains("(1)") || out1.TrimEnd().EndsWith("1");
-                bool dot8Off = out2.Contains("= 1");
-                // fsutil retorna "disablelastaccess = 1  (User Managed, Disabled)" ou similar
-                lastAccessOff |= out1.Contains("Disabled");
-                dot8Off |= out2.Contains("Disabled") || out2.Contains("disable8dot3 = 1");
-                return lastAccessOff && dot8Off;
+                // O texto muda com o idioma do Windows; o número do estado não.
+                // 1 = atualização de último acesso desabilitada / nomes 8.3 desabilitados.
+                return ParseFsutilState(out1) == 1 && ParseFsutilState(out2) == 1;
             }
             catch { return false; }
         }

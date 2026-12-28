@@ -171,31 +171,36 @@ namespace KitLugia.GUI.Controls
             || line.Contains("Habilitado", StringComparison.OrdinalIgnoreCase)
             || line.Contains("Desabilitado", StringComparison.OrdinalIgnoreCase);
 
+        private static readonly System.Threading.SemaphoreSlim ClipboardWriteGate = new(1, 1);
+
         private static Task<bool> TrySetClipboardTextAsync(string text)
         {
-            // Clipboard do Windows pode bloquear dentro de SetText (COM), não apenas
-            // retornar CLIPBRD_E_CANT_OPEN. Nunca execute essa chamada na thread do WPF.
+            // Clipboard do Windows pode bloquear dentro da chamada COM. Execute em
+            // uma thread STA dedicada para nunca congelar o Dispatcher do WPF.
             var completion = new System.Threading.Tasks.TaskCompletionSource<bool>(
                 System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
             var thread = new System.Threading.Thread(() =>
             {
+                bool gateAcquired = false;
                 try
                 {
-                    // Explorer, gerenciadores de clipboard e outros apps podem manter
-                    // o clipboard aberto por alguns instantes. WPF pode reportar isso
-                    // como ExternalException (e não somente COMException).
-                    for (int attempt = 0; attempt < 10; attempt++)
+                    ClipboardWriteGate.Wait();
+                    gateAcquired = true;
+
+                    // Serializa cópias concorrentes e mantém o conteúdo independente
+                    // do processo chamador. Dá mais tempo a clipboard managers ocupados.
+                    for (int attempt = 0; attempt < 20; attempt++)
                     {
                         try
                         {
-                            Clipboard.SetText(text);
+                            Clipboard.SetDataObject(text, true);
                             completion.TrySetResult(true);
                             return;
                         }
                         catch (ExternalException)
                         {
-                            if (attempt == 9) break;
-                            System.Threading.Thread.Sleep(Math.Min(150 + attempt * 150, 600));
+                            if (attempt == 19) break;
+                            System.Threading.Thread.Sleep(Math.Min(250 + attempt * 100, 750));
                         }
                     }
                     completion.TrySetResult(false);
@@ -203,6 +208,10 @@ namespace KitLugia.GUI.Controls
                 catch (Exception ex)
                 {
                     completion.TrySetException(ex);
+                }
+                finally
+                {
+                    if (gateAcquired) ClipboardWriteGate.Release();
                 }
             })
             {
@@ -213,7 +222,6 @@ namespace KitLugia.GUI.Controls
             thread.Start();
             return completion.Task;
         }
-
         private static string SaveClipboardFallback(string text)
         {
             string logDir = Path.Combine(

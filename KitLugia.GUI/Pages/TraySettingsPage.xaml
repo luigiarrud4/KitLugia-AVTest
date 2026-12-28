@@ -6,7 +6,7 @@
        xmlns:converters="clr-namespace:KitLugia.GUI.Converters"
        Title="Monitor de RAM"
       TextElement.FontFamily="Segoe UI Variable Display, Segoe UI, Segoe UI Emoji, Segoe UI Symbol, Arial">
-    
+
     <Page.Resources>
         <converters:BoolToAdminIconConverter x:Key="BoolToAdminIcon"/>
 
@@ -14,14 +14,14 @@
 
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="20">
-            
+
             <!-- Header -->
             <TextBlock Text="&#x1F4E1; MONITOR DE RAM" 
                        FontSize="20" 
                        FontWeight="Bold" 
                        Margin="0,0,0,15"
                        Foreground="{DynamicResource AccentColor}"/>
-            
+
             <!-- Se&#xE7;&#xE3;o: Estat&#xED;sticas -->
             <Border Style="{StaticResource SubtleCardStyle}" Padding="15" Margin="0,0,0,10">
                 <StackPanel>
@@ -30,13 +30,13 @@
                                FontWeight="Bold" 
                                Foreground="#666"
                                Margin="0,0,0,10"/>
-                    
+
                     <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        
+
                         <Border Width="80" Height="80" 
                                 Background="{DynamicResource Surface2}" 
                                 CornerRadius="40" 
@@ -51,7 +51,7 @@
                                        HorizontalAlignment="Center" 
                                        VerticalAlignment="Center"/>
                         </Border>
-                        
+
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="20,0,0,0">
                             <TextBlock x:Name="TxtStatusText" 
                                        Text="ESTADO: NORMAL" 
@@ -65,9 +65,9 @@
                                        Margin="0,5,0,0"/>
                         </StackPanel>
                     </Grid>
-                    
+
                     <Separator Background="{DynamicResource BorderSubtle}" Margin="0,0,0,10"/>
-                    
+
                     <Grid Margin="0,3">
                         <TextBlock Text="Mem&#xF3;ria Total:" Foreground="#AAA" FontSize="11"/>
                         <TextBlock x:Name="TxtTotalRam" Text="-- GB" Foreground="White" HorizontalAlignment="Right" FontWeight="SemiBold" FontSize="11"/>
@@ -82,7 +82,7 @@
                     </Grid>
                 </StackPanel>
             </Border>
-            
+
             <!-- Se&#xE7;&#xE3;o: Modo de Limpeza -->
             <Border Style="{StaticResource SubtleCardStyle}" Padding="15" Margin="0,0,0,10">
                 <StackPanel>
@@ -91,7 +91,7 @@
                                FontWeight="Bold" 
                                Foreground="#666"
                                Margin="0,0,0,10"/>
-                    
+
                     <RadioButton x:Name="ModeLeve" GroupName="CleanMode" IsChecked="False" Style="{StaticResource ModeButtonStyle}" Padding="12,8" Margin="0,3" Click="Mode_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#x1F4A7;" Width="30" FontSize="16" VerticalAlignment="Center" FontFamily="Segoe UI Emoji"/>
@@ -99,7 +99,7 @@
                             <TextBlock Text="(Apenas processos ativos)" Foreground="#888" FontSize="11" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                    
+
                     <RadioButton x:Name="ModeNormal" GroupName="CleanMode" IsChecked="True" Style="{StaticResource ModeButtonStyle}" Padding="12,8" Margin="0,3" Click="Mode_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#x26A1;" Width="30" FontSize="16" VerticalAlignment="Center" FontFamily="Segoe UI Emoji"/>
@@ -107,7 +107,7 @@
                             <TextBlock Text="(Padr&#xE3;o recomendado)" Foreground="#888" FontSize="11" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                    
+
                     <RadioButton x:Name="ModeAlta" GroupName="CleanMode" IsChecked="False" Style="{StaticResource ModeButtonStyle}" Padding="12,8" Margin="0,3" Click="Mode_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#x1F525;" Width="30" FontSize="16" VerticalAlignment="Center" FontFamily="Segoe UI Emoji"/>
@@ -115,7 +115,7 @@
                             <TextBlock Text="(Limpa Standby List)" Foreground="#888" FontSize="11" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                    
+
                     <RadioButton x:Name="ModeBruta" GroupName="CleanMode" IsChecked="False" Style="{StaticResource ModeButtonStyle}" Padding="12,8" Margin="0,3" Click="Mode_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#x1F480;" Width="30" FontSize="16" VerticalAlignment="Center" FontFamily="Segoe UI Emoji"/>
@@ -123,7 +123,7 @@
                             <TextBlock Text="(For&#xE7;a TUDO - trava)" Foreground="#D32F2F" FontSize="11" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                    
+
                     <Button Content="LIMPAR AGORA &#x1F680;" 
                             Height="40" 
                             Margin="0,10,0,8" 
@@ -150,7 +150,7 @@
                             </ControlTemplate>
                         </Button.Template>
                     </Button>
-                    
+
                     <Button Content="&#x2699;&#xFE0F; Configurar Limpeza Autom&#xE1;tica" 
                             Height="36" 
                             Margin="0,0,0,0" 
@@ -178,7 +178,7 @@
                     </Button>
                 </StackPanel>
             </Border>
-            
+
             <!-- Se&#xE7;&#xE3;o: Automa&#xE7;&#xE3;o -->
             <Border Style="{StaticResource SubtleCardStyle}" Padding="15" Margin="0,0,0,10">
                 <StackPanel>
@@ -187,7 +187,7 @@
                                FontWeight="Bold" 
                                Foreground="#666"
                                Margin="0,0,0,10"/>
-                    
+
                     <Grid Margin="0,5">
                         <StackPanel>
                             <TextBlock Text="&#x1F514; &#xCD;cone na bandeja — SEMPRE VIS&#xCD;VEL" FontWeight="SemiBold" FontSize="13" Foreground="#7CFC00"/>
@@ -206,13 +206,13 @@
                         </StackPanel>
                         <CheckBox x:Name="ChkAutoClean" Grid.Column="1" Style="{StaticResource TrayToggle}" IsChecked="True" Click="ChkAutoClean_Click"/>
                     </Grid>
-                    
+
                     <TextBlock Text="Limite de Uso" FontSize="11" Foreground="#666" Margin="0,10,0,3"/>
                     <Grid Margin="0,0,0,10">
                         <Slider x:Name="SliderThreshold" Minimum="50" Maximum="95" TickFrequency="5" IsSnapToTickEnabled="True" VerticalAlignment="Center" ValueChanged="SliderThreshold_ValueChanged"/>
                         <TextBlock x:Name="TxtThreshold" Text="80%" Foreground="{DynamicResource AccentColor}" FontWeight="Bold" HorizontalAlignment="Right" Margin="0,-20,0,0" FontSize="12"/>
                     </Grid>
-                    
+
                     <TextBlock Text="Intervalo de Monitoramento" FontSize="11" Foreground="#666" Margin="0,0,0,3"/>
                     <Grid Margin="0,0,0,10">
                         <Slider x:Name="SliderInterval" Minimum="5" Maximum="120" TickFrequency="1" VerticalAlignment="Center" ValueChanged="SliderInterval_ValueChanged"/>
@@ -220,7 +220,7 @@
                     </Grid>
                 </StackPanel>
             </Border>
-            
+
             <!-- Se&#xE7;&#xE3;o: Comportamento ao Fechar -->
             <Border Style="{StaticResource SubtleCardStyle}" Padding="15" Margin="0,0,0,10">
                 <StackPanel>
@@ -229,13 +229,6 @@
                                FontWeight="Bold" 
                                Foreground="#666"
                                Margin="0,0,0,10"/>
-                    
-                    <Grid Margin="0,5">
-                        <StackPanel>
-                            <TextBlock Text="&#x1F4C1; Fechar (X) sempre minimiza para o tray" FontWeight="SemiBold" FontSize="13" Foreground="#7CFC00"/>
-                            <TextBlock Text="Para fechar o Kit por completo, use o menu do tray &#x2192; &#x201C;Sair Completamente&#x201D;. Op&#xE7;&#xE3;o de rodar em segundo plano removida — j&#xE1; &#xE9; sempre assim." FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
-                        </StackPanel>
-                    </Grid>
 
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
@@ -248,11 +241,10 @@
                         </StackPanel>
                         <CheckBox x:Name="ChkAutoStart" Grid.Column="1" Style="{StaticResource TrayToggle}" Click="ChkAutoStart_Click"/>
                     </Grid>
-                    
 
                 </StackPanel>
             </Border>
-            
+
             <!-- Se&#xE7;&#xE3;o: Otimiza&#xE7;&#xF5;es -->
             <Border Style="{StaticResource SubtleCardStyle}" Padding="15" Margin="0,0,0,10">
                 <StackPanel>
@@ -261,7 +253,7 @@
                                FontWeight="Bold" 
                                Foreground="#666"
                                Margin="0,0,0,10"/>
-                    
+
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -272,7 +264,7 @@
                             <TextBlock Text="Configurado acima no card ISLC" FontSize="11" Foreground="#888"/>
                         </StackPanel>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -284,7 +276,7 @@
                         </StackPanel>
                         <CheckBox x:Name="ChkTurboBoot" Grid.Column="1" Style="{StaticResource TrayToggle}" Click="ChkBackgroundFeature_Click"/>
                     </Grid>
-                    
+
                     <Grid Margin="0,5">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>

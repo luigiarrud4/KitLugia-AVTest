@@ -32,7 +32,9 @@ namespace KitLugia.Core
         public static bool IsUefi() => GetFirmwareType(out uint type) && type == FirmwareTypeUefi;
 
         /// <summary>The entry set to start once, or null. Firmware clears this as it starts up, so one still set was never acted on.</summary>
-        public static int? BootNext() => ReadNumber("BootNext");
+        // Unlike enumeration helpers, BootNext must distinguish "not present" from "could not read".
+        // Treating access denied as null could overwrite another tool's pending one-shot boot.
+        public static int? BootNext() => ReadNumberStrict("BootNext");
 
         /// <summary>The entry this start used, or null.</summary>
         public static int? BootCurrent() => ReadNumber("BootCurrent");
@@ -47,6 +49,13 @@ namespace KitLugia.Core
         {
             EnablePrivilege();
             var data = TryRead(name);
+            return data != null && data.Length >= 2 ? BitConverter.ToUInt16(data, 0) : (int?)null;
+        }
+
+        static int? ReadNumberStrict(string name)
+        {
+            EnablePrivilege();
+            var data = Read(name);
             return data != null && data.Length >= 2 ? BitConverter.ToUInt16(data, 0) : (int?)null;
         }
 
@@ -70,14 +79,27 @@ namespace KitLugia.Core
             // A number left in BootOrder with no entry behind it would put hop's where that one sits,
             // perhaps first, and every restart would then start the installer.
             int number = FreeNumber(order);
-            Write(EntryName(number), LoadOption(description, partitionNumber, startLba, sizeLba, new Guid(partitionGuid), path));
+            string entryName = EntryName(number);
+            Write(entryName, LoadOption(description, partitionNumber, startLba, sizeLba, new Guid(partitionGuid), path));
 
             // Listing it in BootOrder too makes it show up in the firmware's boot menu (F11 on MSI).
             // With no BootOrder at all, starting one would make hop's the only thing the firmware tries.
             if (order.Count > 0)
             {
+                ushort[] originalOrder = order.ToArray();
                 order.Add((ushort)number);
-                WriteBootOrder(order);
+                try
+                {
+                    WriteBootOrder(order);
+                    if (!BootOrder().SequenceEqual(order))
+                        throw new InvalidOperationException($"The firmware did not retain the requested BootOrder after adding {entryName}.");
+                }
+                catch
+                {
+                    try { WriteBootOrder(new List<ushort>(originalOrder)); } catch { }
+                    try { Write(entryName, null); } catch { }
+                    throw;
+                }
             }
             return number;
         }
@@ -153,14 +175,41 @@ namespace KitLugia.Core
             Write("BootNext", null);
         }
 
-        public static void DeleteBootEntry(int number)
+        public static void DeleteBootEntry(int number, bool clearBootNext = true)
         {
             EnablePrivilege();
-            if (Read(EntryName(number)) != null) Write(EntryName(number), null);
-            var order = new List<ushort>(BootOrder());
-            if (order.Remove((ushort)number)) WriteBootOrder(order);
-            var next = Read("BootNext");
-            if (next != null && next.Length >= 2 && BitConverter.ToUInt16(next, 0) == number) Write("BootNext", null);
+            string entryName = EntryName(number);
+            var originalOrder = new List<ushort>(BootOrder());
+            bool removedFromOrder = false;
+            try
+            {
+                var order = new List<ushort>(originalOrder);
+                if (order.Remove((ushort)number))
+                {
+                    WriteBootOrder(order);
+                    if (!BootOrder().SequenceEqual(order))
+                        throw new InvalidOperationException($"The firmware did not retain BootOrder while removing {entryName}.");
+                    removedFromOrder = true;
+                }
+
+                var next = Read("BootNext");
+                if (next != null && next.Length >= 2 && BitConverter.ToUInt16(next, 0) == number)
+                {
+                    if (!clearBootNext)
+                        throw new InvalidOperationException($"BootNext currently targets {entryName}; refusing to delete an entry pending from another operation.");
+                    Write("BootNext", null);
+                }
+
+                if (Read(entryName) != null) Write(entryName, null);
+            }
+            catch
+            {
+                if (removedFromOrder)
+                {
+                    try { WriteBootOrder(originalOrder); } catch { }
+                }
+                throw;
+            }
         }
 
         /// <summary>Numbers of the entries whose description contains <paramref name="text"/>.</summary>

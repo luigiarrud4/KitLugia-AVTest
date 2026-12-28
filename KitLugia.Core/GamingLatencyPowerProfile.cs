@@ -15,6 +15,7 @@ namespace KitLugia.Core
         private static readonly Guid CoreParkingMinCores = new("0cc5b647-c1df-4637-891a-dec35c318583");
         private const uint ErrorSuccess = 0;
         private const uint FullUnparked = 100;
+        private const uint WindowsDefaultParking = 4;
 
         private static readonly string BackupPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -165,6 +166,51 @@ namespace KitLugia.Core
                 return true;
             }
             return TryRestoreBackup(out message);
+        }
+
+        /// <summary>
+        /// Reativa o Core Parking pelo controle manual quando o plano já estava em 100%
+        /// antes do Kit (sem backup). Usa 4%, o valor dos planos Equilibrado e Alto
+        /// desempenho desta máquina, e confirma a leitura do plano ativo.
+        /// </summary>
+        public static bool TryEnableCoreParkingDefault(out bool changed, out string message)
+        {
+            changed = false;
+            if (!TryReadCurrentState(out var state, out message) || state == null)
+                return false;
+
+            if (state.AcMinCores < FullUnparked)
+            {
+                message = $"Core Parking já está ativo no plano AC ({state.AcMinCores}%).";
+                return true;
+            }
+
+            try
+            {
+                Guid scheme = state.Scheme;
+                Guid subgroup = ProcessorSubgroup;
+                Guid setting = CoreParkingMinCores;
+                uint write = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref subgroup, ref setting, WindowsDefaultParking);
+                if (write != ErrorSuccess)
+                    throw new InvalidOperationException($"PowerWriteACValueIndex falhou (código {write}).");
+
+                uint apply = PowerSetActiveScheme(IntPtr.Zero, ref scheme);
+                if (apply != ErrorSuccess)
+                    throw new InvalidOperationException($"PowerSetActiveScheme falhou (código {apply}).");
+
+                uint read = PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref subgroup, ref setting, out uint verified);
+                if (read != ErrorSuccess || verified != WindowsDefaultParking)
+                    throw new InvalidOperationException("O Windows não confirmou a reativação do Core Parking.");
+
+                changed = true;
+                message = $"Core Parking reativado em {WindowsDefaultParking}%. O plano já estava em 100% e não havia backup do Kit; o perfil de bateria não foi alterado.";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = $"Falha ao reativar Core Parking: {ex.Message}";
+                return false;
+            }
         }
 
         private static bool TryRestoreBackup(out string message)

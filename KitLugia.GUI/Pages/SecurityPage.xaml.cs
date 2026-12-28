@@ -46,80 +46,92 @@ namespace KitLugia.GUI.Pages
         private async Task LoadStateAsync()
         {
             _isLoading = true;
+            bool loadSucceeded = false;
             TxtSecurityScore.Text = "Calculando...";
 
             try
             {
-            await Task.Run(() =>
-            {
-                bool defenderDisabled = SystemTweaks.IsMSDefenderDisabled();
-                bool vbsEnabled = SystemTweaks.IsVbsEnabled();
-                bool telemetryDisabled = IsTelemetryDisabled();
-                bool activityHistoryDisabled = IsActivityHistoryDisabled();
-                bool adIdDisabled = IsAdIdDisabled();
-                bool locationDisabled = IsLocationDisabled();
-                bool remoteRegistryDisabled = IsRemoteRegistryDisabled();
-                bool rdpDisabled = IsRdpDisabled();
-                bool firewallEnabled = IsFirewallEnabled();
-                bool realtimeDisabled = IsRealtimeProtectionDisabled();
-                bool smartScreenEnabled = IsSmartScreenEnabled();
-                int uacLevel = GetUACLevel();
+                // Todas as leituras de registro/servico/Defender rodam no worker;
+                // o await retorna ao Dispatcher para atualizar a UI sem Invoke bloqueante.
+                var state = await Task.Run(() => (
+                    DefenderDisabled: SystemTweaks.IsMSDefenderDisabled(),
+                    VbsEnabled: SystemTweaks.IsVbsEnabled(),
+                    TelemetryDisabled: IsTelemetryDisabled(),
+                    ActivityHistoryDisabled: IsActivityHistoryDisabled(),
+                    AdIdDisabled: IsAdIdDisabled(),
+                    LocationDisabled: IsLocationDisabled(),
+                    RemoteRegistryDisabled: IsRemoteRegistryDisabled(),
+                    RdpDisabled: IsRdpDisabled(),
+                    FirewallEnabled: IsFirewallEnabled(),
+                    RealtimeDisabled: IsRealtimeProtectionDisabled(),
+                    SmartScreenEnabled: IsSmartScreenEnabled(),
+                    UacLevel: GetUACLevel()));
 
-                Dispatcher.Invoke(() =>
-                {
-                    // Defender
-                    ChkDefender.IsChecked = !defenderDisabled;
-                    TxtDefenderStatus.Text = defenderDisabled ? "⚠️ Desativado — sistema vulnerável" : "✅ Ativo e protegendo";
-                    TxtDefenderStatus.Foreground = defenderDisabled
-                        ? new SolidColorBrush(Color.FromRgb(255, 80, 80))
-                        : new SolidColorBrush(Color.FromRgb(76, 175, 80));
+                bool defenderDisabled = state.DefenderDisabled;
+                bool vbsEnabled = state.VbsEnabled;
+                bool telemetryDisabled = state.TelemetryDisabled;
+                bool activityHistoryDisabled = state.ActivityHistoryDisabled;
+                bool adIdDisabled = state.AdIdDisabled;
+                bool locationDisabled = state.LocationDisabled;
+                bool remoteRegistryDisabled = state.RemoteRegistryDisabled;
+                bool rdpDisabled = state.RdpDisabled;
+                bool firewallEnabled = state.FirewallEnabled;
+                bool realtimeDisabled = state.RealtimeDisabled;
+                bool smartScreenEnabled = state.SmartScreenEnabled;
+                int uacLevel = state.UacLevel;
 
-                    // Realtime
-                    ChkRealtimeProtection.IsChecked = !realtimeDisabled;
+                // Defender
+                ChkDefender.IsChecked = !defenderDisabled;
+                TxtDefenderStatus.Text = defenderDisabled ? "⚠️ Desativado — sistema vulnerável" : "✅ Ativo e protegendo";
+                TxtDefenderStatus.Foreground = defenderDisabled
+                    ? new SolidColorBrush(Color.FromRgb(255, 80, 80))
+                    : new SolidColorBrush(Color.FromRgb(76, 175, 80));
 
-                    // VBS — checkbox "ativo" = VBS habilitado
-                    ChkVBS.IsChecked = vbsEnabled;
+                // Realtime
+                ChkRealtimeProtection.IsChecked = !realtimeDisabled;
 
-                    // SmartScreen
-                    ChkSmartScreen.IsChecked = smartScreenEnabled;
+                // VBS — checkbox "ativo" = VBS habilitado
+                ChkVBS.IsChecked = vbsEnabled;
 
-                    // Firewall
-                    ChkFirewall.IsChecked = firewallEnabled;
-                    TxtFirewallStatus.Text = firewallEnabled ? "✅ Ativo" : "⚠️ Desativado";
-                    TxtFirewallStatus.Foreground = firewallEnabled
-                        ? new SolidColorBrush(Color.FromRgb(76, 175, 80))
+                // SmartScreen
+                ChkSmartScreen.IsChecked = smartScreenEnabled;
+
+                // Firewall
+                ChkFirewall.IsChecked = firewallEnabled;
+                TxtFirewallStatus.Text = firewallEnabled ? "✅ Ativo" : "⚠️ Desativado";
+                TxtFirewallStatus.Foreground = firewallEnabled
+                    ? new SolidColorBrush(Color.FromRgb(76, 175, 80))
+                    : new SolidColorBrush(Color.FromRgb(255, 80, 80));
+
+                // Remote Registry — checkbox "ativo" = serviço desativado (mais seguro)
+                ChkRemoteRegistry.IsChecked = remoteRegistryDisabled;
+
+                // RDP — checkbox "ativo" = RDP desativado (mais seguro)
+                ChkRDP.IsChecked = rdpDisabled;
+
+                // Privacidade
+                ChkTelemetry.IsChecked = telemetryDisabled;
+                ChkActivityHistory.IsChecked = activityHistoryDisabled;
+                ChkAdID.IsChecked = adIdDisabled;
+                ChkLocation.IsChecked = locationDisabled;
+
+                // UAC
+                TxtUACLevel.Text = $"Nível atual: {GetUACLevelName(uacLevel)}";
+                SetUACComboSelection(uacLevel);
+
+                // Score
+                int score = CalculateSecurityScore(
+                    !defenderDisabled, !realtimeDisabled, vbsEnabled, smartScreenEnabled,
+                    firewallEnabled, remoteRegistryDisabled, rdpDisabled,
+                    telemetryDisabled, adIdDisabled, uacLevel >= 1);
+                TxtSecurityScore.Text = $"{score}/100 — {GetScoreLabel(score)}";
+                TxtSecurityScore.Foreground = score >= 80
+                    ? new SolidColorBrush(Color.FromRgb(76, 175, 80))
+                    : score >= 50
+                        ? new SolidColorBrush(Color.FromRgb(255, 165, 0))
                         : new SolidColorBrush(Color.FromRgb(255, 80, 80));
 
-                    // Remote Registry — checkbox "ativo" = serviço desativado (mais seguro)
-                    ChkRemoteRegistry.IsChecked = remoteRegistryDisabled;
-
-                    // RDP — checkbox "ativo" = RDP desativado (mais seguro)
-                    ChkRDP.IsChecked = rdpDisabled;
-
-                    // Privacidade
-                    ChkTelemetry.IsChecked = telemetryDisabled;
-                    ChkActivityHistory.IsChecked = activityHistoryDisabled;
-                    ChkAdID.IsChecked = adIdDisabled;
-                    ChkLocation.IsChecked = locationDisabled;
-
-                    // UAC
-                    TxtUACLevel.Text = $"Nível atual: {GetUACLevelName(uacLevel)}";
-                    SetUACComboSelection(uacLevel);
-
-                    // Score
-                    int score = CalculateSecurityScore(
-                        !defenderDisabled, !realtimeDisabled, vbsEnabled, smartScreenEnabled,
-                        firewallEnabled, remoteRegistryDisabled, rdpDisabled,
-                        telemetryDisabled, adIdDisabled, uacLevel >= 1);
-                    TxtSecurityScore.Text = $"{score}/100 — {GetScoreLabel(score)}";
-                    TxtSecurityScore.Foreground = score >= 80
-                        ? new SolidColorBrush(Color.FromRgb(76, 175, 80))
-                        : score >= 50
-                            ? new SolidColorBrush(Color.FromRgb(255, 165, 0))
-                            : new SolidColorBrush(Color.FromRgb(255, 80, 80));
-
-                });
-            });
+                loadSucceeded = true;
             }
             catch (Exception ex)
             {
@@ -128,9 +140,67 @@ namespace KitLugia.GUI.Pages
             }
             finally
             {
-                // Sempre libera os toggles: sem o finally, uma excecao (WMI/Registro)
-                // deixaria _isLoading=true para sempre e todos os switches mortos.
-                _isLoading = false;
+                // Libera os toggles so quando a leitura terminou com sucesso;
+                // BtnRefresh_Click dispara uma nova leitura para recuperar.
+                _isLoading = !loadSucceeded;
+            }
+        }
+
+        // Aplica em background, rele o estado real e so anuncia sucesso quando o Windows
+        // confirma; sincroniza o CheckBox inclusive quando a aplicacao falha.
+        private async Task ApplyVerifiedToggleAsync(
+            string title,
+            CheckBox checkBox,
+            bool requested,
+            Func<(bool Success, string Message)> apply,
+            Func<bool> verify,
+            string successTitle,
+            string? successMessage,
+            bool refreshState = false)
+        {
+            if (_isLoading)
+            {
+                checkBox.IsChecked = !requested;
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("SEGURANÇA", "A página ainda está carregando os estados reais. Aguarde e tente novamente; o controle não foi alterado.");
+                return;
+            }
+            checkBox.IsEnabled = false;
+            try
+            {
+                var result = await Task.Run(apply);
+                bool actual = await Task.Run(verify);
+                checkBox.IsChecked = actual;
+                if (!result.Success || actual != requested)
+                {
+                    string msg = string.IsNullOrWhiteSpace(result.Message)
+                        ? "O Windows não confirmou a alteração. O controle foi sincronizado com o estado real."
+                        : result.Message + " O estado real foi relido e o controle foi sincronizado.";
+                    if (Application.Current.MainWindow is MainWindow errorWindow)
+                        errorWindow.ShowError(title, msg);
+                    else
+                        ShowNotification($"❌ {title}", msg);
+                    return;
+                }
+
+                ShowNotification(successTitle, successMessage ?? result.Message);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[SECURITY] Erro em {title}: {ex.Message}");
+                bool actual = !requested;
+                try { actual = await Task.Run(verify); }
+                catch (Exception verifyEx) { Logger.LogWarning("Security", $"Falha ao reler estado após erro: {verifyEx.Message}"); }
+                checkBox.IsChecked = actual;
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError($"❌ {title}", ex.Message);
+                else
+                    ShowNotification($"❌ {title}", ex.Message);
+            }
+            finally
+            {
+                checkBox.IsEnabled = true;
+                if (refreshState) await LoadStateAsync();
             }
         }
 
@@ -138,363 +208,185 @@ namespace KitLugia.GUI.Pages
 
         private async void ChkDefender_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool enable = ChkDefender.IsChecked == true;
-            ChkDefender.IsEnabled = false;
-            try
-            {
-
-                var defenderResult = await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Defender", ChkDefender, enable,
+                () =>
                 {
                     if (enable) return SystemTweaks.EnableMSDefender();
                     SystemTweaks.DisableMSDefender();
                     return (true, "Defender desativado por política.");
-                });
-
-                if (!defenderResult.Item1)
-                {
-                    ChkDefender.IsChecked = false;
-                    ChkDefender.IsEnabled = true;
-                    ShowNotification("❌ Defender", defenderResult.Item2);
-                    return;
-                }
-
-                ChkDefender.IsEnabled = true;
-                ShowNotification(enable ? "✅ Políticas do Defender" : "⚠️ Defender Desativado",
-                    enable ? defenderResult.Item2 : "Windows Defender foi desativado. Seu PC está vulnerável.");
-                _ = LoadStateAsync();
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkDefender_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                },
+                () => !SystemTweaks.IsMSDefenderDisabled(),
+                enable ? "✅ Políticas do Defender" : "⚠️ Defender Desativado",
+                enable ? null : "Windows Defender foi desativado. Seu PC está vulnerável.",
+                refreshState: true);
         }
 
         private async void ChkRealtimeProtection_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool enable = ChkRealtimeProtection.IsChecked == true;
-            ChkRealtimeProtection.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Proteção em Tempo Real", ChkRealtimeProtection, enable,
+                () =>
                 {
                     string keyPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection";
                     Registry.SetValue(keyPath, "DisableRealtimeMonitoring", enable ? 0 : 1, RegistryValueKind.DWord);
-                });
-
-                ChkRealtimeProtection.IsEnabled = true;
-                ShowNotification(enable ? "✅ Proteção em Tempo Real Ativada" : "⚠️ Proteção em Tempo Real Desativada", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkRealtimeProtection_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (true, "");
+                },
+                () => !IsRealtimeProtectionDisabled(),
+                enable ? "✅ Proteção em Tempo Real Ativada" : "⚠️ Proteção em Tempo Real Desativada",
+                "");
         }
 
         private async void ChkVBS_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool enable = ChkVBS.IsChecked == true;
-            ChkVBS.IsEnabled = false;
-
-            try
-            {
-                var result = await Task.Run(() => SystemTweaks.SetVbsEnabled(enable));
-                if (!result.Success)
-                {
-                    ChkVBS.IsChecked = !enable;
-                    ShowNotification("❌ VBS", result.Message);
-                    return;
-                }
-                ShowNotification("🔄 VBS Alterado", result.Message);
-            }
-            catch (Exception ex)
-            {
-                // Reverte o checkbox para o estado real se o toggle falhar
-                ChkVBS.IsChecked = !enable;
-                Logger.Log($"VBS toggle FALHOU: {ex.Message}");
-                ShowNotification("❌ VBS", $"Falha ao alterar VBS: {ex.Message}");
-            }
-            finally
-            {
-                ChkVBS.IsEnabled = true;
-            }
+            await ApplyVerifiedToggleAsync("VBS", ChkVBS, enable,
+                () => SystemTweaks.SetVbsEnabled(enable),
+                () => SystemTweaks.IsVbsEnabled(),
+                "🔄 VBS Alterado", null);
         }
 
         private async void ChkSmartScreen_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool enable = ChkSmartScreen.IsChecked == true;
-            ChkSmartScreen.IsEnabled = false;
-            try
-            {
-            await Task.Run(() =>
-            {
-                // SmartScreen para apps e arquivos
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System",
-                    "EnableSmartScreen", enable ? 1 : 0, RegistryValueKind.DWord);
-                // SmartScreen do Explorer (Win11)
-                if (enable)
+            await ApplyVerifiedToggleAsync("SmartScreen", ChkSmartScreen, enable,
+                () =>
                 {
-                    using var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
-                    if (expKey != null)
-                        try { expKey.DeleteValue("SmartScreenEnabled"); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                }
-                else
-                {
-                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Explorer",
-                        "SmartScreenEnabled", "Off", RegistryValueKind.String);
-                }
-                // SmartScreen para Edge
-                Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\MicrosoftEdge\PhishingFilter",
-                    "EnabledV9", enable ? 1 : 0, RegistryValueKind.DWord);
-            });
-
-            ChkSmartScreen.IsEnabled = true;
-            ShowNotification(enable ? "✅ SmartScreen Ativado" : "⚠️ SmartScreen Desativado", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkSmartScreen_Click: {ex.Message}");
-                ChkSmartScreen.IsChecked = !enable;
-                ShowNotification("❌ Erro", ex.Message);
-            }
-            finally
-            {
-                ChkSmartScreen.IsEnabled = true;
-            }
+                    // SmartScreen para apps e arquivos
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System",
+                        "EnableSmartScreen", enable ? 1 : 0, RegistryValueKind.DWord);
+                    // SmartScreen do Explorer (Win11)
+                    if (enable)
+                    {
+                        using var expKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Explorer");
+                        if (expKey != null)
+                            try { expKey.DeleteValue("SmartScreenEnabled"); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
+                    }
+                    else
+                    {
+                        Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Explorer",
+                            "SmartScreenEnabled", "Off", RegistryValueKind.String);
+                    }
+                    // SmartScreen para Edge
+                    Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\MicrosoftEdge\PhishingFilter",
+                        "EnabledV9", enable ? 1 : 0, RegistryValueKind.DWord);
+                    return (true, "");
+                },
+                () => IsSmartScreenEnabled(),
+                enable ? "✅ SmartScreen Ativado" : "⚠️ SmartScreen Desativado",
+                "");
         }
 
         private async void ChkFirewall_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool enable = ChkFirewall.IsChecked == true;
-            ChkFirewall.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Firewall", ChkFirewall, enable,
+                () =>
                 {
                     string action = enable ? "on" : "off";
-                    SystemUtils.RunExternalProcess("netsh", $"advfirewall set allprofiles state {action}", hidden: true);
-                });
-
-                ChkFirewall.IsEnabled = true;
-                ShowNotification(enable ? "✅ Firewall Ativado" : "⚠️ Firewall Desativado", "");
-                _ = LoadStateAsync();
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkFirewall_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    var proc = SystemUtils.RunExternalProcessWithCode("netsh", $"advfirewall set allprofiles state {action}", hidden: true);
+                    return (proc.ExitCode == 0, proc.ExitCode == 0 ? "" : "O comando netsh falhou ao alterar o Firewall.");
+                },
+                () => IsFirewallEnabled(),
+                enable ? "✅ Firewall Ativado" : "⚠️ Firewall Desativado",
+                "",
+                refreshState: true);
         }
 
         private async void ChkRemoteRegistry_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool disable = ChkRemoteRegistry.IsChecked == true; // checked = desativado (mais seguro)
-            ChkRemoteRegistry.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Registro Remoto", ChkRemoteRegistry, disable,
+                () =>
                 {
                     string action = disable ? "disabled" : "auto";
-                    SystemUtils.RunExternalProcess("sc", $"config RemoteRegistry start= {action}", hidden: true);
-                    if (disable)
+                    var config = SystemUtils.RunExternalProcessWithCode("sc", $"config RemoteRegistry start= {action}", hidden: true);
+                    if (disable && config.ExitCode == 0)
                         SystemUtils.RunExternalProcess("sc", "stop RemoteRegistry", hidden: true);
-                });
-
-                ChkRemoteRegistry.IsEnabled = true;
-                ShowNotification(disable ? "✅ Registro Remoto Desativado" : "⚠️ Registro Remoto Ativado", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkRemoteRegistry_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (config.ExitCode == 0, config.ExitCode == 0 ? "" : "Não foi possível alterar a inicialização do serviço RemoteRegistry.");
+                },
+                () => IsRemoteRegistryDisabled(),
+                disable ? "✅ Registro Remoto Desativado" : "⚠️ Registro Remoto Ativado",
+                "");
         }
 
         private async void ChkRDP_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool disable = ChkRDP.IsChecked == true; // checked = desativado (mais seguro)
-            ChkRDP.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("RDP", ChkRDP, disable,
+                () =>
                 {
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server",
                         "fDenyTSConnections", disable ? 1 : 0, RegistryValueKind.DWord);
-                });
-
-                ChkRDP.IsEnabled = true;
-                ShowNotification(disable ? "✅ RDP Desativado" : "⚠️ RDP Ativado", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkRDP_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (true, "");
+                },
+                () => IsRdpDisabled(),
+                disable ? "✅ RDP Desativado" : "⚠️ RDP Ativado",
+                "");
         }
 
         private async void ChkTelemetry_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool disable = ChkTelemetry.IsChecked == true;
-            ChkTelemetry.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Telemetria", ChkTelemetry, disable,
+                () =>
                 {
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
                         "AllowTelemetry", disable ? 0 : 3, RegistryValueKind.DWord);
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection",
                         "AllowTelemetry", disable ? 0 : 3, RegistryValueKind.DWord);
-                });
-
-                ChkTelemetry.IsEnabled = true;
-                ShowNotification(disable ? "✅ Telemetria Desativada" : "ℹ️ Telemetria Ativada", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkTelemetry_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (true, "");
+                },
+                () => IsTelemetryDisabled(),
+                disable ? "✅ Telemetria Desativada" : "ℹ️ Telemetria Ativada",
+                "");
         }
 
         private async void ChkActivityHistory_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool disable = ChkActivityHistory.IsChecked == true;
-            ChkActivityHistory.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Histórico de Atividades", ChkActivityHistory, disable,
+                () =>
                 {
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System",
                         "PublishUserActivities", disable ? 0 : 1, RegistryValueKind.DWord);
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System",
                         "UploadUserActivities", disable ? 0 : 1, RegistryValueKind.DWord);
-                });
-
-                ChkActivityHistory.IsEnabled = true;
-                ShowNotification(disable ? "✅ Histórico de Atividades Desativado" : "ℹ️ Histórico de Atividades Ativado", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkActivityHistory_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (true, "");
+                },
+                () => IsActivityHistoryDisabled(),
+                disable ? "✅ Histórico de Atividades Desativado" : "ℹ️ Histórico de Atividades Ativado",
+                "");
         }
 
         private async void ChkAdID_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool disable = ChkAdID.IsChecked == true;
-            ChkAdID.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("ID de Publicidade", ChkAdID, disable,
+                () =>
                 {
                     Registry.SetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
                         "Enabled", disable ? 0 : 1, RegistryValueKind.DWord);
-                });
-
-                ChkAdID.IsEnabled = true;
-                ShowNotification(disable ? "✅ ID de Publicidade Desativado" : "ℹ️ ID de Publicidade Ativado", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkAdID_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (true, "");
+                },
+                () => IsAdIdDisabled(),
+                disable ? "✅ ID de Publicidade Desativado" : "ℹ️ ID de Publicidade Ativado",
+                "");
         }
 
         private async void ChkLocation_Click(object sender, RoutedEventArgs e)
         {
-            if (_isLoading)
-            {
-                if (sender is System.Windows.Controls.CheckBox cb) cb.IsChecked = !(cb.IsChecked == true);
-                return;
-            }
             bool disable = ChkLocation.IsChecked == true;
-            ChkLocation.IsEnabled = false;
-            try
-            {
-
-                await Task.Run(() =>
+            await ApplyVerifiedToggleAsync("Localização", ChkLocation, disable,
+                () =>
                 {
                     Registry.SetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
                         "DisableLocation", disable ? 1 : 0, RegistryValueKind.DWord);
-                });
-
-                ChkLocation.IsEnabled = true;
-                ShowNotification(disable ? "✅ Localização Desativada" : "ℹ️ Localização Ativada", "");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[SECURITY] Erro em ChkLocation_Click: {ex.Message}");
-                ShowNotification("❌ Erro", ex.Message);
-                if (sender is System.Windows.Controls.Control c) c.IsEnabled = true;
-            }
+                    return (true, "");
+                },
+                () => IsLocationDisabled(),
+                disable ? "✅ Localização Desativada" : "ℹ️ Localização Ativada",
+                "");
         }
 
         private async void CmbUACLevel_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -503,14 +395,26 @@ namespace KitLugia.GUI.Pages
             if (CmbUACLevel.SelectedItem is not ComboBoxItem item) return;
             if (!int.TryParse(item.Tag?.ToString(), out int level)) return;
 
-            bool uacApplied = await Task.Run(() => SetUACLevel(level));
-            if (uacApplied)
-                ShowNotification("🔑 UAC Atualizado", $"Nível: {item.Content}. Reinicie para aplicar.");
-            else
+            CmbUACLevel.IsEnabled = false;
+            try
             {
-                SetUACComboSelection(GetUACLevel());
-                ShowNotification("❌ UAC", "Não foi possível confirmar a alteração no Registro.");
+                bool uacApplied = await Task.Run(() => SetUACLevel(level));
+                if (uacApplied)
+                    ShowNotification("🔑 UAC Atualizado", $"Nível: {item.Content}. Reinicie para aplicar.");
+                else
+                {
+                    int actualLevel = await Task.Run(GetUACLevel);
+                    SetUACComboSelection(actualLevel);
+                    ShowNotification("❌ UAC", "Não foi possível confirmar a alteração no Registro.");
+                }
             }
+            catch (Exception ex)
+            {
+                Logger.Log($"[SECURITY] Erro em CmbUACLevel_SelectionChanged: {ex.Message}");
+                try { SetUACComboSelection(await Task.Run(GetUACLevel)); } catch { }
+                ShowNotification("❌ UAC", ex.Message);
+            }
+            finally { CmbUACLevel.IsEnabled = true; }
         }
 
         // ─── Ações Rápidas ───────────────────────────────────────────────────────

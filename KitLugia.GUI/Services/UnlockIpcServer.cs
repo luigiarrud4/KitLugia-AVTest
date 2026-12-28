@@ -122,15 +122,12 @@ namespace KitLugia.GUI.Services
                 // IMPORTANTE (29/09): usar ShowAndActivateFromTray — a janela pode estar
                 // HIDDEN na bandeja (CloseToTray), e Activate()/Focus() numa janela
                 // invisível não mostra nada (era o "cliquei e o Kit não abriu").
-                if (Application.Current.MainWindow is KitLugia.GUI.MainWindow mw)
+                if (Application.Current is KitLugia.GUI.App app)
                 {
-                    mw.ShowAndActivateFromTray();
+                    var mw = app.EnsureMainWindow();
                     mw.NavigateToUnlock(path);
                 }
-                else
-                {
-                    OpenFallbackWindow(path);
-                }
+                else OpenFallbackWindow(path);
             }
             catch (Exception ex)
             {
@@ -147,20 +144,12 @@ namespace KitLugia.GUI.Services
         {
             try
             {
-                if (Application.Current.MainWindow is KitLugia.GUI.MainWindow mw)
+                if (Application.Current is KitLugia.GUI.App app)
                 {
-                    // Mostra a janela (mesmo escondida na bandeja) e navega para a aba
-                    // Take Ownership já com o caminho — a ação começa na própria página.
-                    mw.ShowAndActivateFromTray();
+                    var mw = app.EnsureMainWindow();
                     mw.NavigateToTakeOwn(path);
                 }
-                else
-                {
-                    // Sem MainWindow (não deve acontecer com o app normal): abre a janela
-                    // dedicada em vez de executar a operação às escondidas — o usuário
-                    // PRECISA ver que o clique fez algo.
-                    OpenFallbackWindow(path);
-                }
+                else OpenFallbackWindow(path);
             }
             catch (Exception ex)
             {

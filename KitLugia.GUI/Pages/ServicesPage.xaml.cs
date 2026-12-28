@@ -1924,18 +1924,25 @@ namespace KitLugia.GUI.Pages
                 {
                     bool newState = !task.IsEnabled;
                     var result = await Task.Run(() => BackgroundProcessManager.ToggleTaskState(task.Path, newState));
-
-                    if (result.Success)
+                    bool actualEnabled = await Task.Run(() =>
                     {
+                        var current = BackgroundProcessManager.GetScheduledTasksStatus()
+                            .FirstOrDefault(t => string.Equals(t.Path, task.Path, StringComparison.OrdinalIgnoreCase));
+                        return current?.IsEnabled ?? !newState;
+                    });
+                    await LoadScheduledTasks();
+
+                    if (!result.Success || actualEnabled != newState)
+                        mw.ShowError("ERRO", "O Windows não confirmou a alteração da tarefa. O estado real foi relido e a lista foi atualizada.");
+                    else
                         mw.ShowSuccess("TAREFA", result.Message);
-                        LoadScheduledTasks();
-                    }
-                    else mw.ShowError("ERRO", result.Message);
                 }
             }
             catch (Exception ex)
             {
                 Logger.LogError("BtnToggleTask_Click", ex.Message);
+                if (Application.Current.MainWindow is MainWindow errorWindow)
+                    errorWindow.ShowError("ERRO", ex.Message);
             }
             finally
             {
@@ -1986,8 +1993,9 @@ namespace KitLugia.GUI.Pages
                     if (!await mw.ShowConfirmationDialog("Isso desativará TODAS as tarefas monitoradas (Microsoft + Terceiros).\nDeseja continuar?")) return;
 
                     var result = await Task.Run(() => BackgroundProcessManager.DisableTelemetryTasks());
-                    mw.ShowSuccess("TODAS", result.Message);
-                    LoadScheduledTasks();
+                    if (result.Success) mw.ShowSuccess("TODAS", result.Message);
+                    else mw.ShowError("TODAS", result.Message);
+                    await LoadScheduledTasks();
                 }
             }
             catch (Exception ex)

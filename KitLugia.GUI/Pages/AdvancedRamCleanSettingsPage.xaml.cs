@@ -12,6 +12,7 @@ namespace KitLugia.GUI.Pages
     {
         private bool _isSavingSettings;
         private bool _isCleanedUp;
+        private bool _loadCompleted;
 
         public AdvancedRamCleanSettingsPage()
         {
@@ -93,6 +94,9 @@ namespace KitLugia.GUI.Pages
         
         private async Task LoadSettingsAsync()
         {
+            bool loadSucceeded = false;
+            try
+            {
             var data = await Task.Run<Dictionary<string, int>?>(() =>
             {
                 try
@@ -139,6 +143,17 @@ namespace KitLugia.GUI.Pages
             TxtWarningLevel.Text = $"{data["WarningLevel"]}%";
             TxtDangerLevel.Text = $"{data["DangerLevel"]}%";
             CheckWindowsVersion();
+            loadSucceeded = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("AdvancedRamCleanSettingsPage.LoadSettings", ex.Message);
+            }
+            finally
+            {
+                // Salvar antes da carga terminar sobrescreveria o Registro com os valores do XAML
+                _loadCompleted = loadSucceeded;
+            }
         }
         
         private static int ReadRegistryInt(Microsoft.Win32.RegistryKey key, string name, int fallback)
@@ -192,6 +207,25 @@ namespace KitLugia.GUI.Pages
                     key.SetValue("AutoReductInterval", ari);
                     key.SetValue("WarningLevel", wl);
                     key.SetValue("DangerLevel", dl);
+
+                    // Relê o estado real antes de anunciar sucesso
+                    var expected = new (string Name, int Value)[]
+                    {
+                        ("WorkingSet", ws), ("SystemFileCache", sfc), ("StandbyPriority0", spo),
+                        ("StandbyList", sl), ("ModifiedList", ml), ("CombineLists", cl),
+                        ("RegistryCache", rc), ("ModifiedFileCache", mfc),
+                        ("AutoReductLimit", arl), ("AutoReductInterval", ari),
+                        ("WarningLevel", wl), ("DangerLevel", dl)
+                    };
+                    foreach (var (name, value) in expected)
+                    {
+                        if (ReadRegistryInt(key, name, -1) != value)
+                        {
+                            Logger.LogError("AdvancedRamCleanSettingsPage.SaveSettings", $"Valor não confirmado após gravação: {name}");
+                            return false;
+                        }
+                    }
+
                     Logger.Log("✅ AdvancedRamCleanSettings: Configurações salvas");
                     return true;
                 }
@@ -262,6 +296,12 @@ namespace KitLugia.GUI.Pages
         private async void BtnSave_Click(object sender, RoutedEventArgs e)
         {
             if (_isSavingSettings) return;
+            if (!_loadCompleted)
+            {
+                if (Application.Current.MainWindow is MainWindow loadingWindow)
+                    loadingWindow.ShowError("CONFIGURAÇÕES", "As configurações ainda estão sendo carregadas. Aguarde e tente novamente; nada foi salvo.");
+                return;
+            }
             _isSavingSettings = true;
             try
             {

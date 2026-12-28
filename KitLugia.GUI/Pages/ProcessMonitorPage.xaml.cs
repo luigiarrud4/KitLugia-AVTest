@@ -281,11 +281,12 @@ namespace KitLugia.GUI.Pages
             if (_isLoaded) CheckForAutoOptimizations();
         }
 
-        private void UpdateSystemInfo()
+        private async void UpdateSystemInfo()
         {
             try
             {
-                var stats = MemoryOptimizer.GetMemoryStats();
+                var stats = await Task.Run(() => MemoryOptimizer.GetMemoryStats());
+                if (!_isLoaded) return;
                 var usedMemory = stats.TotalGB - stats.FreeGB;
                 RamUsageText.Text = $"{usedMemory:F1} GB / {stats.TotalGB:F1} GB ({stats.Percent}%)";
             }
@@ -449,25 +450,36 @@ namespace KitLugia.GUI.Pages
             _ = ApplyCustomOptimizationsAsync();
         }
 
-        private void KillSelectedButton_Click(object sender, RoutedEventArgs e)
+        private async void KillSelectedButton_Click(object sender, RoutedEventArgs e)
         {
             var selectedProcess = ProcessListView.SelectedItem as ProcessMonitorInfo;
-            if (selectedProcess != null)
-            {
-                try
-                {
-                    using var process = Process.GetProcessById(selectedProcess.Id);
-                    process.Kill();
-                    UpdateStatus($"❌ Processo {selectedProcess.Name} finalizado", "#FF6B00");
-                }
-                catch (Exception ex)
-                {
-                    UpdateStatus($"⚠️ Erro ao finalizar processo: {ex.Message}", "#FF6B00");
-                }
-            }
-            else
+            if (selectedProcess == null)
             {
                 UpdateStatus("⚠️ Selecione um processo na lista", "#FFD700");
+                return;
+            }
+
+            KillSelectedButton.IsEnabled = false;
+            try
+            {
+                string message = await Task.Run(() =>
+                {
+                    try
+                    {
+                        using var process = Process.GetProcessById(selectedProcess.Id);
+                        process.Kill();
+                        return $"❌ Processo {selectedProcess.Name} finalizado";
+                    }
+                    catch (Exception ex)
+                    {
+                        return $"⚠️ Erro ao finalizar processo: {ex.Message}";
+                    }
+                });
+                UpdateStatus(message, "#FF6B00");
+            }
+            finally
+            {
+                if (_isLoaded) KillSelectedButton.IsEnabled = true;
             }
         }
 
@@ -493,12 +505,13 @@ namespace KitLugia.GUI.Pages
                 .Distinct().ToArray();
             if (pending.Length == 0)
             {
-                manager.RestoreAll();
+                // RestoreAll enumera processos e altera prioridades: nao bloquear a UI thread
+                _ = Task.Run(() => { try { manager.RestoreAll(); } catch (Exception ex) { Debug.WriteLine($"Erro ao restaurar prioridades: {ex.Message}"); } });
                 return;
             }
             _ = Task.WhenAll(pending).ContinueWith(
-                _ => manager.RestoreAll(), CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                _ => Task.Run(() => { try { manager.RestoreAll(); } catch (Exception ex) { Debug.WriteLine($"Erro ao restaurar prioridades: {ex.Message}"); } }),
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
         private void CmbFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)

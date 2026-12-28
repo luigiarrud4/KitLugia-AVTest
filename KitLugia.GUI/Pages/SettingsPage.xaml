@@ -117,6 +117,27 @@
 
                     <TextBlock Text="&#x1F4C1; Fechar (X) minimiza para a bandeja. Para sair de verdade, use o &#xED;cone da bandeja &#x2192; Sair Completamente."
                                FontSize="11" Foreground="#7CFC00" TextWrapping="Wrap" Margin="0,8,0,0"/>
+                    <Grid Margin="0,10,0,5">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <controls:InfoButton Grid.Column="0" ToolTipText="Quando ativado, o Kit oculta a janela ao clicar no X e descarrega a interface WPF no momento escolhido. O processo e o ícone da bandeja continuam ativos. Reabrir o Kit cancela a contagem quando houver espera."/>
+                        <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                            <TextBlock Text="Descarregar interface após fechar" FontWeight="SemiBold" Foreground="White"/>
+                            <TextBlock Text="Libera a janela da memória; o Kit continua na bandeja." FontSize="12" Foreground="#B8B8B8" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ToggleUnloadUiAfterClose" Grid.Column="2" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center"/>
+                    </Grid>
+                    <Grid Margin="30,2,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="220"/></Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                            <TextBlock Text="Quando descarregar a interface" FontWeight="SemiBold" Foreground="#E0E0E0"/>
+                            <TextBlock Text="Escolha imediato ou aguarde um período após fechar." FontSize="11" Foreground="#888888" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <ComboBox x:Name="CmbUnloadUiDelay" Grid.Column="1" Height="32" SelectedValuePath="Tag" SelectionChanged="CmbUnloadUiDelay_SelectionChanged" Background="#252525" Foreground="White" BorderBrush="#555555" Padding="6,3">
+                            <ComboBoxItem Content="Imediatamente (ao fechar)" Tag="0"/><ComboBoxItem Content="1 minuto" Tag="1"/><ComboBoxItem Content="5 minutos" Tag="5"/><ComboBoxItem Content="10 minutos" Tag="10"/>
+                            <ComboBoxItem Content="15 minutos" Tag="15"/><ComboBoxItem Content="30 minutos" Tag="30"/><ComboBoxItem Content="60 minutos" Tag="60"/>
+                        </ComboBox>
+                    </Grid>
+
                 </StackPanel>
             </Border>
 

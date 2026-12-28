@@ -360,6 +360,9 @@ namespace KitLugia.Core
                 {
                     using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Control Panel\Desktop"))
                         key?.SetValue("WindowArrangementActive", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    using (var dwm = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                        @"Software\Microsoft\Windows\DWM"))
+                        dwm?.SetValue("EnableAeroPeek", 1, Microsoft.Win32.RegistryValueKind.DWord);
                     using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
                         @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"))
                     {
@@ -371,12 +374,15 @@ namespace KitLugia.Core
                 Verify = () =>
                 {
                     using var desktop = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
+                    using var dwm = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
                     using var advanced = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
                         @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
                     var arrangement = desktop?.GetValue("WindowArrangementActive")?.ToString();
+                    var aeroPeek = dwm?.GetValue("EnableAeroPeek");
                     var peek = advanced?.GetValue("DisablePreviewDesktop");
                     var shake = advanced?.GetValue("DisallowShaking");
-                    return (arrangement == null || arrangement == "1") && peek == null &&
+                    return (arrangement == null || arrangement == "1") &&
+                           aeroPeek is int aeroPeekEnabled && aeroPeekEnabled == 1 && peek == null &&
                            (shake == null || shake is int shakeDisabled && shakeDisabled == 0)
                         ? null : "A configuração de Snap, Peek ou Shake ainda está alterada.";
                 }

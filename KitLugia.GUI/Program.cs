@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -139,11 +139,18 @@ namespace KitLugia.GUI
             }
             catch { /* best-effort */ }
 
+            // Um executável iniciado sob integridade LOW não deve tentar manter o
+            // NotifyIcon nem registrar o próprio caminho no auto-start. Reutiliza a
+            // instalação limpa em %LOCALAPPDATA%\KitLugia\App, quando disponível.
+            if (Services.TrayIconService.TryRelaunchCleanIfLowIntegrity(args, startMinimized))
+                return;
+
             // --- SINGLE INSTANCE CHECK ---
             // Se já existe uma instância, traz a janela dela para frente e sai
             // Usa WaitOne em vez de initiallyOwned=true para tratar AbandonedMutexException
             // (crash da instância anterior não impede reinício do app).
-            _mutex = new Mutex(false, "Global\\KitLugia_SingleInstance");
+            // Uma instância de UI por sessão interativa, não por máquina.
+            _mutex = new Mutex(false, "Local\\KitLugia_SingleInstance");
             bool acquired;
             try
             {
@@ -177,7 +184,17 @@ namespace KitLugia.GUI
                         : "[IPC] Instância existente sem servidor de pipe — trazendo a janela para frente.");
                 }
 
-                BringExistingToFront();
+                // Auto-start duplicado (Run + tarefa agendada) não deve abrir a UI
+                // nem interferir na instância que já mantém o ícone da bandeja.
+                if (!startMinimized || needsFileOp)
+                    BringExistingToFront();
+
+                // Reconciliar o auto-start em QUALQUER abertura do Kit, inclusive quando
+                // já existe uma instância na bandeja: esta segunda instância sai por aqui,
+                // antes do App.OnStartup. Se o usuário removeu/desativou a tarefa enquanto
+                // o Kit estava aberto, ela é recriada agora em vez de ficar ausente.
+                try { Services.TrayIconService.EnsureAutoStartMethods(); }
+                catch (Exception ex) { Logger.LogError("AutoStart.SecondInstance", ex.Message); }
                 return;
             }
 
@@ -282,7 +299,10 @@ namespace KitLugia.GUI
                 // Janela oculta (tray mode) ou processo inexistente — envia sinal via named event
                 try
                 {
-                        EventWaitHandle.OpenExisting("Global\\KitLugia_ShowWindow")?.Set();
+                    if (EventWaitHandle.TryOpenExisting("Local\\KitLugia_ShowWindow", out var showEvent))
+                    {
+                        using (showEvent) showEvent.Set();
+                    }
                 }
                 catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
             }

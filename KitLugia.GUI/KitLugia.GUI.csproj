@@ -11,6 +11,17 @@
 		<!-- Permite restore/build do projeto Windows no Linux (CI GitHub Actions) -->
 		<EnableWindowsTargeting>true</EnableWindowsTargeting>
 
+		<!--
+		  O workspace C:\Users\...\KitLugia possui Mandatory Label Low (NW).
+		  Um Debug executado diretamente de bin\Debug herda esse contexto e o
+		  bootstrap em modo tray encerra a instância Low para proteger o auto-start.
+		  Mantemos os artefatos de desenvolvimento em uma pasta normal do usuário,
+		  separada da instalação estável em %LOCALAPPDATA%\KitLugia\App.
+		-->
+		<BaseOutputPath Condition="'$(Configuration)' == 'Debug'">$(LOCALAPPDATA)\KitLugia\DevBuild\bin\</BaseOutputPath>
+		<!-- O novo BaseOutputPath deixa de excluir automaticamente o antigo bin\; -->
+		<DefaultItemExcludes>$(DefaultItemExcludes);bin\**</DefaultItemExcludes>
+
 		<NoWarn>$(NoWarn);WFAC010;CS1668;XLS0414</NoWarn>
 
 		

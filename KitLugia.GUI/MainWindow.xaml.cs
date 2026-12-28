@@ -287,11 +287,8 @@ namespace KitLugia.GUI
         private DispatcherTimer? _searchDebounceTimer;
 
 
-        private DispatcherTimer? _healthCheckTimer;
 
         // Single-instance show window signaling
-        private System.Threading.EventWaitHandle? _showWindowEvent;
-        private System.Threading.Thread? _showWindowMonitor;
 
 
         private CancellationTokenSource? _backgroundTasksCts;
@@ -771,192 +768,13 @@ namespace KitLugia.GUI
 
             // (RequestClose subscriptions moved to EnsureUIInitialized)
 
-            // --- TRAY ICON: Inicializa o Monitor de RAM ---
-            _trayService = new TrayIconService();
-            _trayService.OnOpenMainWindow += () =>
-            {
-                Dispatcher.Invoke(() =>
-                {
-                    _trayService?.ResumeMonitoring(); // Retomar timers ao mostrar janela
-                    EnsureUIInitialized();
-                    // Garante MainFrame visível antes de Show() - mesmo que Window_Loaded
-                    // ainda não tenha sido chamado (MainFrame começa Opacity=0 no XAML)
-                    if (MainFrame != null)
-                    {
-                        MainFrame.BeginAnimation(Frame.OpacityProperty, null);
-                        MainFrame.Opacity = 1;
-                    }
-                    Show();
-                    WindowState = WindowState.Normal;
-                    Activate();
-                    Focus();
-                });
-            };
-            _trayService.OnOpenSettings += () =>
-            {
-                Dispatcher.Invoke(() =>
-                {
-                    EnsureUIInitialized();
-                    if (MainFrame != null)
-                    {
-                        MainFrame.BeginAnimation(Frame.OpacityProperty, null);
-                        MainFrame.Opacity = 1;
-                    }
-                    Show();
-                    WindowState = WindowState.Normal;
-                    Activate();
-                    Focus();
-                    NavigateToPage(PageType.TraySettings);
-                });
-            };
-            // Tray -> abre o Kit Task Manager (mesma defensiva do topbar: uma
-            // falha ao abrir o gerenciador NUNCA derruba o kit).
-            _trayService.OnOpenTaskManager += () =>
-            {
-                try
-                {
-                    var w = Windows.TaskManager.KitTaskManagerWindow.OpenOrActivate(this);
-                    w.Show();
-                    Logger.Log("[KIT TASK MANAGER] Aberto pelo menu da bandeja.");
-                }
-                catch (Exception ex)
-                {
-                    try
-                    {
-                        Windows.TaskManager.KitTaskManagerWindow.DiscardBrokenInstance();
-                        Logger.LogError("TrayTaskManager", $"Falha ao abrir gerenciador: {ex}");
-                    }
-                    catch { }
-                }
-            };
-            // Tray -> atalhos de navegacao do menu (resolvidos aqui, porque a
-            // TAG e' o contrato entre o TrayIconService e a MainWindow).
-            _trayService.OnNavigateTo += tag =>
-            {
-                Dispatcher.Invoke(() =>
-                {
-                    switch (tag)
-                    {
-                        case "busca":
-                            ShowAndActivateFromTray();
-                            FocusGlobalSearch();
-                            break;
-                        case "diagnostico":
-                            ShowAndActivateFromTray();
-                            NavigateToPage(PageType.Diagnostic);
-                            break;
-                        case "aplicativos":
-                            ShowAndActivateFromTray();
-                            NavigateToPage(PageType.Apps);
-                            break;
-                        case "reparos":
-                            ShowAndActivateFromTray();
-                            NavigateToPage(PageType.Repairs);
-                            break;
-                        case "tweaks":
-                            ShowAndActivateFromTray();
-                            NavigateToPage(PageType.Tweaks);
-                            break;
-                        // Config de RAM = pagina do monitor/limitador; Config do Kit
-                        // = a mesma que a engrenagem abre (SettingsPage).
-                        case "cfg_ram":
-                            ShowAndActivateFromTray();
-                            NavigateToPage(PageType.TraySettings);
-                            break;
-                        case "cfg_kit":
-                            try
-                            {
-                                ShowAndActivateFromTray();
-                                CleanupAndNavigate(new SettingsPage());
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogError("TraySettingsKit", $"Erro: {ex.Message}");
-                            }
-                            break;
-                    }
-                });
-            };
-            // Defer heavy tray init to Background priority so window appears faster
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                try
-                {
-                    _trayService.Initialize();
-                }
-                catch (Exception ex)
-                {
-                    Logger.Log($"⚠️ Erro na inicialização do TrayIconService: {ex.Message}");
-                }
-            }), DispatcherPriority.Background);
-
+            // O servico de tray pertence a App/sessao, nao a janela descartavel.
+            _trayService = (Application.Current as App)?.TrayService;
 
             // O GameBoost continua funcionando mesmo com a janela minimizada
             // Logs rotativos de foreground foram removidos para evitar acumulo
 
-            // --- AUTO-START: Garante que o app inicie com o Windows se o Tray estiver ativo ---
-
-            // IsAutoStartEnabled() detecta o mismatch e retorna false. Nesse caso, re-registramos
-            // automaticamente com o caminho atual para que o auto-start não suma silenciosamente.
-            // Move Process.MainModule.FileName (~10-100ms Win32 query) to background thread.
-            var trayActive = TrayIconService.IsTrayEnabledStatic();
-            if (trayActive)
-            {
-                Logger.Log($"Tray ativo: true");
-
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        var currentPath = Process.GetCurrentProcess().MainModule?.FileName ?? "";
-                        Logger.Log($"KitLugia iniciado: {currentPath}");
-
-                        // BUG CORRIGIDO (04/10/2026): aqui rodava SetAutoStart(true) INCONDICIONAL.
-                        // Como o ícone do tray é sempre visível, trayActive é true em TODOS os
-                        // starts — inclusive quando o usuário tinha DESLIGADO o auto-start de
-                        // propósito. Resultado: o app ressuscitava sozinho o auto-start que o
-                        // usuário tinha desligado, um start após o outro.
-                        // O método correto é EnsureAutoStartMethods(): ele reconfigura quando
-                        // existe entrada viva/preferência ativa, REGISTRA na 1ª execução e
-                        // RESPITA a preferência desligada (valor 0 gravado).
-                        // É executado uma única vez durante a inicialização da janela e
-                        // protegido por lock contra alterações simultâneas feitas pela UI.
-                        TrayIconService.EnsureAutoStartMethods();
-                    }
-                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                });
-                
-
-                // Health check deferred to idle priority — don't block tray startup
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    _healthCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-                    _healthCheckTimer.Tick += (s, e) =>
-                    {
-                        _healthCheckTimer?.Stop();
-                        if (_trayService != null && !_trayService.IsTrayIconHealthy())
-                        {
-                            Logger.Log("❌ Tray Icon não está saudável, tentando recuperar...");
-                            if (_trayService.RecoverTrayIcon())
-                            {
-                                Logger.Log("✅ Tray Icon recuperado com sucesso");
-                            }
-                            else
-                            {
-                                Logger.Log("❌ Falha na recuperação do Tray Icon");
-                            }
-                        }
-                        else
-                        {
-                            // LogOnce: o TrayIconService também faz este check — sem a
-                            // chave compartilhada a linha saía duplicada no mesmo segundo.
-                            Logger.LogOnce("tray|saudavel", "✅ Tray Icon está saudável", heartbeatSeconds: 3600);
-                        }
-                    };
-                    _healthCheckTimer.Start();
-                }), DispatcherPriority.Background);
-            }
-
+            // Health check do tray e mantido pela App mesmo sem MainWindow.
 
             // O token e' CAPTURADO numa local: o Shutdown/Close zera _backgroundTasksCts
             // (ver OnClosed) e esta task ainda pode estar no Task.Delay -> reler o campo
@@ -1014,41 +832,7 @@ namespace KitLugia.GUI
             }
 
             // --- NAMED EVENT: Permite que uma segunda instância sinalize para mostrar a janela ---
-            _showWindowEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, "Global\\KitLugia_ShowWindow");
-            // BUG CORRIGIDO (25/10/2026): a condicao do while relia `_backgroundTasksCts`
-            // e o OnClosed zera o campo DEPOIS de cancelar. A thread acordava do WaitOne(1s)
-            // e estourava NullReferenceException na thread de fundo a cada fechamento —
-            // o log real tinha "[APP] UnhandledException (background):
-            // System.NullReferenceException at MainWindow.<.ctor>b__62_16()" em 20/10,
-            // 22/10 e 24/10 (~01-02h, uma por encerramento). O token fica em local.
-            var showWindowToken = _backgroundTasksCts.Token;
-            _showWindowMonitor = new System.Threading.Thread(() =>
-            {
-                // O evento nomeado é o gatilho real. Espera sem timeout evita acordar
-                // a thread a cada segundo quando nenhuma segunda instância solicita UI.
-                var waits = new System.Threading.WaitHandle[] { _showWindowEvent, showWindowToken.WaitHandle };
-                while (!showWindowToken.IsCancellationRequested)
-                {
-                    try
-                    {
-                        int signaled = System.Threading.WaitHandle.WaitAny(waits);
-                        if (signaled == 1) break;
-                        if (signaled == 0 && !showWindowToken.IsCancellationRequested)
-                        {
-                            Dispatcher.Invoke(() =>
-                            {
-                                EnsureUIInitialized();
-                                Show();
-                                WindowState = WindowState.Normal;
-                                Activate();
-                                Focus();
-                            });
-                        }
-                    }
-                    catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                }
-            }) { IsBackground = true, Name = "ShowWindowMonitor" };
-            _showWindowMonitor.Start();
+            // O monitor do evento nomeado pertence a App e sobrevive ao fechamento da UI.
         }
 
         // =========================================================
@@ -1694,6 +1478,18 @@ namespace KitLugia.GUI
         /// morto: o IPC chamava Activate()/Focus() numa janela HIDDEN, que continuava
         /// invisível. Agora o fluxo --unlock/--takeown SEMPRE traz o Kit para a frente.
         /// </summary>
+        public void FocusSearchFromTray()
+        {
+            ShowAndActivateFromTray();
+            FocusGlobalSearch();
+        }
+
+        public void OpenKitSettingsFromTray()
+        {
+            ShowAndActivateFromTray();
+            CleanupAndNavigate(new SettingsPage());
+        }
+
         public void ShowAndActivateFromTray()
         {
             try
@@ -1704,6 +1500,8 @@ namespace KitLugia.GUI
                     return;
                 }
 
+                _uiUnloadTimer?.Stop();
+                _uiUnloadTimer = null;
                 try { _trayService?.ResumeMonitoring(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
                 EnsureUIInitialized();
 
@@ -3087,7 +2885,6 @@ namespace KitLugia.GUI
                 }
 
 
-                AggressiveMemoryCleaner.StopIntelligentMonitoring();
 
 
                 if (_logHandler != null)
@@ -3113,42 +2910,19 @@ namespace KitLugia.GUI
                 _searchDebounceTimer?.Stop();
 
 
-                _healthCheckTimer?.Stop();
-
                 // Parar timer de status do GoodbyeDPI
                 _goodbyeDpiStatusTimer?.Stop();
 
 
-                _trayService?.SaveProcessLimits();
-                
-                // Limpa o serviço de tray
-                _trayService?.Dispose();
-
-                // Limpa GoodbyeDPI
-                if (_goodbyeDpiProcess != null && !_goodbyeDpiProcess.HasExited)
-                {
-                    try
-                    {
-                        _goodbyeDpiProcess.Kill();
-                        if (!_goodbyeDpiProcess.WaitForExit(2000))
-                            Logger.Log("GOODBYEDPI: Processo nao encerrou a tempo");
-                        else
-                            Logger.Log("GOODBYEDPI: Processo encerrado no cleanup");
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogError("GoodbyeDPI.Cleanup", ex.Message);
-                    }
-                    _goodbyeDpiProcess.Dispose();
-                    _goodbyeDpiProcess = null;
-                }
+                // Tray e GoodbyeDPI pertencem a sessao da App e sobrevivem ao X.
+                _trayService = null;
+                try { _goodbyeDpiProcess?.Dispose(); } catch { }
+                _goodbyeDpiProcess = null;
 
                 // Limpa toasts ativos
                 _activeToasts.Clear();
 
 
-                _showWindowEvent?.Dispose();
-                _showWindowEvent = null;
             }
             catch (Exception ex)
             {
@@ -3582,26 +3356,70 @@ namespace KitLugia.GUI
             // Dashboard já carregou via Loaded com delay de 80ms; não precisa fazer nada aqui
         }
 
+        private System.Windows.Threading.DispatcherTimer? _uiUnloadTimer;
+        private bool _allowUiUnloadClose;
+
         private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            if (_isShuttingDown) return;
+            if (_isShuttingDown || _allowUiUnloadClose) return;
 
-            // Verificar se deve minimizar para tray em vez de fechar
-            if (TrayService != null && TrayService.CloseToTray && TrayService.IsTrayEnabled)
+            if (TrayService != null && TrayService.CloseToTray && TrayService.IsTrayEnabled && TrayService.IsInitialized)
             {
-                e.Cancel = true; // Cancelar o fechamento
-                this.Hide(); // Minimizar para tray
-                try { _trayService?.ShowMinimizedNotification(); } catch { Logger.LogWarning("Unknown", "Exception suppressed"); }
-                KitLugia.Core.Logger.Log("🔔 Janela minimizada para Tray (Close to Tray ativado)");
+                try { if (!TrayService.IsRegisteredInShell()) TrayService.RecoverTrayIcon(); }
+                catch (Exception ex) { Logger.LogWarning("MainWindow.CloseToTray", ex.Message); }
+                try { TrayService.ShowMinimizedNotification(); } catch { }
+                if (!TrayService.UnloadUiAfterClose)
+                {
+                    e.Cancel = true;
+                    Hide();
+                    KitLugia.Core.Logger.Log("[LIFECYCLE] X: janela ocultada no tray; descarga automatica da UI desativada.");
+                    return;
+                }
+
+                e.Cancel = true;
+                Hide();
+                _uiUnloadTimer?.Stop();
+                int delayMinutes = Math.Clamp(TrayService.UnloadUiDelayMinutes, 0, 60);
+                if (delayMinutes == 0)
+                {
+                    KitLugia.Core.Logger.Log("[LIFECYCLE] X: descarga imediata da MainWindow solicitada; mantendo processo e tray ativos.");
+                    Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+                    {
+                        if (_isShuttingDown || IsVisible) return;
+                        _allowUiUnloadClose = true;
+                        try { Close(); }
+                        finally { _allowUiUnloadClose = false; }
+                    }));
+                    return;
+                }
+                _uiUnloadTimer = new System.Windows.Threading.DispatcherTimer
+                {
+                    Interval = TimeSpan.FromMinutes(delayMinutes)
+                };
+                _uiUnloadTimer.Tick += (_, _) =>
+                {
+                    _uiUnloadTimer?.Stop();
+                    _uiUnloadTimer = null;
+                    if (_isShuttingDown || IsVisible) return;
+                    KitLugia.Core.Logger.Log($"[LIFECYCLE] Prazo de {delayMinutes} minuto(s) concluido; descarregando MainWindow.");
+                    _allowUiUnloadClose = true;
+                    try { Close(); }
+                    finally { _allowUiUnloadClose = false; }
+                };
+                _uiUnloadTimer.Start();
+                KitLugia.Core.Logger.Log($"[LIFECYCLE] X: janela ocultada; descarga da UI agendada para {delayMinutes} minuto(s).");
+                return;
             }
-            else
-            {
-                KitLugia.Core.Logger.Log("👋 Fechando aplicação (Close to Tray desativado ou Tray desativado)");
-            }
+
+            KitLugia.Core.Logger.Log("[LIFECYCLE] CloseToTray desativado: encerrando a sess?o do Kit.");
+            _isShuttingDown = true;
+            Dispatcher.BeginInvoke(new Action(() => Application.Current.Shutdown()));
         }
 
         protected override void OnClosed(EventArgs e)
         {
+            _uiUnloadTimer?.Stop();
+            _uiUnloadTimer = null;
             Cleanup();
             base.OnClosed(e);
         }
